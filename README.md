@@ -20,20 +20,22 @@ stays the master copy: betterTunes reads it, and changes made on a device go
 back into iTunes through AppleScript.
 
 Photos and voice memos move between the computer and iOS devices with
-`bt photos` and `bt memos` (see below). Not synced yet: apps, books, podcasts
-and device backups. Voice memos in the iTunes library go on as songs rather
+`bt photos` and `bt memos`, and `bt apps` installs apps and backs them up
+(see below). The library can also be a Navidrome server. Not synced yet:
+books, podcasts and device backups. Voice memos in the iTunes library go on as songs rather
 than into Voice Memos.
 
 ## What works
 
 | | |
 |---|---|
-| **Library** | Reads `iTunes Library.itl` (iTunes 12.8, likely 10+), Music.app's library and iTunes XML exports. A library on another Mac can be used over a network mount. |
+| **Library** | Reads `iTunes Library.itl` (iTunes 12.8, likely 10+), Music.app's library and iTunes XML exports. A library on another Mac can be used over a network mount. Or a **Navidrome** (or other Subsonic) server: its songs, playlists, play counts and ratings, with the songs downloaded when a sync needs them. |
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes. Works on current macOS, which no longer recognises it, by talking to it over USB directly. |
 | **iPhones and iPads** (iOS 5+) | Sync without a jailbreak, through the device's own sync service as iTunes does: adds songs with covers, and movies, TV episodes, music videos and home videos into the Videos/TV app; creates and updates playlists, and optionally removes what isn't chosen. Play counts, ratings and playlist edits made on the device go back to iTunes with `bt pull` (no more "Name 1" copies). Tested on iOS 10.3.3. |
 | **Classic iPods** (3G "2003", 4G, 5G video, mini, early nanos) | Sync onto the disk, adding to the database that's there without changing what's already on the iPod; covers and videos on the iPod video; play counts and On-The-Go playlists back to iTunes. **Untested on a real iPod yet.** iPod classic and later nanos (signed databases) aren't supported. |
 | **Photos** (iOS 5+) | Copy the Camera Roll to the computer (only new files on later runs); put photos from the computer into the Camera Roll (not a read-only synced album); move an album iTunes synced into the Camera Roll. Tested on iOS 6.1.3; importing on iOS 10 is being tried. |
 | **Voice memos** (iOS 5+) | Copy them to the computer, named by date and label, including recordings Voice Memos lost track of; add audio files from the computer to Voice Memos, or delete them. Tested on iOS 6.1.3; iOS 10.3.3 keeps them the same way. |
+| **Apps** (iOS 5+) | List, install (.ipa) and remove apps; back up apps as .ipa files and their data, and put data back. **Not tried on a device yet.** IPA backups need iOS 6 or older, or a jailbreak with afc2; data backups of apps that don't share files need iOS 8.2 or older, or afc2. |
 | **Conversion** | Lossless and high bit rate songs to AAC (128–320 kbps), like iTunes' "Convert higher bit rate songs", using `afconvert` on macOS or `ffmpeg`; videos to what the device plays (ffmpeg). Converted files are cached. |
 
 ## Build
@@ -62,6 +64,12 @@ MACOSX_DEPLOYMENT_TARGET=10.13 cargo build --release --target x86_64-apple-darwi
 
    ```sh
    bt library /Volumes/macOS/Users/me/Music/iTunes
+   ```
+
+   Or use a Navidrome server (any Subsonic-compatible server works):
+
+   ```sh
+   bt library --navidrome https://music.example.com --user me
    ```
 
 2. **Connect the device** and check it's seen: `bt devices`. A first iPod touch
@@ -98,6 +106,7 @@ bt devices                    # connected iPhones/iPod touches and mounted iPods
 bt serve-usb [SOCKET]         # let another computer sync devices plugged in here
 bt pair                       # pair a device only betterTunes can reach
 bt library [PATH | --reset]   # show or choose the library
+bt library --navidrome URL --user NAME   # a Navidrome server as the library
 bt info                       # library summary
 bt playlists [--sort length]  # playlists with IDs, song counts and lengths
 bt playlists NAME             # songs of a playlist (name, part of it, or ID)
@@ -121,6 +130,13 @@ bt memos export ~/Voice\ Memos  # copy them here, "2024-05-01 18.30.00 Label.m4a
 bt memos import a.m4a b.m4a   # add them to Voice Memos
 bt memos import --label "Idea" a.m4a        # with the name to show
 bt memos delete "2024-05-01 18.30.00"       # by the name `bt memos list` shows
+
+bt apps list [--system]       # installed apps
+bt apps install a.ipa b.ipa   # install or upgrade
+bt apps uninstall NAME        # by name or bundle ID
+bt apps backup ~/Apps [NAME ...]           # .ipa and data of each (all without names)
+bt apps backup --data-only ~/Apps NAME     # or --no-data
+bt apps restore-data NAME ~/Apps/"NAME (ID) data"
 
 bt device rename "New name"   # rename an iPhone or iPod touch
 bt device set-clock           # set its clock from this computer (syncing does too)
@@ -151,6 +167,23 @@ ssh -f -N -L /tmp/other-mac.sock:/tmp/bt-relay.sock other-mac
 (or its start) or name when several are connected.
 
 ## How it works
+
+### A Navidrome server as the library
+
+betterTunes reads the server through the Subsonic API: every song, the
+playlists, play counts and ratings. Nothing is downloaded until a sync (or
+`bt sync prepare`) needs a song; then its original file comes down into
+the cache (`navidrome/` in the cache folder) and is kept for later syncs.
+Playlists are cached by when the server last changed them, so opening the
+library again takes a moment rather than fetching every playlist.
+
+The password is asked for once (or read from `BT_NAVIDROME_PASSWORD`) and
+isn't stored: the settings keep the API's login token (a salted hash),
+in a file only you can read. That token still opens the account through
+the API; `bt library --reset` forgets it.
+
+Not yet: play counts and ratings from devices aren't sent back to the
+server, and covers come only from the song files.
 
 ### Choosing what to sync
 
@@ -300,6 +333,25 @@ Both go over the device's file service (AFC), with no jailbreak.
   Memos lost. Delete removes the file and its entry. Close Voice Memos on
   the device first.
 
+### Apps
+
+Through the device's own installer service, as iTunes and
+`ideviceinstaller` do, and its app-container service ("house arrest"):
+
+- **Install** copies the .ipa to `PublicStaging` and has the device install
+  it. Apps must be signed for the device, or the device jailbroken with
+  AppSync.
+- **IPA backups.** iOS 6 and older pack an installed app into an .ipa
+  themselves. From iOS 7 the device no longer gives apps out; with a
+  jailbreak's afc2 (whole-filesystem access), betterTunes zips the app's
+  bundle into an .ipa instead. App Store apps stay encrypted: they
+  reinstall on devices signed in with the same Apple ID.
+- **Data backups** copy the app's container (Documents and Library, without
+  caches) into `NAME (ID) data`. Since iOS 8.3 the device only opens the
+  containers of apps that share files with the computer (and only their
+  Documents) or, with a jailbreak, through afc2. **Restore** copies such a
+  folder back, replacing files of the same name.
+
 ### Bringing changes back
 
 `bt pull` turns what changed on a device into an AppleScript for iTunes. Where
@@ -346,12 +398,14 @@ Next:
 5. `bt device`: what's on a device compared with the library, and device
    details like 3uTools or iMazing show (battery, storage, firmware)
 6. Voice memos and podcasts synced into their own places rather than as songs
-7. Faster USB transfers
+7. Navidrome: play counts and ratings from devices sent back to the server,
+   covers from the server
+8. Faster USB transfers
 
 Planned:
 
-- Apps: back up app data from a device; an app manager for jailbroken
-  devices
+- Apps in the full-screen view; whole-device backups (as iTunes makes them)
+  for app data on iOS 8.3 and later without a jailbreak
 - A file manager over AFC (and AFC2 on jailbroken devices)
 - A desktop app on top of `core`
 
@@ -361,17 +415,18 @@ Ericsson phones.
 ## Project layout
 
 - `crates/core`: library readers (`itl.rs`, `musicdb.rs` and `chunks.rs`
-  document the reverse-engineered formats), selection and planning (`sync.rs`),
+  document the reverse-engineered formats; `subsonic.rs` reads Navidrome), selection and planning (`sync.rs`),
   the iPod database and its signature (`itunesdb.rs`, `hash58.rs`), cover art
   (`artwork.rs`), the iPhone sync operations and signature (`atc.rs`,
   `grappa.rs`), conversion, device profiles, and `pull.rs`
 - `crates/device`: usbmuxd client, usbmux over USB for devices the system
   ignores (`usb.rs`), lockdown sessions and pairing, file access (AFC),
   notifications, the iPhone sync service (`atc.rs`), classic iPod detection,
-  and the relay that serves devices to another computer (`relay.rs`)
+  the relay that serves devices to another computer (`relay.rs`), and the
+  installer and app-container services (`apps.rs`)
 - `crates/cli`: the `bt` command, the full-screen view (`tui.rs`) and syncing:
   `push.rs` (iPod touch 1G), `phone.rs` (iOS 5+), `classic.rs` (classic iPods);
-  photos and voice memos in `media.rs`
+  photos and voice memos in `media.rs`, apps in `apps.rs`
 
 ## Testing
 

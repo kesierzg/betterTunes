@@ -7,6 +7,7 @@
 //! iPods are plain USB disks.
 
 pub mod afc;
+pub mod apps;
 pub mod atc;
 pub mod ipod;
 pub mod lockdown;

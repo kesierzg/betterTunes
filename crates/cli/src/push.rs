@@ -64,6 +64,11 @@ pub enum Event<'a> {
         done: usize,
         total: usize,
     },
+    /// Songs downloaded from a Navidrome server.
+    Downloading {
+        done: usize,
+        total: usize,
+    },
     Copying {
         done: usize,
         total: usize,
@@ -94,11 +99,17 @@ pub fn sync(
     remap: &Remap,
     progress: &(dyn Fn(Event) + Sync),
 ) -> Result<Report, String> {
-    if let Some(pod) = crate::classic::find(&profile.id) {
-        return crate::classic::run(&pod, lib, profile, remap, progress);
-    }
-    let device = find(&profile.id).ok_or_else(|| format!("{} isn't connected", profile.name))?;
-    run(&device, lib, profile, remap, progress)
+    // Songs from a server come down first; ones that can't are reported.
+    let not_downloaded = crate::navidrome::fetch(lib, profile, remap, progress);
+    let mut report = if let Some(pod) = crate::classic::find(&profile.id) {
+        crate::classic::run(&pod, lib, profile, remap, progress)?
+    } else {
+        let device =
+            find(&profile.id).ok_or_else(|| format!("{} isn't connected", profile.name))?;
+        run(&device, lib, profile, remap, progress)?
+    };
+    report.failed.extend(not_downloaded);
+    Ok(report)
 }
 
 pub fn run(

@@ -1,0 +1,567 @@
+//! `bt apps`: list, install and remove apps, and back up apps (IPA files)
+//! and their data to this computer, and put data back.
+//!
+//! - IPA backups: iOS 6 and older pack the app themselves ("Archive");
+//!   later firmware only hands out the app bundle through a jailbreak's
+//!   afc2, which betterTunes zips into an IPA. App Store apps stay
+//!   encrypted: they reinstall on devices of the same Apple ID (or anywhere
+//!   with AppSync).
+//! - Data backups copy the app's container (Documents, Library; not caches
+//!   or tmp), through house arrest, or afc2 where the device won't vend it
+//!   (iOS 8.3 and later, apps that don't share files).
+
+use bettertunes_device::afc::Afc;
+use bettertunes_device::apps::{self, App, Installer, STAGING};
+use bettertunes_device::Device;
+use clap::{Args, Subcommand};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Args)]
+pub struct AppsArgs {
+    /// UDID (or its start) of the device; needed only when several are
+    /// connected.
+    #[arg(short, long, global = true)]
+    device: Option<String>,
+    #[command(subcommand)]
+    command: AppsCommand,
+}
+
+#[derive(Subcommand)]
+enum AppsCommand {
+    /// List the installed apps (with --system, Apple's too).
+    List {
+        #[arg(long)]
+        system: bool,
+    },
+    /// Install (or upgrade) IPA files.
+    Install { ipas: Vec<PathBuf> },
+    /// Remove apps, by bundle ID or name.
+    Uninstall {
+        apps: Vec<String>,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Back up apps (an .ipa each) and their data into a folder here.
+    Backup {
+        dir: PathBuf,
+        /// Apps by bundle ID or name; without any, every app.
+        apps: Vec<String>,
+        /// Only the data, no IPA.
+        #[arg(long, conflicts_with = "no_data")]
+        data_only: bool,
+        /// Only the IPA, no data.
+        #[arg(long)]
+        no_data: bool,
+    },
+    /// Put an app's backed-up data back (the folder `backup` made for it).
+    /// Files there replace the app's; close the app on the device first.
+    RestoreData {
+        app: String,
+        dir: PathBuf,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+fn fail(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+pub fn run(args: AppsArgs, out: &mut impl Write) -> io::Result<ExitCode> {
+    let Some(device) = crate::device::pick(args.device.as_deref()) else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let result = match args.command {
+        AppsCommand::List { system } => list(&device, system, out),
+        AppsCommand::Install { ipas } => install(&device, &ipas, out),
+        AppsCommand::Uninstall { apps, yes } => uninstall(&device, &apps, yes, out),
+        AppsCommand::Backup {
+            dir,
+            apps,
+            data_only,
+            no_data,
+        } => backup(&device, &dir, &apps, !data_only, !no_data, out),
+        AppsCommand::RestoreData { app, dir, yes } => restore_data(&device, &app, &dir, yes, out),
+    };
+    match result {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(e) => {
+            eprintln!("bt: {e}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn ios_major(device: &Device) -> u32 {
+    device
+        .session()
+        .ok()
+        .and_then(|mut s| s.get_value("ProductVersion").ok().flatten())
+        .and_then(|v| v.as_string()?.split('.').next()?.parse().ok())
+        .unwrap_or(0)
+}
+
+fn size(bytes: u64) -> String {
+    crate::sync::size(bytes)
+}
+
+fn list(device: &Device, system: bool, out: &mut impl Write) -> Result<(), String> {
+    let apps = Installer::connect(device)
+        .map_err(fail)?
+        .list(system)
+        .map_err(fail)?;
+    for a in &apps {
+        let sharing = if a.file_sharing { ", shares files" } else { "" };
+        let used = a.size.map(|s| format!(", {}", size(s))).unwrap_or_default();
+        writeln!(out, "{}  {}  ({}{used}{sharing})", a.name, a.version, a.id).map_err(fail)?;
+    }
+    writeln!(out, "{} apps", apps.len()).map_err(fail)?;
+    Ok(())
+}
+
+/// Apps matching `wanted` (bundle IDs or names, case-insensitively).
+fn choose<'a>(all: &'a [App], wanted: &[String]) -> Result<Vec<&'a App>, String> {
+    if wanted.is_empty() {
+        return Ok(all.iter().collect());
+    }
+    let mut chosen = Vec::new();
+    for w in wanted {
+        let lower = w.to_lowercase();
+        let found: Vec<&App> = all
+            .iter()
+            .filter(|a| a.id.to_lowercase() == lower || a.name.to_lowercase() == lower)
+            .collect();
+        match found.len() {
+            0 => return Err(format!("no app {w:?} (see `bt apps list`)")),
+            _ => chosen.extend(found),
+        }
+    }
+    Ok(chosen)
+}
+
+fn progress_line(out: &mut impl Write, what: &str, percent: u64, status: &str) {
+    let _ = write!(out, "\r  {what}: {percent:3}% {status:<30}");
+    let _ = out.flush();
+}
+
+fn install(device: &Device, ipas: &[PathBuf], out: &mut impl Write) -> Result<(), String> {
+    if ipas.is_empty() {
+        return Err("give one or more .ipa files".into());
+    }
+    let mut afc = Afc::new(
+        device
+            .start_service(bettertunes_device::afc::SERVICE)
+            .map_err(fail)?,
+    );
+    if afc.file_info(STAGING).map_err(fail)?.is_none() {
+        afc.make_dir(STAGING).map_err(fail)?;
+    }
+    let mut failed = 0;
+    for ipa in ipas {
+        let name = ipa
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        writeln!(out, "{name}").map_err(fail)?;
+        let staged = format!("{STAGING}/bt-{}.ipa", std::process::id());
+        let result = (|| -> Result<(), String> {
+            let file = std::fs::File::open(ipa).map_err(fail)?;
+            let len = file.metadata().map_err(fail)?.len();
+            write!(out, "  Copying {}...", size(len)).map_err(fail)?;
+            out.flush().map_err(fail)?;
+            let written = afc
+                .write_file(&staged, io::BufReader::new(file))
+                .map_err(fail)?;
+            writeln!(out).map_err(fail)?;
+            if written != len {
+                return Err(format!("copied {written} of {len} bytes"));
+            }
+            Installer::connect(device)
+                .map_err(fail)?
+                .install(&staged, |p, s| progress_line(out, "Installing", p, s))
+                .map_err(fail)
+        })();
+        let _ = afc.remove(&staged);
+        writeln!(out).map_err(fail)?;
+        match result {
+            Ok(()) => writeln!(out, "  Installed.").map_err(fail)?,
+            Err(e) => {
+                failed += 1;
+                writeln!(out, "  Not installed: {e}").map_err(fail)?;
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(format!("{failed} of {} weren't installed", ipas.len()));
+    }
+    Ok(())
+}
+
+fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
+    if yes {
+        return Ok(true);
+    }
+    if !io::IsTerminal::is_terminal(&io::stdin()) {
+        return Err(format!(
+            "{prompt} (pass --yes to go ahead without a terminal)"
+        ));
+    }
+    dialoguer::Confirm::new()
+        .with_prompt(prompt)
+        .default(false)
+        .interact()
+        .map_err(fail)
+}
+
+fn uninstall(
+    device: &Device,
+    wanted: &[String],
+    yes: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    if wanted.is_empty() {
+        return Err("name the apps to remove".into());
+    }
+    let all = Installer::connect(device)
+        .map_err(fail)?
+        .list(false)
+        .map_err(fail)?;
+    let chosen = choose(&all, wanted)?;
+    for a in &chosen {
+        writeln!(out, "  {} ({})", a.name, a.id).map_err(fail)?;
+    }
+    if !confirm(
+        &format!(
+            "Remove these {} apps and their data from the device?",
+            chosen.len()
+        ),
+        yes,
+    )? {
+        return Ok(());
+    }
+    for a in chosen {
+        Installer::connect(device)
+            .map_err(fail)?
+            .uninstall(&a.id, |p, s| progress_line(out, &a.name, p, s))
+            .map_err(fail)?;
+        writeln!(out, "\r  Removed {}.{:30}", a.name, "").map_err(fail)?;
+    }
+    Ok(())
+}
+
+/// A name safe for files: "Name 1.2 (com.example.app)".
+fn file_name(a: &App, with_version: bool) -> String {
+    let clean = |s: &str| s.replace(['/', ':', '\\'], "-");
+    if with_version && !a.version.is_empty() {
+        format!("{} {} ({})", clean(&a.name), clean(&a.version), a.id)
+    } else {
+        format!("{} ({})", clean(&a.name), a.id)
+    }
+}
+
+/// Copies a folder off the device into `dest`, skipping caches. Returns
+/// files and bytes copied.
+fn download_tree(afc: &mut Afc, root: &str, dest: &Path) -> Result<(usize, u64), String> {
+    let (mut files, mut bytes) = (0, 0);
+    let skip = |rel: &str| {
+        rel.starts_with("tmp")
+            || rel.starts_with("Library/Caches")
+            || rel.contains("/.com.apple.mobile_container_manager")
+    };
+    for e in afc.walk(root).map_err(fail)? {
+        let Some(len) = e.size else { continue };
+        let rel = e
+            .path
+            .strip_prefix(root)
+            .unwrap_or(&e.path)
+            .trim_start_matches('/');
+        if rel.is_empty() || skip(rel) || rel.ends_with(".app") || rel.contains(".app/") {
+            continue;
+        }
+        let target = dest.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(fail)?;
+        }
+        let data = afc.read_file(&e.path).map_err(fail)?;
+        std::fs::write(&target, &data).map_err(fail)?;
+        files += 1;
+        bytes += len;
+    }
+    Ok((files, bytes))
+}
+
+/// The app's data: house arrest's container, its Documents for apps that
+/// share files, or afc2.
+fn backup_data(
+    device: &Device,
+    a: &App,
+    dest: &Path,
+) -> Result<(usize, u64, &'static str), String> {
+    match apps::container(device, &a.id, false) {
+        Ok(mut afc) => {
+            let (f, b) = download_tree(&mut afc, "/", dest)?;
+            Ok((f, b, "container"))
+        }
+        Err(e) => {
+            if a.file_sharing {
+                if let Ok(mut afc) = apps::container(device, &a.id, true) {
+                    let (f, b) = download_tree(&mut afc, "/Documents", &dest.join("Documents"))?;
+                    return Ok((f, b, "Documents only"));
+                }
+            }
+            if let (Ok(mut afc), Some(c)) = (apps::root_filesystem(device), a.container.as_deref())
+            {
+                let (f, b) = download_tree(&mut afc, c, dest)?;
+                return Ok((f, b, "container, through afc2"));
+            }
+            Err(e.to_string())
+        }
+    }
+}
+
+/// The app as an IPA: Archive on iOS 6 and older, else zipped from afc2.
+fn backup_ipa(
+    device: &Device,
+    a: &App,
+    major: u32,
+    dest: &Path,
+    out: &mut impl Write,
+) -> Result<u64, String> {
+    if (1..7).contains(&major) {
+        let mut installer = Installer::connect(device).map_err(fail)?;
+        installer
+            .archive(&a.id, false, |p, s| progress_line(out, "Packing", p, s))
+            .map_err(fail)?;
+        let mut afc = Afc::new(
+            device
+                .start_service(bettertunes_device::afc::SERVICE)
+                .map_err(fail)?,
+        );
+        let path = format!("/ApplicationArchives/{}.zip", a.id);
+        let data = afc.read_file(&path).map_err(fail)?;
+        std::fs::write(dest, &data).map_err(fail)?;
+        let _ = Installer::connect(device).and_then(|mut i| i.remove_archive(&a.id));
+        let _ = afc.remove(&path);
+        return Ok(data.len() as u64);
+    }
+    let mut afc = apps::root_filesystem(device).map_err(|_| {
+        "iOS 7 and later only give out an app through a jailbreak's afc2".to_string()
+    })?;
+    let bundle = a
+        .path
+        .as_deref()
+        .ok_or("the device didn't say where the app is")?;
+    zip_bundle(&mut afc, bundle, dest)
+}
+
+/// Zips an app bundle (and the iTunesMetadata.plist beside it) into an IPA:
+/// `Payload/X.app/...`.
+fn zip_bundle(afc: &mut Afc, bundle: &str, dest: &Path) -> Result<u64, String> {
+    use zip::write::SimpleFileOptions;
+    let app_dir = bundle.rsplit('/').next().unwrap_or("App.app");
+    let parent = bundle.rsplit_once('/').map_or("", |(p, _)| p);
+    let tmp = dest.with_extension("part");
+    let file = std::fs::File::create(&tmp).map_err(fail)?;
+    let mut zip = zip::ZipWriter::new(file);
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .large_file(true);
+    for e in afc.walk(bundle).map_err(fail)? {
+        let rel = e
+            .path
+            .strip_prefix(bundle)
+            .unwrap_or(&e.path)
+            .trim_start_matches('/');
+        let name = if rel.is_empty() {
+            format!("Payload/{app_dir}/")
+        } else {
+            format!("Payload/{app_dir}/{rel}")
+        };
+        match e.size {
+            None => zip.add_directory(name, options).map_err(fail)?,
+            Some(_) => {
+                let data = afc.read_file(&e.path).map_err(fail)?;
+                zip.start_file(name, options).map_err(fail)?;
+                zip.write_all(&data).map_err(fail)?;
+            }
+        }
+    }
+    for extra in ["iTunesMetadata.plist", "iTunesArtwork"] {
+        let p = format!("{parent}/{extra}");
+        if let Ok(data) = afc.read_file(&p) {
+            zip.start_file(extra, options).map_err(fail)?;
+            zip.write_all(&data).map_err(fail)?;
+        }
+    }
+    zip.finish().map_err(fail)?;
+    std::fs::rename(&tmp, dest).map_err(fail)?;
+    Ok(std::fs::metadata(dest).map_or(0, |m| m.len()))
+}
+
+fn backup(
+    device: &Device,
+    dir: &Path,
+    wanted: &[String],
+    ipa: bool,
+    data: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let all = Installer::connect(device)
+        .map_err(fail)?
+        .list(false)
+        .map_err(fail)?;
+    let chosen = choose(&all, wanted)?;
+    let major = ios_major(device);
+    std::fs::create_dir_all(dir).map_err(fail)?;
+    let mut problems = Vec::new();
+    for a in &chosen {
+        writeln!(out, "{} {} ({})", a.name, a.version, a.id).map_err(fail)?;
+        if ipa {
+            let dest = dir.join(format!("{}.ipa", file_name(a, true)));
+            match backup_ipa(device, a, major, &dest, out) {
+                Ok(n) => writeln!(out, "\r  App: {} {:30}", size(n), "").map_err(fail)?,
+                Err(e) => {
+                    writeln!(out, "\r  App not saved: {e}").map_err(fail)?;
+                    problems.push(format!("{}: {e}", a.name));
+                }
+            }
+        }
+        if data {
+            let dest = dir.join(format!("{} data", file_name(a, false)));
+            match backup_data(device, a, &dest) {
+                Ok((files, bytes, how)) => {
+                    writeln!(out, "  Data: {files} files, {} ({how})", size(bytes)).map_err(fail)?
+                }
+                Err(e) => {
+                    writeln!(out, "  Data not saved: {e}").map_err(fail)?;
+                    problems.push(format!("{} data: {e}", a.name));
+                }
+            }
+        }
+    }
+    writeln!(out, "Saved to {}.", dir.display()).map_err(fail)?;
+    if !problems.is_empty() {
+        return Err(format!("{} items weren't saved", problems.len()));
+    }
+    Ok(())
+}
+
+fn restore_data(
+    device: &Device,
+    wanted: &str,
+    dir: &Path,
+    yes: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let all = Installer::connect(device)
+        .map_err(fail)?
+        .list(false)
+        .map_err(fail)?;
+    let a = *choose(&all, &[wanted.to_owned()])?
+        .first()
+        .ok_or("no such app")?;
+    if !dir.is_dir() {
+        return Err(format!("{} isn't a folder", dir.display()));
+    }
+    if !confirm(
+        &format!(
+            "Copy {} into {}'s data, replacing files of the same name? Close the app first",
+            dir.display(),
+            a.name
+        ),
+        yes,
+    )? {
+        return Ok(());
+    }
+    let (mut afc, root) = match apps::container(device, &a.id, false) {
+        Ok(afc) => (afc, String::new()),
+        Err(e) => match (apps::root_filesystem(device), a.container.clone()) {
+            (Ok(afc), Some(c)) => (afc, c),
+            _ => return Err(e.to_string()),
+        },
+    };
+    let mut files = 0;
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf, bool)>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .into_owned();
+                if p.is_dir() {
+                    out.push((rel, p.clone(), true));
+                    walk(&p, base, out);
+                } else {
+                    out.push((rel, p, false));
+                }
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    walk(dir, dir, &mut entries);
+    for (rel, local, is_dir) in entries {
+        let remote = format!("{root}/{rel}");
+        if is_dir {
+            if afc.file_info(&remote).map_err(fail)?.is_none() {
+                afc.make_dir(&remote).map_err(fail)?;
+            }
+        } else {
+            let data = std::fs::read(&local).map_err(fail)?;
+            afc.write_file(&remote, &data[..]).map_err(fail)?;
+            files += 1;
+        }
+    }
+    writeln!(out, "Put back {files} files into {}'s data.", a.name).map_err(fail)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(id: &str, name: &str) -> App {
+        App {
+            id: id.into(),
+            name: name.into(),
+            version: "1.2".into(),
+            kind: "User".into(),
+            path: None,
+            container: None,
+            file_sharing: false,
+            size: None,
+        }
+    }
+
+    #[test]
+    fn chooses_apps_by_id_or_name() {
+        let all = [
+            app("com.example.notes", "Notes"),
+            app("com.example.game", "Game"),
+        ];
+        let picked = choose(&all, &["game".into()]).unwrap();
+        assert_eq!(picked[0].id, "com.example.game");
+        assert_eq!(
+            choose(&all, &["com.example.notes".into()]).unwrap().len(),
+            1
+        );
+        assert_eq!(choose(&all, &[]).unwrap().len(), 2);
+        assert!(choose(&all, &["nope".into()]).is_err());
+        assert_eq!(file_name(&all[0], true), "Notes 1.2 (com.example.notes)");
+        assert_eq!(file_name(&app("a.b", "A/B: C"), false), "A-B- C (a.b)");
+    }
+
+    #[test]
+    fn lays_out_ipa_payloads() {
+        // The IPA layout: Payload/<bundle>.app/...
+        let bundle = "/var/mobile/Applications/UUID/Notes.app";
+        assert_eq!(bundle.rsplit('/').next(), Some("Notes.app"));
+        assert_eq!(
+            bundle.rsplit_once('/').map(|(p, _)| p),
+            Some("/var/mobile/Applications/UUID")
+        );
+    }
+}

@@ -65,6 +65,12 @@ impl Profile {
         std::fs::create_dir_all(path.parent().unwrap())?;
         let tmp = path.with_extension("tmp");
         plist::to_file_xml(&tmp, self).map_err(|e| Error::format(e.to_string()))?;
+        // It can hold a server login token.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
         std::fs::rename(tmp, path)?;
         Ok(())
     }
@@ -102,6 +108,10 @@ pub struct Settings {
     /// The library identity given to iPhones that no iTunes ever synced,
     /// made up once (16 hex digits).
     pub library_id: Option<String>,
+    /// A Navidrome (Subsonic) server to use as the library, instead of a
+    /// library file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navidrome: Option<crate::subsonic::Server>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -130,6 +140,12 @@ impl Settings {
         std::fs::create_dir_all(path.parent().unwrap())?;
         let tmp = path.with_extension("tmp");
         plist::to_file_xml(&tmp, self).map_err(|e| Error::format(e.to_string()))?;
+        // It can hold a server login token.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
         std::fs::rename(tmp, path)?;
         Ok(())
     }

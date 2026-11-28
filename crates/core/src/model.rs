@@ -47,6 +47,9 @@ pub struct Track {
     pub episode: Option<u32>,
     pub episode_id: Option<String>,
     pub description: Option<String>,
+    /// The track's ID on a Navidrome / Subsonic server, for a library read
+    /// from one: its file is downloaded to `location` when needed.
+    pub remote_id: Option<String>,
 }
 
 /// The kinds of video devices file separately (Videos app sections).

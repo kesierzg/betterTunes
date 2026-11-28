@@ -114,6 +114,7 @@ fn parse_track(d: &Dictionary) -> Track {
         episode: uint(d, "Episode Order").and_then(|n| n.try_into().ok()),
         episode_id: string(d, "Episode"),
         description: None,
+        remote_id: None,
     }
 }
 

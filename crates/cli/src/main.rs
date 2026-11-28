@@ -7,9 +7,11 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod apps;
 mod classic;
 mod device;
 mod media;
+mod navidrome;
 mod phone;
 mod progress;
 mod pull;
@@ -82,14 +84,25 @@ enum Command {
     Photos(media::PhotosArgs),
     /// Voice memos: copy them off the device, or onto it.
     Memos(media::MemosArgs),
+    /// Apps: list, install and remove them, back up apps (IPA) and their
+    /// data, put data back.
+    Apps(apps::AppsArgs),
     /// Show or choose the library to use, e.g. another Mac's mounted over
     /// the network: `bt library /Volumes/macOS/Users/me/Music/iTunes`.
     Library {
         /// iTunes folder or library file. Without it, shows the current one.
         path: Option<PathBuf>,
         /// Go back to this computer's own library.
-        #[arg(long, conflicts_with = "path")]
+        #[arg(long, conflicts_with_all = ["path", "navidrome"])]
         reset: bool,
+        /// Use a Navidrome (or other Subsonic) server instead: its address,
+        /// such as https://music.example.com. Asks for the password (or
+        /// reads BT_NAVIDROME_PASSWORD); only a login token is kept.
+        #[arg(long, value_name = "URL", conflicts_with = "path", requires = "user")]
+        navidrome: Option<String>,
+        /// The account on the Navidrome server.
+        #[arg(long)]
+        user: Option<String>,
     },
     /// Show a summary of the library.
     Info,
@@ -178,6 +191,7 @@ fn main() -> ExitCode {
         Command::Device(args) => device::run(args, out),
         Command::Photos(args) => media::photos(args, out),
         Command::Memos(args) => media::memos(args, out),
+        Command::Apps(args) => apps::run(args, out),
         Command::Pull {
             device,
             script,
@@ -191,7 +205,12 @@ fn main() -> ExitCode {
             };
             pull::run(&profile, &lib, script, yes, out)
         })(),
-        Command::Library { path, reset } => set_library(path, reset, cli.remap, out),
+        Command::Library {
+            navidrome: Some(url),
+            user,
+            ..
+        } => set_navidrome(&url, user.as_deref().unwrap_or_default(), out),
+        Command::Library { path, reset, .. } => set_library(path, reset, cli.remap, out),
         Command::Sync(args) => sync::run(
             args,
             &remap(cli.remap),
@@ -256,6 +275,50 @@ fn remap(args: Vec<(PathBuf, PathBuf)>) -> Remap {
 }
 
 /// `bt library`: shows, sets or resets the library to use.
+/// `bt library --navidrome URL --user NAME`: logs in and keeps the token.
+fn set_navidrome(url: &str, user: &str, out: &mut impl Write) -> io::Result<ExitCode> {
+    let password = match std::env::var("BT_NAVIDROME_PASSWORD") {
+        Ok(p) => p,
+        Err(_) if io::stdin().is_terminal() => dialoguer::Password::new()
+            .with_prompt(format!("Password for {user}"))
+            .interact()
+            .map_err(io::Error::other)?,
+        Err(_) => {
+            eprintln!("bt: no terminal to ask for the password in; set BT_NAVIDROME_PASSWORD");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let url = if url.contains("://") {
+        url.to_owned()
+    } else {
+        format!("https://{url}")
+    };
+    let server = match bettertunes_core::subsonic::Server::login(&url, user, &password) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("bt: {e}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let lib = match navidrome::open(&server) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("bt: {e}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let mut settings = Settings::load().map_err(io::Error::other)?;
+    settings.navidrome = Some(server);
+    settings.save().map_err(io::Error::other)?;
+    writeln!(
+        out,
+        "Library: Navidrome at {url}: {} songs, {} playlists. Songs are downloaded when a sync needs them.",
+        lib.tracks.len(),
+        lib.playlists.len()
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn set_library(
     path: Option<PathBuf>,
     reset: bool,
@@ -264,12 +327,23 @@ fn set_library(
 ) -> io::Result<ExitCode> {
     let mut settings = Settings::load().map_err(io::Error::other)?;
     if reset {
-        settings = Settings::default();
+        // Only the library's settings; the identity given to phones stays.
+        settings.library = None;
+        settings.remap.clear();
+        settings.navidrome = None;
         settings.save().map_err(io::Error::other)?;
         writeln!(out, "Using this computer's own library again.")?;
         return Ok(ExitCode::SUCCESS);
     }
     let Some(path) = path else {
+        if let Some(server) = &settings.navidrome {
+            writeln!(
+                out,
+                "Library: Navidrome at {} (account {})",
+                server.url, server.user
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
         let (source, path) = match &settings.library {
             Some(p) => ("set with `bt library`", Some(p.clone())),
             None => (
@@ -329,6 +403,7 @@ fn set_library(
         .collect();
     let found = sample.iter().filter(|p| remap.apply(p).is_file()).count();
     settings.library = Some(path.clone());
+    settings.navidrome = None;
     settings.remap = maps;
     settings.save().map_err(io::Error::other)?;
     let playlists = lib.playlists.iter().filter(|p| p.is_user()).count();
@@ -358,6 +433,17 @@ fn set_library(
 }
 
 fn open_library(path: Option<PathBuf>) -> Option<(Library, PathBuf)> {
+    if path.is_none() {
+        if let Some(server) = Settings::load().unwrap_or_default().navidrome {
+            return match navidrome::open(&server) {
+                Ok(lib) => Some((lib, PathBuf::from(&server.url))),
+                Err(e) => {
+                    eprintln!("bt: {e}");
+                    None
+                }
+            };
+        }
+    }
     let path = library_path(path)?;
     match Library::open(&path) {
         Ok(lib) => Some((lib, path)),
@@ -478,12 +564,28 @@ fn report(
             let local = lib.tracks.iter().filter(|t| t.location.is_some()).count();
             let playlists = lib.playlists.iter().filter(|p| !p.is_master).count();
             writeln!(out, "Library:   {}", path.display())?;
-            writeln!(
-                out,
-                "Tracks:    {} ({local} local files, {} streaming/cloud only)",
-                lib.tracks.len(),
-                lib.tracks.len() - local
-            )?;
+            let remote = lib.tracks.iter().filter(|t| t.remote_id.is_some()).count();
+            if remote > 0 {
+                let here = lib
+                    .tracks
+                    .iter()
+                    .filter(|t| {
+                        t.remote_id.is_some() && t.location.as_ref().is_some_and(|l| l.is_file())
+                    })
+                    .count();
+                writeln!(
+                    out,
+                    "Tracks:    {} on the server ({here} downloaded here so far)",
+                    lib.tracks.len()
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "Tracks:    {} ({local} local files, {} streaming/cloud only)",
+                    lib.tracks.len(),
+                    lib.tracks.len() - local
+                )?;
+            }
             writeln!(out, "Playlists: {playlists}")?;
         }
         Command::Tracks { local } => {
@@ -553,6 +655,7 @@ fn report(
         | Command::Device(_)
         | Command::Photos(_)
         | Command::Memos(_)
+        | Command::Apps(_)
         | Command::Library { .. }
         | Command::Pull { .. } => {
             unreachable!("handled separately")

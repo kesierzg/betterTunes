@@ -843,6 +843,9 @@ fn run_sync(
             crate::push::Event::PreparingVideo { done, total } => {
                 bar.update("Videos    ", done, total, "")
             }
+            crate::push::Event::Downloading { done, total } => {
+                bar.update("Download  ", done, total, "")
+            }
             crate::push::Event::Copying { done, total, track } => {
                 bar.update("Copying   ", done + 1, total, &track_name(track))
             }

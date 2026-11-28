@@ -774,6 +774,9 @@ impl<'a> App<'a> {
                     crate::push::Event::PreparingVideo { done, total } => {
                         tx.send(Msg::Bar("Preparing videos".into(), done, total))
                     }
+                    crate::push::Event::Downloading { done, total } => {
+                        tx.send(Msg::Bar("Downloading from the server".into(), done, total))
+                    }
                     crate::push::Event::Copying { done, total, track } => tx.send(Msg::Bar(
                         format!("Copying {}", cli::track_name(track)),
                         done + 1,
