@@ -551,10 +551,10 @@ mod tests {
     fn describes_a_tv_episode() {
         let t = Track {
             persistent_id: 0xB7B7_0000_0000_0008,
-            title: Some("Starvin' Marvin".into()),
+            title: Some("The Episode".into()),
             duration_ms: Some(1_327_242),
             video_kind: Some(VideoKind::TvShow),
-            show: Some("South Park".into()),
+            show: Some("Some Show".into()),
             season: Some(1),
             episode: Some(8),
             episode_id: Some("S01E08".into()),
@@ -577,11 +577,11 @@ mod tests {
         );
         assert_eq!(
             get(&op, &["item", "series_name"]).as_string(),
-            Some("South Park")
+            Some("Some Show")
         );
         assert_eq!(
             get(&op, &["item", "album"]).as_string(),
-            Some("South Park, Season 1")
+            Some("Some Show, Season 1")
         );
         assert_eq!(
             get(&op, &["item", "season_number"]).as_unsigned_integer(),
@@ -606,7 +606,7 @@ mod tests {
         );
         assert_eq!(
             get(&op, &["video_info", "series_name"]).as_string(),
-            Some("South Park")
+            Some("Some Show")
         );
         assert_eq!(
             get(&op, &["location", "kind"]).as_string(),

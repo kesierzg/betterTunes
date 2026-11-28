@@ -13,7 +13,7 @@ original firmware).
 **Status: early, but it syncs.** The first iPod touch syncs fully: songs,
 videos, playlists and cover art. iPhones and iPads (iOS 5 and later, no
 jailbreak) sync songs, playlists and videos (movies and TV shows land in the
-Videos app); this is tested on an iPad Air on iOS 10.3.3, other iOS versions
+Videos app); this is tested on iOS 10.3.3, other iOS versions
 not yet. Classic iPods have syncing written and tested against copies of
 their databases, but not yet on the devices themselves. Your iTunes library
 stays the master copy: betterTunes reads it, and changes made on a device go
@@ -30,9 +30,9 @@ than into Voice Memos.
 |---|---|
 | **Library** | Reads `iTunes Library.itl` (iTunes 12.8, likely 10+), Music.app's library and iTunes XML exports. A library on another Mac can be used over a network mount. |
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes. Works on current macOS, which no longer recognises it, by talking to it over USB directly. |
-| **iPhones and iPads** (iOS 5+) | Sync without a jailbreak, through the device's own sync service as iTunes does: adds songs with covers, and movies, TV episodes, music videos and home videos into the Videos/TV app; creates and updates playlists, and optionally removes what isn't chosen. Play counts, ratings and playlist edits made on the device go back to iTunes with `bt pull` (no more "Name 1" copies). Tested on an iPad Air on iOS 10.3.3. |
+| **iPhones and iPads** (iOS 5+) | Sync without a jailbreak, through the device's own sync service as iTunes does: adds songs with covers, and movies, TV episodes, music videos and home videos into the Videos/TV app; creates and updates playlists, and optionally removes what isn't chosen. Play counts, ratings and playlist edits made on the device go back to iTunes with `bt pull` (no more "Name 1" copies). Tested on iOS 10.3.3. |
 | **Classic iPods** (3G "2003", 4G, 5G video, mini, early nanos) | Sync onto the disk, adding to the database that's there without changing what's already on the iPod; covers and videos on the iPod video; play counts and On-The-Go playlists back to iTunes. **Untested on a real iPod yet.** iPod classic and later nanos (signed databases) aren't supported. |
-| **Photos** (iOS 5+) | Copy the Camera Roll to the computer (only new files on later runs); put photos from the computer into the Camera Roll (not a read-only synced album); move an album iTunes synced into the Camera Roll. Export tested on an iPhone 4S (iOS 6.1.3); import is new and being tried there. |
+| **Photos** (iOS 5+) | Copy the Camera Roll to the computer (only new files on later runs); put photos from the computer into the Camera Roll (not a read-only synced album); move an album iTunes synced into the Camera Roll. Export tested on iOS 6.1.3; import is new. |
 | **Voice memos** (iOS 5+) | Copy them to the computer, named by date and label, including recordings Voice Memos lost track of; add audio files from the computer to Voice Memos. Tested on iOS 6.1.3; the format matches iOS 10. |
 | **Conversion** | Lossless and high bit rate songs to AAC (128–320 kbps), like iTunes' "Convert higher bit rate songs", using `afconvert` on macOS or `ffmpeg`; videos to what the device plays (ffmpeg). Converted files are cached. |
 
@@ -113,11 +113,11 @@ bt pull [--script FILE]       # bring device changes back into iTunes
 
 bt photos list                # Camera Roll and albums on the device
 bt photos export ~/Pictures/iPhone           # copy the Camera Roll here (new files only)
-bt photos export --album Camera ~/Pictures   # or an album
+bt photos export --album NAME ~/Pictures     # or an album
 bt photos import ~/Pictures/trip             # into the Camera Roll (the device restarts)
-bt photos move-to-camera-roll Camera         # a synced album into the Camera Roll
+bt photos move-to-camera-roll NAME           # a synced album into the Camera Roll
 bt memos list                 # voice memos on the device
-bt memos export ~/Voice\ Memos  # copy them here, "2026-06-26 19.31.54 Label.m4a"
+bt memos export ~/Voice\ Memos  # copy them here, "2024-05-01 18.30.00 Label.m4a"
 bt memos import a.m4a b.m4a   # add them to Voice Memos
 
 bt device rename "New name"   # rename an iPhone or iPod touch
@@ -208,7 +208,7 @@ the [rustunes](https://github.com/fbiba/rustunes) project's research.
   as Voice Memos are never removed, even with `remove-others on`.
 
 rustunes worked this out on iOS 26 and 27; betterTunes has been run on iOS
-10.3.3 (iPad Air). iOS 6 and 8 may differ, so try `bt sync run --dry-run`
+10.3.3. iOS 6 and 8 may differ, so try `bt sync run --dry-run`
 first, then a small playlist.
 
 ### Syncing classic iPods
@@ -235,7 +235,7 @@ video in them (mp4, m4v, mov, mkv, avi, webm, ...) goes on the device, files
 added to the folders later included:
 
 ```sh
-bt sync videos add ~/Movies/Seriale ~/Downloads/clip.mkv
+bt sync videos add ~/Movies/TV ~/Downloads/clip.mkv
 bt sync videos add --as home ~/Movies/Holidays     # movie, tv, music-video or home
 bt sync videos list                                # what each video was taken to be
 bt sync videos remove ~/Downloads/clip.mkv
@@ -247,8 +247,8 @@ playlist go on the device too.
 
 What a video is, and its titles, come from the kind you gave its folder, then
 the file's tags (as iTunes writes them), then its name. Release names are
-understood: `South.Park.S01E08.Starvin'.Marvin.1080p.BluRay.mp4` is episode 8
-of season 1 of South Park, "Starvin' Marvin", and goes under TV Shows,
+understood: `Some.Show.S01E08.The.Episode.1080p.BluRay.mp4` is episode 8
+of season 1 of "Some Show", titled "The Episode", and goes under TV Shows,
 grouped by show and season; a name without an episode number is a movie
 (`Some.Film.2019.1080p.mkv` is "Some Film", 2019). A show missing from the
 name is taken from the folder (skipping "Season 1" folders).
@@ -281,7 +281,7 @@ Both go over the device's file service (AFC), with no jailbreak.
   device, which rebuilds the database from `DCIM`. Open Photos once it's
   back. What only the database knew is forgotten: albums made on the device
   and edits. The photos themselves stay.
-- **Moving a synced album** (say "Camera", photos synced from a computer
+- **Moving a synced album** (photos synced from a computer, say from
   before the phone was erased) does the same with the album's photos. They
   are first copied to the computer (kept in `backups/` in betterTunes' data
   folder), and the synced copies are deleted only once the rebuilt Camera
@@ -350,9 +350,6 @@ Planned:
 
 Later, maybe: devices beyond Apple's, such as Pocket PCs and Nokia and Sony
 Ericsson phones.
-
-Known bugs: on the iPod touch 1G, some covers (for example "All Night" by
-The Dare) show partly broken.
 
 ## Project layout
 

@@ -991,7 +991,7 @@ fn videos(
     Ok(ExitCode::SUCCESS)
 }
 
-/// A video as the device will file it: "TV show: South Park S01E08 Starvin' Marvin".
+/// A video as the device will file it: "TV show: Some Show S01E08 The Episode".
 pub(crate) fn video_name(t: &bettertunes_core::Track) -> String {
     let kind = t.video_kind_or_guess();
     let title = t.title.as_deref().unwrap_or("(untitled)");

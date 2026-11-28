@@ -9,8 +9,8 @@
 //! titles come from, in order: the kind the user gave the file or folder,
 //! the file's own tags (as iTunes writes them: `show`, `season_number`,
 //! `episode_sort`, `media_type`, ...), and its name. Names like
-//! `South.Park.S01E08.Starvin'.Marvin.1080p.BluRay.mp4` become episode 8 of
-//! season 1 of "South Park", titled "Starvin' Marvin". What ffprobe reports
+//! `Some.Show.S01E08.The.Episode.1080p.BluRay.mp4` become episode 8 of
+//! season 1 of "Some Show", titled "The Episode". What ffprobe reports
 //! is cached by path, size and date.
 
 use crate::{Track, VideoKind};
@@ -266,7 +266,7 @@ fn parse_name(path: &Path) -> Name {
     } else {
         stem.replace(['.', '_'], " ")
     };
-    // Abbreviations keep their dots ("Mr.Hankey" is "Mr. Hankey").
+    // Abbreviations keep their dots ("Mr.Smith" is "Mr. Smith").
     let words: Vec<String> = spaced
         .split_whitespace()
         .map(|w| {
@@ -436,19 +436,19 @@ mod tests {
     #[test]
     fn reads_episodes_from_release_names() {
         let t = described(
-            "/m/Seriale/South Park/South.Park.S01E08.Starvin'.Marvin.1080p.Bluray.AV1.Opus.AV1D.mp4",
+            "/m/TV/Some Show/Some.Show.S01E08.The.Episode.1080p.Bluray.AV1.Opus.mp4",
             &[],
         );
         assert_eq!(t.video_kind, Some(VideoKind::TvShow));
-        assert_eq!(t.show.as_deref(), Some("South Park"));
+        assert_eq!(t.show.as_deref(), Some("Some Show"));
         assert_eq!((t.season, t.episode), (Some(1), Some(8)));
-        assert_eq!(t.title.as_deref(), Some("Starvin' Marvin"));
+        assert_eq!(t.title.as_deref(), Some("The Episode"));
         assert_eq!(t.episode_id.as_deref(), Some("S01E08"));
         let t = described(
-            "/m/South.Park.S01E09.Mr.Hankey.the.Christmas.Poo.1080p.m4v",
+            "/m/Some.Show.S01E09.Mr.Smith.Goes.Home.1080p.m4v",
             &[],
         );
-        assert_eq!(t.title.as_deref(), Some("Mr. Hankey the Christmas Poo"));
+        assert_eq!(t.title.as_deref(), Some("Mr. Smith Goes Home"));
 
         // No show in the name: the folder above "Season 2".
         let t = described("/tv/The Wire/Season 2/1x03 - Hot Shots.mkv", &[]);
@@ -491,13 +491,13 @@ mod tests {
 
     #[test]
     fn reads_ffprobe_output() {
-        let p = parse_probe("duration=1327.242567\nTAG:major_brand=mp42\nTAG:show=South Park\n");
+        let p = parse_probe("duration=1327.242567\nTAG:major_brand=mp42\nTAG:show=Some Show\n");
         assert_eq!(p.duration_ms, 1_327_242);
-        assert_eq!(p.tags["show"], "South Park");
+        assert_eq!(p.tags["show"], "Some Show");
         assert_eq!(episode_marker("S01E08"), Some((1, 8)));
         assert_eq!(episode_marker("s1e10e11"), Some((1, 10)));
         assert_eq!(episode_marker("1x08"), Some((1, 8)));
         assert_eq!(episode_marker("1080p"), None);
-        assert_eq!(episode_marker("Starvin'"), None);
+        assert_eq!(episode_marker("Episode"), None);
     }
 }

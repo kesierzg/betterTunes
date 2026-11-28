@@ -744,7 +744,7 @@ fn local_parts(unix: f64) -> (i32, u32, u32, u32, u32, u32) {
     )
 }
 
-/// "2026-06-26 19.31.54 Label.m4a": sorts by date, and safe in file names.
+/// "2024-05-01 18.30.00 Label.m4a": sorts by date, and safe in file names.
 fn memo_name(m: &Memo) -> String {
     let (y, mo, d, h, mi, s) = local_parts(m.date);
     let ext = m.file.rsplit('.').next().unwrap_or("m4a");
@@ -1050,7 +1050,7 @@ fn date_from_name(name: &str) -> Option<f64> {
     (t > 0).then_some(t as f64)
 }
 
-/// "2026-06-26 19.31.54 Idea" -> "Idea"; other names stay.
+/// "2024-05-01 18.30.00 Idea" -> "Idea"; other names stay.
 fn strip_date_prefix(s: &str) -> &str {
     let b = s.as_bytes();
     let dated = b.len() >= 19

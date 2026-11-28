@@ -953,11 +953,11 @@ mod tests {
         // One of them a TV episode.
         db.tracks[2] = DbTrack {
             media_type: media::TV_SHOW,
-            show: Some("South Park".into()),
+            show: Some("Some Show".into()),
             episode_id: Some("S01E08".into()),
             season: 1,
             episode: 8,
-            description: Some("Cartman sells his Ethiopian".into()),
+            description: Some("What happens in it".into()),
             location: ":iTunes_Control:Music:F01:102.m4v".into(),
             ..db.tracks[2].clone()
         };
