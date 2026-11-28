@@ -91,7 +91,19 @@ enum MemosCommand {
     /// Add audio files (.m4a) to Voice Memos, labelled with their file
     /// names and dated by their modification times. Close Voice Memos on
     /// the device first.
-    Import { files: Vec<PathBuf> },
+    Import {
+        files: Vec<PathBuf>,
+        /// The label to show, for a single file (otherwise the file name).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Delete voice memos, by the name `bt memos list` shows (or its start).
+    /// Close Voice Memos on the device first.
+    Delete {
+        names: Vec<String>,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 fn fail(e: impl std::fmt::Display) -> String {
@@ -792,7 +804,12 @@ pub fn memos(args: MemosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
         match args.command {
             MemosCommand::List => {
                 for m in &memos {
-                    writeln!(out, "{}  ({:.0}s)", memo_name(m), m.duration).map_err(fail)?;
+                    let length = if m.duration > 0.0 {
+                        format!("{}:{:02}", m.duration as u64 / 60, m.duration as u64 % 60)
+                    } else {
+                        "length unknown".into()
+                    };
+                    writeln!(out, "{}  ({length})", memo_name(m)).map_err(fail)?;
                 }
                 writeln!(out, "{} voice memos", memos.len()).map_err(fail)?;
             }
@@ -827,8 +844,49 @@ pub fn memos(args: MemosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                 )
                 .map_err(fail)?;
             }
-            MemosCommand::Import { files } => {
-                let added = import_memos(&mut afc, &db, &memos, &files)?;
+            MemosCommand::Delete { names, yes } => {
+                let chosen: Vec<&Memo> = memos
+                    .iter()
+                    .filter(|m| {
+                        let shown = memo_name(m);
+                        names
+                            .iter()
+                            .any(|n| shown.starts_with(n.as_str()) || m.file == *n)
+                    })
+                    .collect();
+                if chosen.is_empty() {
+                    return Err("no voice memo matches (see `bt memos list`)".into());
+                }
+                for m in &chosen {
+                    writeln!(out, "  {}", memo_name(m)).map_err(fail)?;
+                }
+                if !confirm(
+                    &format!("Delete these {} voice memos from the device?", chosen.len()),
+                    yes,
+                )? {
+                    return Ok(());
+                }
+                let files: Vec<String> = chosen.iter().map(|m| m.file.clone()).collect();
+                edit_memo_db(&mut afc, &db, |conn| {
+                    for f in &files {
+                        conn.execute("DELETE FROM ZRECORDING WHERE ZPATH LIKE '%/' || ?1", [f])
+                            .map_err(fail)?;
+                    }
+                    Ok(())
+                })?;
+                for f in &files {
+                    let path = format!("{RECORDINGS}/{f}");
+                    if afc.file_info(&path).map_err(fail)?.is_some() {
+                        afc.remove(&path).map_err(fail)?;
+                    }
+                }
+                writeln!(out, "Deleted {} voice memos.", files.len()).map_err(fail)?;
+            }
+            MemosCommand::Import { files, label } => {
+                if label.is_some() && files.len() != 1 {
+                    return Err("--label is for importing one file".into());
+                }
+                let added = import_memos(&mut afc, &db, &memos, &files, label.as_deref())?;
                 writeln!(
                     out,
                     "Added {added} voice memos. If Voice Memos was open on the device, close it \
@@ -846,6 +904,48 @@ pub fn memos(args: MemosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+/// Copies Voice Memos' database here, lets `edit` change it, and puts it
+/// back as one file (its journal folded in, the device's removed).
+fn edit_memo_db(
+    afc: &mut Afc,
+    db: &str,
+    edit: impl FnOnce(&rusqlite::Connection) -> Result<(), String>,
+) -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("bettertunes-memodb-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(fail)?;
+    let local = dir.join("Recordings.db");
+    let result = (|| {
+        for suffix in ["", "-wal", "-shm"] {
+            let p = format!("{db}{suffix}");
+            if afc.file_info(&p).map_err(fail)?.is_some() {
+                std::fs::write(
+                    dir.join(format!("Recordings.db{suffix}")),
+                    afc.read_file(&p).map_err(fail)?,
+                )
+                .map_err(fail)?;
+            }
+        }
+        let conn = rusqlite::Connection::open(&local).map_err(fail)?;
+        edit(&conn)?;
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(fail)?;
+        conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))
+            .map_err(fail)?;
+        drop(conn);
+        let bytes = std::fs::read(&local).map_err(fail)?;
+        for suffix in ["-wal", "-shm"] {
+            let p = format!("{db}{suffix}");
+            if afc.file_info(&p).map_err(fail)?.is_some() {
+                afc.remove(&p).map_err(fail)?;
+            }
+        }
+        afc.write_file(db, &bytes[..]).map_err(fail)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 /// Length of an audio file in seconds, from ffprobe or afinfo.
@@ -872,6 +972,7 @@ fn import_memos(
     db: &str,
     existing: &[Memo],
     files: &[PathBuf],
+    label: Option<&str>,
 ) -> Result<usize, String> {
     if afc.file_info(db).map_err(fail)?.is_none() {
         return Err(
@@ -922,15 +1023,31 @@ fn import_memos(
                 |r| r.get(0),
             )
             .ok();
-        let taken: HashSet<&str> = existing.iter().map(|m| m.file.as_str()).collect();
+        // Names the database lists; unlisted files may be taken over.
+        let listed: Vec<String> = conn
+            .prepare("SELECT ZPATH FROM ZRECORDING")
+            .map_err(fail)?
+            .query_map([], |r| r.get::<_, Option<String>>(0))
+            .map_err(fail)?
+            .filter_map(|p| p.ok().flatten())
+            .filter_map(|p| p.rsplit('/').next().map(str::to_owned))
+            .collect();
+        let _ = existing;
+        let taken: HashSet<&str> = listed.iter().map(String::as_str).collect();
         let mut added = 0;
         for f in files {
             let meta = std::fs::metadata(f).map_err(fail)?;
-            let date = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0.0, |d| d.as_secs_f64());
+            // A recording's own name ("20251019 000921.m4a") dates it best.
+            let file_name = f
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let date = date_from_name(&file_name).unwrap_or_else(|| {
+                meta.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0.0, |d| d.as_secs_f64())
+            });
             let (y, mo, d, h, mi, s) = local_parts(date);
             let ext = f
                 .extension()
@@ -938,25 +1055,33 @@ fn import_memos(
                 .unwrap_or("m4a")
                 .to_ascii_lowercase();
             let mut name = format!("{y:04}{mo:02}{d:02} {h:02}{mi:02}{s:02}.{ext}");
-            let mut n = 1;
-            while taken.contains(name.as_str())
-                || afc
+            let size_of = |afc: &mut Afc, name: &str| -> Result<Option<u64>, String> {
+                Ok(afc
                     .file_info(&format!("{RECORDINGS}/{name}"))
                     .map_err(fail)?
-                    .is_some()
-            {
-                n += 1;
-                name = format!("{y:04}{mo:02}{d:02} {h:02}{mi:02}{s:02} {n}.{ext}");
+                    .and_then(|i| i.get("st_size")?.parse().ok()))
+            };
+            // The same recording already there but not listed (dropped from
+            // the list) is listed again rather than copied twice.
+            let already =
+                !taken.contains(name.as_str()) && size_of(afc, &name)? == Some(meta.len());
+            if !already {
+                let mut n = 1;
+                while taken.contains(name.as_str()) || size_of(afc, &name)?.is_some() {
+                    n += 1;
+                    name = format!("{y:04}{mo:02}{d:02} {h:02}{mi:02}{s:02} {n}.{ext}");
+                }
+                let data = std::fs::read(f).map_err(fail)?;
+                afc.write_file(&format!("{RECORDINGS}/{name}"), &data[..])
+                    .map_err(fail)?;
             }
-            let data = std::fs::read(f).map_err(fail)?;
-            afc.write_file(&format!("{RECORDINGS}/{name}"), &data[..])
-                .map_err(fail)?;
-            let label = f
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                // An exported memo's name starts with its date; keep the rest.
+            // An exported memo's name starts with its date; the rest is its
+            // label. A bare recording name ("20251019 000921") has none.
+            let label = label
+                .map(str::to_owned)
+                .or_else(|| f.file_stem().map(|s| s.to_string_lossy().into_owned()))
                 .map(|s| strip_date_prefix(&s).to_owned())
-                .filter(|s| !s.is_empty());
+                .filter(|s| !s.is_empty() && date_from_name(&format!("{s}.m4a")).is_none());
             max += 1;
             let mut fields: Vec<(&str, rusqlite::types::Value)> = vec![
                 ("Z_PK", max.into()),

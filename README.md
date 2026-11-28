@@ -32,8 +32,8 @@ than into Voice Memos.
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes. Works on current macOS, which no longer recognises it, by talking to it over USB directly. |
 | **iPhones and iPads** (iOS 5+) | Sync without a jailbreak, through the device's own sync service as iTunes does: adds songs with covers, and movies, TV episodes, music videos and home videos into the Videos/TV app; creates and updates playlists, and optionally removes what isn't chosen. Play counts, ratings and playlist edits made on the device go back to iTunes with `bt pull` (no more "Name 1" copies). Tested on iOS 10.3.3. |
 | **Classic iPods** (3G "2003", 4G, 5G video, mini, early nanos) | Sync onto the disk, adding to the database that's there without changing what's already on the iPod; covers and videos on the iPod video; play counts and On-The-Go playlists back to iTunes. **Untested on a real iPod yet.** iPod classic and later nanos (signed databases) aren't supported. |
-| **Photos** (iOS 5+) | Copy the Camera Roll to the computer (only new files on later runs); put photos from the computer into the Camera Roll (not a read-only synced album); move an album iTunes synced into the Camera Roll. Export tested on iOS 6.1.3; import is new. |
-| **Voice memos** (iOS 5+) | Copy them to the computer, named by date and label, including recordings Voice Memos lost track of; add audio files from the computer to Voice Memos. Tested on iOS 6.1.3; the format matches iOS 10. |
+| **Photos** (iOS 5+) | Copy the Camera Roll to the computer (only new files on later runs); put photos from the computer into the Camera Roll (not a read-only synced album); move an album iTunes synced into the Camera Roll. Tested on iOS 6.1.3; importing on iOS 10 is being tried. |
+| **Voice memos** (iOS 5+) | Copy them to the computer, named by date and label, including recordings Voice Memos lost track of; add audio files from the computer to Voice Memos, or delete them. Tested on iOS 6.1.3; iOS 10.3.3 keeps them the same way. |
 | **Conversion** | Lossless and high bit rate songs to AAC (128–320 kbps), like iTunes' "Convert higher bit rate songs", using `afconvert` on macOS or `ffmpeg`; videos to what the device plays (ffmpeg). Converted files are cached. |
 
 ## Build
@@ -119,6 +119,8 @@ bt photos move-to-camera-roll NAME           # a synced album into the Camera Ro
 bt memos list                 # voice memos on the device
 bt memos export ~/Voice\ Memos  # copy them here, "2024-05-01 18.30.00 Label.m4a"
 bt memos import a.m4a b.m4a   # add them to Voice Memos
+bt memos import --label "Idea" a.m4a        # with the name to show
+bt memos delete "2024-05-01 18.30.00"       # by the name `bt memos list` shows
 
 bt device rename "New name"   # rename an iPhone or iPod touch
 bt device set-clock           # set its clock from this computer (syncing does too)
@@ -290,8 +292,13 @@ Both go over the device's file service (AFC), with no jailbreak.
   Memos' database (`Recordings.db`). Export names them by date and label
   and dates the files; recordings missing from the database are exported
   too. Import copies the files over and adds them to the database, labelled
-  with their file names (an exported memo keeps its label) and dated by
-  their modification times. Close Voice Memos on the device first.
+  with their file names (an exported memo keeps its label, `--label` sets
+  one) and dated by their names ("20240501 183000.m4a", as the device names
+  recordings) or modification times. A recording that's on the device but
+  missing from the list is listed again rather than copied twice, so
+  importing a memo's copy from the iTunes library brings back one Voice
+  Memos lost. Delete removes the file and its entry. Close Voice Memos on
+  the device first.
 
 ### Bringing changes back
 

@@ -444,10 +444,7 @@ mod tests {
         assert_eq!((t.season, t.episode), (Some(1), Some(8)));
         assert_eq!(t.title.as_deref(), Some("The Episode"));
         assert_eq!(t.episode_id.as_deref(), Some("S01E08"));
-        let t = described(
-            "/m/Some.Show.S01E09.Mr.Smith.Goes.Home.1080p.m4v",
-            &[],
-        );
+        let t = described("/m/Some.Show.S01E09.Mr.Smith.Goes.Home.1080p.m4v", &[]);
         assert_eq!(t.title.as_deref(), Some("Mr. Smith Goes Home"));
 
         // No show in the name: the folder above "Season 2".
