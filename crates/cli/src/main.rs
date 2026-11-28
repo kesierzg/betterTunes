@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 mod classic;
 mod device;
+mod media;
 mod phone;
 mod progress;
 mod pull;
@@ -41,6 +42,15 @@ struct Cli {
 enum Command {
     /// List connected iPhones, iPod touches and mounted iPods.
     Devices,
+    /// Let another computer sync the devices plugged into this one: serve
+    /// them, including ones only betterTunes can drive (first iPod touch),
+    /// as a usbmuxd socket. Forward it with `ssh -L` and set
+    /// USBMUXD_SOCKET_ADDRESS to it there. Runs until stopped.
+    ServeUsb {
+        /// Where to listen.
+        #[arg(default_value = "/tmp/bt-relay.sock")]
+        socket: PathBuf,
+    },
     /// Pair an iPod touch or iPhone that only betterTunes can reach (such as
     /// a first-generation iPod touch on current macOS). This stores
     /// betterTunes' certificates on the device, as iTunes does.
@@ -67,6 +77,11 @@ enum Command {
     },
     /// Back up or clear the music on an iPhone or iPod touch.
     Device(device::DeviceArgs),
+    /// Photos: copy the Camera Roll off the device, put photos from here
+    /// into it, or move a synced album into it.
+    Photos(media::PhotosArgs),
+    /// Voice memos: copy them off the device, or onto it.
+    Memos(media::MemosArgs),
     /// Show or choose the library to use, e.g. another Mac's mounted over
     /// the network: `bt library /Volumes/macOS/Users/me/Music/iTunes`.
     Library {
@@ -149,8 +164,20 @@ fn main() -> ExitCode {
     let out = &mut io::stdout().lock();
     let result = match command {
         Command::Devices => list_devices(out),
+        Command::ServeUsb { socket } => {
+            eprintln!("bt: serving devices on {} (ctrl-c stops)", socket.display());
+            match bettertunes_device::relay::serve(&socket, |m| eprintln!("bt: {m}")) {
+                Ok(()) => Ok(ExitCode::SUCCESS),
+                Err(e) => {
+                    eprintln!("bt: {e}");
+                    Ok(ExitCode::FAILURE)
+                }
+            }
+        }
         Command::Pair { udid } => pair(udid.as_deref(), out),
         Command::Device(args) => device::run(args, out),
+        Command::Photos(args) => media::photos(args, out),
+        Command::Memos(args) => media::memos(args, out),
         Command::Pull {
             device,
             script,
@@ -368,16 +395,23 @@ fn device_summary(d: &Device) -> bettertunes_device::Result<String> {
     if let Some(name) = name {
         s += &format!(", \"{name}\"");
     }
-    if !paired && d.connection().contains("direct") {
+    if !paired {
         s += " (not paired: see `bt pair`)";
     }
     Ok(s)
 }
 
 fn pair(udid: Option<&str>, out: &mut impl Write) -> io::Result<ExitCode> {
+    // A UDID or its start; without one, the device that isn't paired yet.
     let devices: Vec<_> = find_devices(|e| eprintln!("bt: {e}"))
         .into_iter()
-        .filter(|d| udid.is_none_or(|u| d.udid == u))
+        .filter(|d| match udid {
+            Some(u) => d
+                .udid
+                .to_ascii_lowercase()
+                .starts_with(&u.to_ascii_lowercase()),
+            None => d.session().is_err(),
+        })
         .collect();
     let [d] = &devices[..] else {
         eprintln!(
@@ -386,7 +420,7 @@ fn pair(udid: Option<&str>, out: &mut impl Write) -> io::Result<ExitCode> {
         );
         return Ok(ExitCode::FAILURE);
     };
-    if d.pair_record().ok().flatten().is_some() {
+    if d.session().is_ok() {
         writeln!(out, "{} is already paired.", d.udid)?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -513,9 +547,12 @@ fn report(
             }
         }
         Command::Devices
+        | Command::ServeUsb { .. }
         | Command::Pair { .. }
         | Command::Sync(_)
         | Command::Device(_)
+        | Command::Photos(_)
+        | Command::Memos(_)
         | Command::Library { .. }
         | Command::Pull { .. } => {
             unreachable!("handled separately")

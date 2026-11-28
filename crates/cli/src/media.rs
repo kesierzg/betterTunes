@@ -1,0 +1,1124 @@
+//! `bt photos` and `bt memos`: photos and voice memos between a computer
+//! and an iPhone, iPad or iPod touch (iOS 5 and later), over AFC.
+//!
+//! - Photos taken on the device (the Camera Roll, `DCIM`) are copied off
+//!   as they are; later exports only copy what's new.
+//! - Photos from a computer go into the Camera Roll, not into a synced,
+//!   read-only album as iTunes puts them: the files are added to `DCIM`
+//!   and the device's photo database (`PhotoData/Photos.sqlite`) is
+//!   removed, so that after a restart the device rebuilds it from `DCIM`.
+//!   That forgets what only the database knew (albums made on the device,
+//!   edits); the files themselves stay.
+//! - An album synced from a computer can be moved into the Camera Roll the
+//!   same way; its synced copies are deleted only once the rebuilt Camera
+//!   Roll has them.
+//! - Voice memos (`Recordings`) are copied off named by date and label, and
+//!   copied on with an entry in the Voice Memos database.
+
+use bettertunes_core::profile;
+use bettertunes_device::afc::{self, Afc};
+use bettertunes_device::Device;
+use clap::{Args, Subcommand};
+use std::collections::HashSet;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Seconds from 1970 to 2001, where Core Data counts from.
+const APPLE_EPOCH: f64 = 978_307_200.0;
+const PHOTO_DB: &str = "/PhotoData/Photos.sqlite";
+const DCIM_COUNTER: &str = "/PhotoData/MISC/DCIM_APPLE.plist";
+const RECORDINGS: &str = "/Recordings";
+
+#[derive(Args)]
+pub struct PhotosArgs {
+    /// UDID (or its start) of the device; needed only when several are
+    /// connected.
+    #[arg(short, long, global = true)]
+    device: Option<String>,
+    #[command(subcommand)]
+    command: PhotosCommand,
+}
+
+#[derive(Subcommand)]
+enum PhotosCommand {
+    /// Copy the Camera Roll (or a synced album) to a folder here. Files
+    /// already there are skipped, so running it again copies only new ones.
+    Export {
+        dir: PathBuf,
+        /// A synced album instead of the Camera Roll.
+        #[arg(long)]
+        album: Option<String>,
+    },
+    /// Put photos and videos from this computer into the Camera Roll. The
+    /// device restarts and rebuilds its photo library (albums made on it
+    /// and edits are forgotten).
+    Import {
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Move an album synced from a computer (by iTunes) into the Camera
+    /// Roll. Its photos are first copied here as a backup; the synced
+    /// copies are deleted once the rebuilt Camera Roll has them.
+    MoveToCameraRoll {
+        album: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List the Camera Roll and the albums.
+    List,
+}
+
+#[derive(Args)]
+pub struct MemosArgs {
+    /// UDID (or its start) of the device; needed only when several are
+    /// connected.
+    #[arg(short, long, global = true)]
+    device: Option<String>,
+    #[command(subcommand)]
+    command: MemosCommand,
+}
+
+#[derive(Subcommand)]
+enum MemosCommand {
+    /// List the voice memos.
+    List,
+    /// Copy the voice memos to a folder here, named by date and label.
+    /// Ones already there are skipped.
+    Export { dir: PathBuf },
+    /// Add audio files (.m4a) to Voice Memos, labelled with their file
+    /// names and dated by their modification times. Close Voice Memos on
+    /// the device first.
+    Import { files: Vec<PathBuf> },
+}
+
+fn fail(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+fn afc_of(device: &Device) -> Result<Afc, String> {
+    Ok(Afc::new(device.start_service(afc::SERVICE).map_err(fail)?))
+}
+
+/// Copies a database (with its journal) off the device and hands `read`
+/// the local copy. Without the database, `read` isn't called.
+fn with_db<T>(
+    afc: &mut Afc,
+    path: &str,
+    read: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    if afc.file_info(path).map_err(fail)?.is_none() {
+        return Ok(None);
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "bettertunes-media-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).map_err(fail)?;
+    let name = path.rsplit('/').next().unwrap_or("db");
+    let result = (|| {
+        for suffix in ["", "-wal", "-shm"] {
+            let p = format!("{path}{suffix}");
+            if afc.file_info(&p).map_err(fail)?.is_some() {
+                let data = afc.read_file(&p).map_err(fail)?;
+                std::fs::write(dir.join(format!("{name}{suffix}")), data).map_err(fail)?;
+            }
+        }
+        read(&dir.join(name))
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result.map(Some)
+}
+
+/// A photo or video in the device's photo library.
+#[derive(Debug, Clone)]
+struct Asset {
+    /// Relative to the media root: "DCIM/100APPLE/IMG_0001.JPG".
+    path: String,
+}
+
+#[derive(Debug, Default)]
+struct Library {
+    camera_roll: Vec<Asset>,
+    /// Albums by title, with their photos; synced ones flagged.
+    albums: Vec<(String, bool, Vec<Asset>)>,
+}
+
+/// Reads the photo database. Albums are linked to photos through a
+/// many-to-many table whose name depends on the model version
+/// (`Z_8ASSETS` on iOS 6), so it's looked up.
+fn read_photos(db: &Path) -> Result<Library, String> {
+    let conn = rusqlite::Connection::open(db).map_err(fail)?;
+    let asset = |dir: String, file: String| Asset {
+        path: format!("{dir}/{file}"),
+    };
+    let mut lib = Library::default();
+    let mut q = conn
+        .prepare(
+            "SELECT ZDIRECTORY, ZFILENAME FROM ZGENERICASSET
+             WHERE ZDIRECTORY LIKE 'DCIM/%' ORDER BY ZDATECREATED",
+        )
+        .map_err(fail)?;
+    lib.camera_roll = q
+        .query_map([], |r| Ok(asset(r.get(0)?, r.get(1)?)))
+        .map_err(fail)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(fail)?;
+    // The link table: Z_<n>ASSETS with columns Z_<n>ALBUMS and Z_<m>ASSETS.
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'Z\\_%ASSETS' ESCAPE '\\'")
+        .map_err(fail)?
+        .query_map([], |r| r.get(0))
+        .map_err(fail)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(fail)?;
+    let mut link = None;
+    for t in tables {
+        let cols: Vec<String> = conn
+            .prepare(&format!("PRAGMA table_info({t})"))
+            .map_err(fail)?
+            .query_map([], |r| r.get(1))
+            .map_err(fail)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(fail)?;
+        let albums = cols.iter().find(|c| c.ends_with("ALBUMS"));
+        let assets = cols
+            .iter()
+            .find(|c| c.ends_with("ASSETS") && !c.starts_with("Z_FOK"));
+        if let (Some(a), Some(b)) = (albums, assets) {
+            link = Some((t.clone(), a.clone(), b.clone()));
+        }
+    }
+    let mut q = conn
+        .prepare("SELECT Z_PK, ZTITLE, ZKIND FROM ZGENERICALBUM WHERE ZTITLE IS NOT NULL")
+        .map_err(fail)?;
+    let albums: Vec<(i64, String, i64)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(fail)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(fail)?;
+    for (pk, title, kind) in albums {
+        // 2: made on the device; 1550: synced from a computer.
+        if kind != 2 && kind != 1550 && kind != 1551 {
+            continue;
+        }
+        let mut photos = Vec::new();
+        if let Some((t, a, b)) = &link {
+            let mut q = conn
+                .prepare(&format!(
+                    "SELECT g.ZDIRECTORY, g.ZFILENAME FROM {t} l JOIN ZGENERICASSET g ON g.Z_PK = l.{b}
+                     WHERE l.{a} = ?1"
+                ))
+                .map_err(fail)?;
+            photos = q
+                .query_map([pk], |r| Ok(asset(r.get(0)?, r.get(1)?)))
+                .map_err(fail)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(fail)?;
+        }
+        lib.albums.push((title, kind != 2, photos));
+    }
+    Ok(lib)
+}
+
+fn photo_library(afc: &mut Afc) -> Result<Library, String> {
+    Ok(with_db(afc, PHOTO_DB, read_photos)?.unwrap_or_default())
+}
+
+/// Copies `files` (relative to the media root) into `dir`, keeping their
+/// folders under `strip`. Returns how many were copied and skipped.
+fn download(
+    afc: &mut Afc,
+    files: &[String],
+    strip: &str,
+    dir: &Path,
+    out: &mut impl Write,
+) -> Result<(usize, usize), String> {
+    let (mut copied, mut skipped) = (0, 0);
+    for (i, f) in files.iter().enumerate() {
+        // With no prefix to strip, files go in flat.
+        let rel = if strip.is_empty() {
+            f.rsplit('/').next().unwrap_or(f)
+        } else {
+            f.strip_prefix(strip).unwrap_or(f).trim_start_matches('/')
+        };
+        let dest = dir.join(rel);
+        let info = afc.file_info(&format!("/{f}")).map_err(fail)?;
+        let Some(info) = info else { continue };
+        let size: u64 = info
+            .get("st_size")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if std::fs::metadata(&dest).is_ok_and(|m| m.len() == size) {
+            skipped += 1;
+            continue;
+        }
+        write!(out, "\r  {} of {}: {rel}        ", i + 1, files.len()).map_err(fail)?;
+        out.flush().map_err(fail)?;
+        let data = afc.read_file(&format!("/{f}")).map_err(fail)?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(fail)?;
+        }
+        let tmp = dest.with_extension("part");
+        std::fs::write(&tmp, &data).map_err(fail)?;
+        if let Some(ns) = info.get("st_mtime").and_then(|s| s.parse::<u64>().ok()) {
+            let when = UNIX_EPOCH + Duration::from_nanos(ns);
+            if let Ok(file) = std::fs::File::options().write(true).open(&tmp) {
+                let _ = file.set_modified(when);
+            }
+        }
+        std::fs::rename(&tmp, &dest).map_err(fail)?;
+        copied += 1;
+    }
+    if copied > 0 {
+        writeln!(out).map_err(fail)?;
+    }
+    Ok((copied, skipped))
+}
+
+pub fn photos(args: PhotosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
+    let Some(device) = crate::device::pick(args.device.as_deref()) else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let result = match args.command {
+        PhotosCommand::List => list_photos(&device, out),
+        PhotosCommand::Export { dir, album } => export_photos(&device, &dir, album.as_deref(), out),
+        PhotosCommand::Import { paths, yes } => import_photos(&device, &paths, yes, out),
+        PhotosCommand::MoveToCameraRoll { album, yes } => move_album(&device, &album, yes, out),
+    };
+    match result {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(e) => {
+            eprintln!("bt: {e}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn list_photos(device: &Device, out: &mut impl Write) -> Result<(), String> {
+    let mut afc = afc_of(device)?;
+    let lib = photo_library(&mut afc)?;
+    writeln!(
+        out,
+        "Camera Roll: {} photos and videos",
+        lib.camera_roll.len()
+    )
+    .map_err(fail)?;
+    for (title, synced, photos) in &lib.albums {
+        let kind = if *synced { "synced album" } else { "album" };
+        writeln!(out, "{title} ({kind}): {}", photos.len()).map_err(fail)?;
+    }
+    Ok(())
+}
+
+/// Every file under `DCIM`, as the Camera Roll holds them.
+fn dcim_files(afc: &mut Afc) -> Result<Vec<String>, String> {
+    let mut files: Vec<String> = afc
+        .walk("/DCIM")
+        .map_err(fail)?
+        .into_iter()
+        .filter(|e| e.size.is_some())
+        .map(|e| e.path.trim_start_matches('/').to_owned())
+        .filter(|p| !p.contains("/.") && p.split('/').nth(1).is_some_and(|d| d.ends_with("APPLE")))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+fn export_photos(
+    device: &Device,
+    dir: &Path,
+    album: Option<&str>,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let mut afc = afc_of(device)?;
+    let (files, strip) = match album {
+        None => (dcim_files(&mut afc)?, "DCIM"),
+        Some(name) => {
+            let lib = photo_library(&mut afc)?;
+            let (_, _, photos) = lib
+                .albums
+                .iter()
+                .find(|(t, _, _)| t == name)
+                .ok_or_else(|| format!("no album named {name:?} (see `bt photos list`)"))?;
+            (photos.iter().map(|a| a.path.clone()).collect(), "")
+        }
+    };
+    let dir = match album {
+        Some(name) => dir.join(name),
+        None => dir.to_path_buf(),
+    };
+    let (copied, skipped) = download(&mut afc, &files, strip, &dir, out)?;
+    writeln!(
+        out,
+        "Copied {copied} files to {} ({skipped} were there already).",
+        dir.display()
+    )
+    .map_err(fail)?;
+    Ok(())
+}
+
+/// Photo and video files at `paths` (files, or folders searched).
+fn local_media(paths: &[PathBuf]) -> Vec<PathBuf> {
+    fn collect(p: &Path, out: &mut Vec<PathBuf>) {
+        if p.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(p) {
+                let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+                entries.sort();
+                for e in entries {
+                    if !e
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                    {
+                        collect(&e, out);
+                    }
+                }
+            }
+        } else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            ["jpg", "jpeg", "png", "mov", "mp4", "m4v", "heic"]
+                .contains(&e.to_ascii_lowercase().as_str())
+        }) {
+            out.push(p.to_path_buf());
+        }
+    }
+    let mut out = Vec::new();
+    for p in paths {
+        collect(p, &mut out);
+    }
+    out
+}
+
+/// Puts `files` into a new Camera Roll folder with names the camera would
+/// give them, moving the camera's counter past them. Returns their paths.
+fn add_to_dcim(
+    afc: &mut Afc,
+    files: &[(String, Vec<u8>)],
+    out: &mut impl Write,
+) -> Result<Vec<String>, String> {
+    let mut counter: plist::Dictionary = match afc.file_info(DCIM_COUNTER).map_err(fail)? {
+        Some(_) => plist::from_bytes(&afc.read_file(DCIM_COUNTER).map_err(fail)?).map_err(fail)?,
+        None => plist::Dictionary::new(),
+    };
+    let number = |d: &plist::Dictionary, k: &str| {
+        d.get(k)
+            .and_then(plist::Value::as_unsigned_integer)
+            .unwrap_or(0)
+    };
+    // The highest folder and file number in use, from the files too.
+    let existing = dcim_files(afc)?;
+    let mut folder = number(&counter, "DCIMLastDirectoryNumber").max(100);
+    let mut last = number(&counter, "DCIMLastFileNumber");
+    for f in &existing {
+        let parts: Vec<&str> = f.split('/').collect();
+        if let Some(n) = parts.get(1).and_then(|d| d.get(..3)?.parse::<u64>().ok()) {
+            folder = folder.max(n);
+        }
+        if let Some(n) = parts
+            .last()
+            .and_then(|n| n.strip_prefix("IMG_")?.get(..4)?.parse::<u64>().ok())
+        {
+            last = last.max(n);
+        }
+    }
+    let used: HashSet<&str> = existing.iter().map(String::as_str).collect();
+    folder += 1;
+    let dir = format!("DCIM/{folder}APPLE");
+    if afc.file_info(&format!("/{dir}")).map_err(fail)?.is_none() {
+        afc.make_dir(&format!("/{dir}")).map_err(fail)?;
+    }
+    let mut placed = Vec::new();
+    for (i, (ext, data)) in files.iter().enumerate() {
+        last += 1;
+        if last > 9999 {
+            return Err("the camera's file numbers ran out (over 9999)".into());
+        }
+        let path = format!("{dir}/IMG_{last:04}.{}", ext.to_ascii_uppercase());
+        if used.contains(path.as_str()) {
+            continue;
+        }
+        write!(out, "\r  Adding {} of {}        ", i + 1, files.len()).map_err(fail)?;
+        out.flush().map_err(fail)?;
+        let written = afc
+            .write_file(&format!("/{path}"), &data[..])
+            .map_err(fail)?;
+        if written != data.len() as u64 {
+            return Err(format!(
+                "copied {written} of {} bytes of {path}",
+                data.len()
+            ));
+        }
+        placed.push(path);
+    }
+    writeln!(out).map_err(fail)?;
+    counter.insert("DCIMLastDirectoryNumber".into(), folder.into());
+    counter.insert("DCIMLastFileNumber".into(), last.into());
+    let mut bytes = Vec::new();
+    plist::to_writer_xml(&mut bytes, &counter).map_err(fail)?;
+    if afc.file_info("/PhotoData/MISC").map_err(fail)?.is_none() {
+        afc.make_dir("/PhotoData/MISC").map_err(fail)?;
+    }
+    afc.write_file(DCIM_COUNTER, &bytes[..]).map_err(fail)?;
+    Ok(placed)
+}
+
+/// Removes the photo database and restarts the device, then waits for the
+/// rebuilt library to list at least `expect` Camera Roll items.
+fn rebuild(device: &Device, expect: usize, out: &mut impl Write) -> Result<Library, String> {
+    let udid = device.udid.clone();
+    {
+        let mut afc = afc_of(device)?;
+        for suffix in ["-wal", "-shm", ""] {
+            let p = format!("{PHOTO_DB}{suffix}");
+            if afc.file_info(&p).map_err(fail)?.is_some() {
+                afc.remove(&p).map_err(fail)?;
+            }
+        }
+    }
+    writeln!(
+        out,
+        "Restarting the device so it rebuilds its photo library..."
+    )
+    .map_err(fail)?;
+    device.restart().map_err(fail)?;
+    // Wait for it to go and come back.
+    std::thread::sleep(Duration::from_secs(20));
+    let start = Instant::now();
+    let device = loop {
+        if let Some(d) = bettertunes_device::find_devices(|_| {})
+            .into_iter()
+            .find(|d| d.udid == udid && d.session().is_ok())
+        {
+            break d;
+        }
+        if start.elapsed() > Duration::from_secs(300) {
+            return Err(
+                "the device didn't come back after restarting; once it has, open Photos on it"
+                    .into(),
+            );
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    };
+    writeln!(
+        out,
+        "The device is back. Unlock it and open the Photos app; waiting for the Camera Roll..."
+    )
+    .map_err(fail)?;
+    let start = Instant::now();
+    let mut last = usize::MAX;
+    loop {
+        let lib = afc_of(&device).and_then(|mut afc| photo_library(&mut afc));
+        if let Ok(lib) = lib {
+            let n = lib.camera_roll.len();
+            if n != last {
+                writeln!(out, "  Camera Roll: {n} of {expect}").map_err(fail)?;
+                last = n;
+            }
+            if n >= expect {
+                return Ok(lib);
+            }
+        }
+        if start.elapsed() > Duration::from_secs(600) {
+            return Err(format!(
+                "the Camera Roll has {last} items, not the {expect} expected; nothing else was changed"
+            ));
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
+fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
+    if yes {
+        return Ok(true);
+    }
+    if !io::IsTerminal::is_terminal(&io::stdin()) {
+        return Err(format!(
+            "{prompt} (pass --yes to go ahead without a terminal)"
+        ));
+    }
+    dialoguer::Confirm::new()
+        .with_prompt(prompt)
+        .default(false)
+        .interact()
+        .map_err(fail)
+}
+
+fn import_photos(
+    device: &Device,
+    paths: &[PathBuf],
+    yes: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let files = local_media(paths);
+    if files.is_empty() {
+        return Err("no photos or videos found there".into());
+    }
+    let mut afc = afc_of(device)?;
+    let before = photo_library(&mut afc)?.camera_roll.len();
+    if !confirm(
+        &format!(
+            "Add {} files to the Camera Roll? The device restarts and rebuilds its photo library \
+             (albums made on it and photo edits are forgotten)",
+            files.len()
+        ),
+        yes,
+    )? {
+        return Ok(());
+    }
+    let data: Vec<(String, Vec<u8>)> = files
+        .iter()
+        .map(|f| {
+            let ext = f.extension().and_then(|e| e.to_str()).unwrap_or("JPG");
+            let ext = if ext.eq_ignore_ascii_case("jpeg") {
+                "JPG"
+            } else {
+                ext
+            };
+            std::fs::read(f).map(|d| (ext.to_owned(), d)).map_err(fail)
+        })
+        .collect::<Result<_, _>>()?;
+    let placed = add_to_dcim(&mut afc, &data, out)?;
+    drop(afc);
+    let lib = rebuild(device, before + placed.len(), out)?;
+    writeln!(
+        out,
+        "Done: the Camera Roll has {} photos and videos ({} added).",
+        lib.camera_roll.len(),
+        placed.len()
+    )
+    .map_err(fail)?;
+    Ok(())
+}
+
+fn move_album(device: &Device, album: &str, yes: bool, out: &mut impl Write) -> Result<(), String> {
+    let mut afc = afc_of(device)?;
+    let lib = photo_library(&mut afc)?;
+    let (_, synced, photos) = lib
+        .albums
+        .iter()
+        .find(|(t, _, _)| t == album)
+        .ok_or_else(|| format!("no album named {album:?} (see `bt photos list`)"))?;
+    if !synced {
+        return Err(format!(
+            "{album:?} was made on the device; only synced albums can be moved"
+        ));
+    }
+    let files: Vec<String> = photos.iter().map(|a| a.path.clone()).collect();
+    let before = lib.camera_roll.len();
+    if !confirm(
+        &format!(
+            "Move {} photos from {album:?} into the Camera Roll ({before} now)? They're copied to \
+             this computer first; the device restarts and rebuilds its photo library",
+            files.len()
+        ),
+        yes,
+    )? {
+        return Ok(());
+    }
+    // 1. A copy here, which is also what goes back on.
+    let backup = profile::data_dir()
+        .map_err(fail)?
+        .join("backups")
+        .join(format!("{}-photos", device.udid))
+        .join(album);
+    writeln!(out, "Copying the album to {}...", backup.display()).map_err(fail)?;
+    download(&mut afc, &files, "", &backup, out)?;
+    // In the album's order, which follows the dates.
+    let data: Vec<(String, Vec<u8>)> = files
+        .iter()
+        .map(|f| {
+            let local = backup.join(f.rsplit('/').next().unwrap_or(f));
+            let ext = f.rsplit('.').next().unwrap_or("JPG").to_owned();
+            std::fs::read(&local).map(|d| (ext, d)).map_err(fail)
+        })
+        .collect::<Result<_, _>>()?;
+    // 2. Into the Camera Roll.
+    let placed = add_to_dcim(&mut afc, &data, out)?;
+    if placed.len() != files.len() {
+        return Err(format!(
+            "only {} of {} were added",
+            placed.len(),
+            files.len()
+        ));
+    }
+    drop(afc);
+    // 3. Rebuilt, and checked.
+    let lib = rebuild(device, before + placed.len(), out)?;
+    writeln!(out, "The Camera Roll has {} items.", lib.camera_roll.len()).map_err(fail)?;
+    // 4. The synced copies and what describes them go; one more rebuild so
+    //    the album isn't listed any more.
+    let device = bettertunes_device::find_devices(|_| {})
+        .into_iter()
+        .find(|d| d.udid == device.udid)
+        .ok_or("the device went away")?;
+    let mut afc = afc_of(&device)?;
+    writeln!(out, "Deleting the synced copies...").map_err(fail)?;
+    for f in &files {
+        let _ = afc.remove(&format!("/{f}"));
+    }
+    remove_photo_sync(&mut afc)?;
+    drop(afc);
+    let lib = rebuild(&device, before + placed.len(), out)?;
+    writeln!(
+        out,
+        "Done: {} photos moved; the Camera Roll has {}. A copy stays in {}.",
+        placed.len(),
+        lib.camera_roll.len(),
+        backup.display()
+    )
+    .map_err(fail)?;
+    Ok(())
+}
+
+/// Removes what iTunes' photo sync left: its catalogue and the synced
+/// photos' folders, so no synced album is rebuilt.
+fn remove_photo_sync(afc: &mut Afc) -> Result<(), String> {
+    for dir in ["/Photos/Sync", "/PhotoData/Sync"] {
+        if afc.file_info(dir).map_err(fail)?.is_none() {
+            continue;
+        }
+        let mut entries = afc.walk(dir).map_err(fail)?;
+        // Files first, then folders deepest first.
+        entries.sort_by_key(|e| (e.size.is_none(), std::cmp::Reverse(e.path.len())));
+        for e in entries {
+            if e.path != dir {
+                let _ = afc.remove(&e.path);
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- Voice memos ----
+
+#[derive(Debug, Clone, PartialEq)]
+struct Memo {
+    /// File name in `Recordings`.
+    file: String,
+    /// Unix time.
+    date: f64,
+    duration: f64,
+    label: Option<String>,
+}
+
+fn read_memos(db: &Path) -> Result<Vec<Memo>, String> {
+    let conn = rusqlite::Connection::open(db).map_err(fail)?;
+    let mut q = conn
+        .prepare("SELECT ZPATH, ZDATE, ZDURATION, ZCUSTOMLABEL FROM ZRECORDING ORDER BY ZDATE")
+        .map_err(fail)?;
+    let memos = q
+        .query_map([], |r| {
+            let path: String = r.get(0)?;
+            Ok(Memo {
+                file: path.rsplit('/').next().unwrap_or_default().to_owned(),
+                date: r.get::<_, Option<f64>>(1)?.unwrap_or(0.0) + APPLE_EPOCH,
+                duration: r.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
+                label: r
+                    .get::<_, Option<String>>(3)?
+                    .filter(|l| !l.trim().is_empty()),
+            })
+        })
+        .map_err(fail)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(fail)?;
+    Ok(memos)
+}
+
+/// Local time parts of a Unix time: year, month, day, hour, minute, second.
+fn local_parts(unix: f64) -> (i32, u32, u32, u32, u32, u32) {
+    let t = unix as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are valid for the call.
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    (
+        tm.tm_year + 1900,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+        tm.tm_sec as u32,
+    )
+}
+
+/// "2026-06-26 19.31.54 Label.m4a": sorts by date, and safe in file names.
+fn memo_name(m: &Memo) -> String {
+    let (y, mo, d, h, mi, s) = local_parts(m.date);
+    let ext = m.file.rsplit('.').next().unwrap_or("m4a");
+    let label = m
+        .label
+        .as_deref()
+        .map(|l| format!(" {}", l.replace(['/', ':'], "-")))
+        .unwrap_or_default();
+    format!("{y:04}-{mo:02}-{d:02} {h:02}.{mi:02}.{s:02}{label}.{ext}")
+}
+
+pub fn memos(args: MemosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
+    let Some(device) = crate::device::pick(args.device.as_deref()) else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let result = (|| -> Result<(), String> {
+        let mut afc = afc_of(&device)?;
+        let db = format!("{RECORDINGS}/Recordings.db");
+        let mut memos = with_db(&mut afc, &db, read_memos)?.unwrap_or_default();
+        // Recordings the database doesn't list (left from before the
+        // device was erased, say) are still memos; their names hold dates.
+        let listed: HashSet<String> = memos.iter().map(|m| m.file.clone()).collect();
+        let orphans: Vec<Memo> = afc
+            .read_dir(RECORDINGS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| {
+                let lower = f.to_ascii_lowercase();
+                (lower.ends_with(".m4a") || lower.ends_with(".caf")) && !listed.contains(f)
+            })
+            .map(|f| Memo {
+                date: date_from_name(&f).unwrap_or(0.0),
+                duration: 0.0,
+                label: None,
+                file: f,
+            })
+            .collect();
+        let unlisted = orphans.len();
+        memos.extend(orphans);
+        memos.sort_by(|a, b| a.date.total_cmp(&b.date));
+        if unlisted > 0 && matches!(args.command, MemosCommand::List) {
+            writeln!(out, "({unlisted} recordings aren't in Voice Memos' list; they're shown and exported too)")
+                .map_err(fail)?;
+        }
+        match args.command {
+            MemosCommand::List => {
+                for m in &memos {
+                    writeln!(out, "{}  ({:.0}s)", memo_name(m), m.duration).map_err(fail)?;
+                }
+                writeln!(out, "{} voice memos", memos.len()).map_err(fail)?;
+            }
+            MemosCommand::Export { dir } => {
+                std::fs::create_dir_all(&dir).map_err(fail)?;
+                let (mut copied, mut skipped) = (0, 0);
+                for m in &memos {
+                    let dest = dir.join(memo_name(m));
+                    let src = format!("{RECORDINGS}/{}", m.file);
+                    let Some(info) = afc.file_info(&src).map_err(fail)? else {
+                        continue;
+                    };
+                    let size: u64 = info
+                        .get("st_size")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    if std::fs::metadata(&dest).is_ok_and(|md| md.len() == size) {
+                        skipped += 1;
+                        continue;
+                    }
+                    std::fs::write(&dest, afc.read_file(&src).map_err(fail)?).map_err(fail)?;
+                    if let Ok(f) = std::fs::File::options().write(true).open(&dest) {
+                        let _ =
+                            f.set_modified(UNIX_EPOCH + Duration::from_secs_f64(m.date.max(0.0)));
+                    }
+                    copied += 1;
+                }
+                writeln!(
+                    out,
+                    "Copied {copied} voice memos to {} ({skipped} were there already).",
+                    dir.display()
+                )
+                .map_err(fail)?;
+            }
+            MemosCommand::Import { files } => {
+                let added = import_memos(&mut afc, &db, &memos, &files)?;
+                writeln!(
+                    out,
+                    "Added {added} voice memos. If Voice Memos was open on the device, close it \
+                     (swipe it away) and open it again."
+                )
+                .map_err(fail)?;
+            }
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(e) => {
+            eprintln!("bt: {e}");
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+/// Length of an audio file in seconds, from ffprobe or afinfo.
+fn audio_seconds(path: &Path) -> Option<f64> {
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Copies `files` into `Recordings` and adds them to the Voice Memos
+/// database, which is rewritten whole (with its journal folded in).
+fn import_memos(
+    afc: &mut Afc,
+    db: &str,
+    existing: &[Memo],
+    files: &[PathBuf],
+) -> Result<usize, String> {
+    if afc.file_info(db).map_err(fail)?.is_none() {
+        return Err(
+            "the device has no Voice Memos database yet: record one memo on it first".into(),
+        );
+    }
+    let dir = std::env::temp_dir().join(format!("bettertunes-memos-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(fail)?;
+    let local = dir.join("Recordings.db");
+    let result = (|| {
+        for suffix in ["", "-wal", "-shm"] {
+            let p = format!("{db}{suffix}");
+            if afc.file_info(&p).map_err(fail)?.is_some() {
+                std::fs::write(
+                    dir.join(format!("Recordings.db{suffix}")),
+                    afc.read_file(&p).map_err(fail)?,
+                )
+                .map_err(fail)?;
+            }
+        }
+        let conn = rusqlite::Connection::open(&local).map_err(fail)?;
+        let cols: HashSet<String> = conn
+            .prepare("PRAGMA table_info(ZRECORDING)")
+            .map_err(fail)?
+            .query_map([], |r| r.get(1))
+            .map_err(fail)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(fail)?;
+        let ent: i64 = conn
+            .query_row(
+                "SELECT Z_ENT FROM Z_PRIMARYKEY WHERE Z_NAME = 'Recording'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(fail)?;
+        let mut max: i64 = conn
+            .query_row(
+                "SELECT Z_MAX FROM Z_PRIMARYKEY WHERE Z_NAME = 'Recording'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(fail)?;
+        // The preset existing custom-labelled memos carry (7 on iOS 10).
+        let preset: Option<i64> = conn
+            .query_row(
+                "SELECT ZLABELPRESET FROM ZRECORDING WHERE ZCUSTOMLABEL IS NOT NULL AND ZLABELPRESET IS NOT NULL LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let taken: HashSet<&str> = existing.iter().map(|m| m.file.as_str()).collect();
+        let mut added = 0;
+        for f in files {
+            let meta = std::fs::metadata(f).map_err(fail)?;
+            let date = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0.0, |d| d.as_secs_f64());
+            let (y, mo, d, h, mi, s) = local_parts(date);
+            let ext = f
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("m4a")
+                .to_ascii_lowercase();
+            let mut name = format!("{y:04}{mo:02}{d:02} {h:02}{mi:02}{s:02}.{ext}");
+            let mut n = 1;
+            while taken.contains(name.as_str())
+                || afc
+                    .file_info(&format!("{RECORDINGS}/{name}"))
+                    .map_err(fail)?
+                    .is_some()
+            {
+                n += 1;
+                name = format!("{y:04}{mo:02}{d:02} {h:02}{mi:02}{s:02} {n}.{ext}");
+            }
+            let data = std::fs::read(f).map_err(fail)?;
+            afc.write_file(&format!("{RECORDINGS}/{name}"), &data[..])
+                .map_err(fail)?;
+            let label = f
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                // An exported memo's name starts with its date; keep the rest.
+                .map(|s| strip_date_prefix(&s).to_owned())
+                .filter(|s| !s.is_empty());
+            max += 1;
+            let mut fields: Vec<(&str, rusqlite::types::Value)> = vec![
+                ("Z_PK", max.into()),
+                ("Z_ENT", ent.into()),
+                ("Z_OPT", 1i64.into()),
+                ("ZDATE", (date - APPLE_EPOCH).into()),
+                ("ZDURATION", audio_seconds(f).unwrap_or(0.0).into()),
+                (
+                    "ZPATH",
+                    format!("/var/mobile/Media/Recordings/{name}").into(),
+                ),
+            ];
+            if let Some(l) = label {
+                fields.push(("ZCUSTOMLABEL", l.into()));
+                if let Some(p) = preset {
+                    fields.push(("ZLABELPRESET", p.into()));
+                }
+            }
+            // iOS 10 numbers recordings like their rows.
+            fields.push(("ZRECORDINGID", max.into()));
+            if cols.contains("ZITUNESPERSISTENTID") {
+                let mut b = [0u8; 8];
+                openssl_free_random(&mut b);
+                fields.push((
+                    "ZITUNESPERSISTENTID",
+                    (i64::from_le_bytes(b) & i64::MAX).into(),
+                ));
+            }
+            fields.retain(|(c, _)| cols.contains(*c));
+            let names: Vec<&str> = fields.iter().map(|(c, _)| *c).collect();
+            let marks: Vec<String> = (1..=fields.len()).map(|i| format!("?{i}")).collect();
+            conn.execute(
+                &format!(
+                    "INSERT INTO ZRECORDING ({}) VALUES ({})",
+                    names.join(", "),
+                    marks.join(", ")
+                ),
+                rusqlite::params_from_iter(fields.into_iter().map(|(_, v)| v)),
+            )
+            .map_err(fail)?;
+            added += 1;
+        }
+        conn.execute(
+            "UPDATE Z_PRIMARYKEY SET Z_MAX = ?1 WHERE Z_NAME = 'Recording'",
+            [max],
+        )
+        .map_err(fail)?;
+        // One file, no journal: the device's -wal and -shm go with it.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(fail)?;
+        conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))
+            .map_err(fail)?;
+        drop(conn);
+        let bytes = std::fs::read(&local).map_err(fail)?;
+        for suffix in ["-wal", "-shm"] {
+            let p = format!("{db}{suffix}");
+            if afc.file_info(&p).map_err(fail)?.is_some() {
+                afc.remove(&p).map_err(fail)?;
+            }
+        }
+        afc.write_file(db, &bytes[..]).map_err(fail)?;
+        Ok(added)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn openssl_free_random(buf: &mut [u8]) {
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = std::io::Read::read_exact(&mut f, buf);
+    }
+}
+
+/// The Unix time in a recording's name, "20251018 233336.m4a" (local time).
+fn date_from_name(name: &str) -> Option<f64> {
+    let b = name.as_bytes();
+    if b.len() < 15 || b[8] != b' ' || !b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| name[r].parse::<i32>().ok();
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = n(0..4)? - 1900;
+    tm.tm_mon = n(4..6)? - 1;
+    tm.tm_mday = n(6..8)?;
+    tm.tm_hour = n(9..11)?;
+    tm.tm_min = n(11..13)?;
+    tm.tm_sec = n(13..15)?;
+    tm.tm_isdst = -1;
+    // SAFETY: tm is a valid, initialised struct.
+    let t = unsafe { libc::mktime(&mut tm) };
+    (t > 0).then_some(t as f64)
+}
+
+/// "2026-06-26 19.31.54 Idea" -> "Idea"; other names stay.
+fn strip_date_prefix(s: &str) -> &str {
+    let b = s.as_bytes();
+    let dated = b.len() >= 19
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b' '
+        && b[13] == b'.'
+        && b[16] == b'.'
+        && b[..4].iter().all(u8::is_ascii_digit);
+    if dated {
+        s[19..].trim_start()
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_memos_by_date_and_label() {
+        let m = Memo {
+            file: "20260626 193154.m4a".into(),
+            date: 1_782_495_114.0,
+            duration: 3.0,
+            label: Some("Idea/1".into()),
+        };
+        let name = memo_name(&m);
+        assert!(name.starts_with("2026-06-2"), "{name}");
+        assert!(name.ends_with(" Idea-1.m4a"), "{name}");
+        assert_eq!(strip_date_prefix(&name[..name.len() - 4]), "Idea-1");
+        assert_eq!(strip_date_prefix("plain name"), "plain name");
+        let t = date_from_name("20251018 233336.m4a").unwrap();
+        assert_eq!(local_parts(t), (2025, 10, 18, 23, 33, 36));
+        assert_eq!(date_from_name("New Recording.m4a"), None);
+    }
+
+    #[test]
+    fn reads_an_ios6_photo_database() {
+        let dir = std::env::temp_dir().join(format!("bt-photos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("Photos.sqlite");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ZGENERICASSET (Z_PK INTEGER PRIMARY KEY, ZDIRECTORY VARCHAR, ZFILENAME VARCHAR, ZDATECREATED TIMESTAMP);
+             INSERT INTO ZGENERICASSET VALUES (1, 'DCIM/100APPLE', 'IMG_0001.JPG', 2), (2, 'PhotoData/Sync/100SYNCD', 'IMG_0001.JPG', 1),
+               (3, 'DCIM/100APPLE', 'IMG_0002.MOV', 1);
+             CREATE TABLE ZGENERICALBUM (Z_PK INTEGER PRIMARY KEY, ZKIND INTEGER, ZTITLE VARCHAR);
+             INSERT INTO ZGENERICALBUM VALUES (14, 1550, 'Camera'), (6, 1601, 'Photos');
+             CREATE TABLE Z_8ASSETS (Z_8ALBUMS INTEGER, Z_14ASSETS INTEGER, Z_FOK_14ASSETS INTEGER);
+             INSERT INTO Z_8ASSETS VALUES (14, 2, 1);",
+        )
+        .unwrap();
+        drop(conn);
+        let lib = read_photos(&db).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let roll: Vec<&str> = lib.camera_roll.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(
+            roll,
+            ["DCIM/100APPLE/IMG_0002.MOV", "DCIM/100APPLE/IMG_0001.JPG"]
+        );
+        assert_eq!(lib.albums.len(), 1);
+        assert_eq!(lib.albums[0].0, "Camera");
+        assert!(lib.albums[0].1);
+        assert_eq!(
+            lib.albums[0].2[0].path,
+            "PhotoData/Sync/100SYNCD/IMG_0001.JPG"
+        );
+    }
+}

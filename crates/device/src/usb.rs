@@ -242,7 +242,25 @@ impl Connection {
     }
 }
 
+// Reading and writing only lock the connection's state while they touch it,
+// so one thread can read while another writes (as the relay does).
 impl Read for Connection {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self).read(buf)
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        (&*self).write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for &Connection {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let state = lock(&self.conn.state);
         let mut state = self
@@ -258,7 +276,7 @@ impl Read for Connection {
     }
 }
 
-impl Write for Connection {
+impl Write for &Connection {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         if data.is_empty() {
             return Ok(0);

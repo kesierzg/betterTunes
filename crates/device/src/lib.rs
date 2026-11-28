@@ -12,6 +12,7 @@ pub mod ipod;
 pub mod lockdown;
 pub mod notify;
 pub mod pair;
+pub mod relay;
 pub mod usb;
 pub mod usbmux;
 
@@ -113,15 +114,19 @@ impl Device {
     /// forwarded socket) uses betterTunes' own, when it has one.
     pub fn pair_record(&self) -> Result<Option<pair::PairRecord>> {
         match &self.link {
+            // betterTunes' own record first: one exists only because `bt
+            // pair` made it, as usbmuxd's was stale (from before the device
+            // was erased) or missing.
             Link::Usbmuxd(_) => {
-                let from_usbmuxd = usbmux::Client::connect()?
+                if let Some(own) = pair::Store::open()?.get(&self.udid)? {
+                    return Ok(Some(own));
+                }
+                usbmux::Client::connect()?
                     .read_pair_record(&self.udid)
                     .ok()
-                    .flatten();
-                match from_usbmuxd {
-                    Some(bytes) => pair::PairRecord::from_plist(&bytes).map(Some),
-                    None => pair::Store::open()?.get(&self.udid),
-                }
+                    .flatten()
+                    .map(|bytes| pair::PairRecord::from_plist(&bytes))
+                    .transpose()
             }
             Link::Direct(_) => pair::Store::open()?.get(&self.udid),
         }
@@ -131,13 +136,8 @@ impl Device {
     /// This stores betterTunes' certificates on the device, as iTunes does on
     /// first connection; old firmware doesn't ask the user.
     pub fn pair(&self) -> Result<()> {
-        let usbmuxd_has_it = matches!(self.link, Link::Usbmuxd(_))
-            && usbmux::Client::connect()?
-                .read_pair_record(&self.udid)
-                .ok()
-                .flatten()
-                .is_some();
-        if usbmuxd_has_it {
+        // A device usbmuxd has a working record for is its to pair.
+        if matches!(self.link, Link::Usbmuxd(_)) && self.session().is_ok() {
             return Err(Error::Refused(
                 "devices on the system usbmuxd are paired by it (iTunes, Finder or a trust prompt)"
                     .into(),
@@ -178,6 +178,24 @@ impl Device {
         Ok((number("FSTotalBytes"), number("FSFreeBytes"), music))
     }
 
+    /// Restarts the device, through its diagnostics service (iOS 5 and
+    /// later). It drops off USB shortly after.
+    pub fn restart(&self) -> Result<()> {
+        let mut stream = self.start_service("com.apple.mobile.diagnostics_relay")?;
+        let mut request = plist::Dictionary::new();
+        request.insert("Request".into(), "Restart".into());
+        request.insert("WaitForDisconnect".into(), false.into());
+        lockdown::write_message(&mut stream, &request)?;
+        let reply = lockdown::read_message(&mut stream)?;
+        match reply.get("Status").and_then(plist::Value::as_string) {
+            Some("Success") => Ok(()),
+            other => Err(Error::Refused(format!(
+                "the device didn't restart ({})",
+                other.unwrap_or("no reply")
+            ))),
+        }
+    }
+
     /// Renames the device, as shown on it and in iTunes.
     pub fn rename(&self, name: &str) -> Result<()> {
         let name = name.trim();
@@ -210,7 +228,7 @@ impl Device {
         let (port, ssl) = lockdown.start_service(service)?;
         let stream = self.connect(port)?;
         if ssl {
-            lockdown::tls(stream, &record)
+            lockdown::tls(stream, &record, lockdown.legacy_tls())
         } else {
             Ok(stream)
         }

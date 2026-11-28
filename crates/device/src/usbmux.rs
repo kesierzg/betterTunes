@@ -24,6 +24,16 @@ pub struct Device {
     pub connection: String,
 }
 
+/// Where usbmuxd listens: `USBMUXD_SOCKET_ADDRESS` (optionally prefixed
+/// `UNIX:`), or `/var/run/usbmuxd`.
+pub(crate) fn socket_path() -> String {
+    std::env::var("USBMUXD_SOCKET_ADDRESS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("UNIX:").map(str::to_owned).unwrap_or(s))
+        .unwrap_or_else(|| SOCKET_PATH.to_owned())
+}
+
 pub struct Client {
     stream: UnixStream,
     tag: u32,
@@ -35,11 +45,7 @@ impl Client {
     /// libimobiledevice). Pointing it at an `ssh -L` forward of another
     /// machine's socket drives devices plugged into that machine.
     pub fn connect() -> Result<Client> {
-        let path = std::env::var("USBMUXD_SOCKET_ADDRESS")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.strip_prefix("UNIX:").map(str::to_owned).unwrap_or(s))
-            .unwrap_or_else(|| SOCKET_PATH.to_owned());
+        let path = socket_path();
         let stream = UnixStream::connect(&path).map_err(|e| {
             Error::Io(std::io::Error::new(
                 e.kind(),
@@ -119,7 +125,7 @@ impl Client {
     }
 }
 
-fn encode(msg: &Dictionary, tag: u32) -> Result<Vec<u8>> {
+pub(crate) fn encode(msg: &Dictionary, tag: u32) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     plist::to_writer_xml(&mut body, msg)?;
     let mut out = Vec::with_capacity(16 + body.len());
@@ -130,7 +136,7 @@ fn encode(msg: &Dictionary, tag: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode(r: &mut impl Read) -> Result<(u32, Dictionary)> {
+pub(crate) fn decode(r: &mut impl Read) -> Result<(u32, Dictionary)> {
     let mut header = [0; 16];
     r.read_exact(&mut header)?;
     let field = |i: usize| u32::from_le_bytes(header[i * 4..i * 4 + 4].try_into().unwrap());

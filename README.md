@@ -19,8 +19,10 @@ their databases, but not yet on the devices themselves. Your iTunes library
 stays the master copy: betterTunes reads it, and changes made on a device go
 back into iTunes through AppleScript.
 
-Not synced yet: apps, photos, books, podcasts and device backups. Voice
-memos in the library go on as songs rather than into Voice Memos.
+Photos and voice memos move between the computer and iOS devices with
+`bt photos` and `bt memos` (see below). Not synced yet: apps, books, podcasts
+and device backups. Voice memos in the iTunes library go on as songs rather
+than into Voice Memos.
 
 ## What works
 
@@ -30,6 +32,8 @@ memos in the library go on as songs rather than into Voice Memos.
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes. Works on current macOS, which no longer recognises it, by talking to it over USB directly. |
 | **iPhones and iPads** (iOS 5+) | Sync without a jailbreak, through the device's own sync service as iTunes does: adds songs with covers, and movies, TV episodes, music videos and home videos into the Videos/TV app; creates and updates playlists, and optionally removes what isn't chosen. Play counts, ratings and playlist edits made on the device go back to iTunes with `bt pull` (no more "Name 1" copies). Tested on an iPad Air on iOS 10.3.3. |
 | **Classic iPods** (3G "2003", 4G, 5G video, mini, early nanos) | Sync onto the disk, adding to the database that's there without changing what's already on the iPod; covers and videos on the iPod video; play counts and On-The-Go playlists back to iTunes. **Untested on a real iPod yet.** iPod classic and later nanos (signed databases) aren't supported. |
+| **Photos** (iOS 5+) | Copy the Camera Roll to the computer (only new files on later runs); put photos from the computer into the Camera Roll (not a read-only synced album); move an album iTunes synced into the Camera Roll. Export tested on an iPhone 4S (iOS 6.1.3); import is new and being tried there. |
+| **Voice memos** (iOS 5+) | Copy them to the computer, named by date and label, including recordings Voice Memos lost track of; add audio files from the computer to Voice Memos. Tested on iOS 6.1.3; the format matches iOS 10. |
 | **Conversion** | Lossless and high bit rate songs to AAC (128–320 kbps), like iTunes' "Convert higher bit rate songs", using `afconvert` on macOS or `ffmpeg`; videos to what the device plays (ffmpeg). Converted files are cached. |
 
 ## Build
@@ -91,6 +95,7 @@ Everything the full-screen view does is also a command:
 
 ```sh
 bt devices                    # connected iPhones/iPod touches and mounted iPods
+bt serve-usb [SOCKET]         # let another computer sync devices plugged in here
 bt pair                       # pair a device only betterTunes can reach
 bt library [PATH | --reset]   # show or choose the library
 bt info                       # library summary
@@ -106,6 +111,15 @@ bt sync run --dry-run         # what a sync would change (iPhones, classic iPods
 bt sync run                   # sync
 bt pull [--script FILE]       # bring device changes back into iTunes
 
+bt photos list                # Camera Roll and albums on the device
+bt photos export ~/Pictures/iPhone           # copy the Camera Roll here (new files only)
+bt photos export --album Camera ~/Pictures   # or an album
+bt photos import ~/Pictures/trip             # into the Camera Roll (the device restarts)
+bt photos move-to-camera-roll Camera         # a synced album into the Camera Roll
+bt memos list                 # voice memos on the device
+bt memos export ~/Voice\ Memos  # copy them here, "2026-06-26 19.31.54 Label.m4a"
+bt memos import a.m4a b.m4a   # add them to Voice Memos
+
 bt device rename "New name"   # rename an iPhone or iPod touch
 bt device set-clock           # set its clock from this computer (syncing does too)
 bt device backup              # copy a device's music and database here
@@ -119,6 +133,16 @@ another Mac's forwarded over SSH, to sync a device plugged into that Mac:
 ```sh
 ssh -f -N -L /tmp/other-mac.sock:/var/run/usbmuxd other-mac
 USBMUXD_SOCKET_ADDRESS=/tmp/other-mac.sock bt devices
+```
+
+A device on another Mac's usbmuxd that it hasn't paired with (the first iPod
+touch on High Sierra, say) uses betterTunes' own pairing from `bt pair`. On
+a current macOS, whose usbmuxd ignores iPhone OS 1.x devices, run betterTunes
+there as the relay instead; it serves those devices alongside the system's:
+
+```sh
+other-mac$ bt serve-usb /tmp/bt-relay.sock
+ssh -f -N -L /tmp/other-mac.sock:/tmp/bt-relay.sock other-mac
 ```
 
 `-l PATH` uses a library for one command; `-d DEVICE` picks a device by UDID
@@ -243,6 +267,32 @@ AAC stereo:
 Results are cached like converted songs. On iOS 5 and later a frame from the
 video becomes its picture. This needs ffmpeg.
 
+### Photos and voice memos
+
+Both go over the device's file service (AFC), with no jailbreak.
+
+- **Export** copies the Camera Roll (`DCIM`) as it is, originals with
+  their dates, into the folder given; files already there are skipped.
+- **Import into the Camera Roll.** iOS has no way for a computer to add to
+  the Camera Roll; iTunes can only sync photos into read-only albums. So
+  betterTunes puts the files into a new `DCIM` folder with the names the
+  camera would give them (moving its counter past them), removes the
+  device's photo database (`PhotoData/Photos.sqlite`) and restarts the
+  device, which rebuilds the database from `DCIM`. Open Photos once it's
+  back. What only the database knew is forgotten: albums made on the device
+  and edits. The photos themselves stay.
+- **Moving a synced album** (say "Camera", photos synced from a computer
+  before the phone was erased) does the same with the album's photos. They
+  are first copied to the computer (kept in `backups/` in betterTunes' data
+  folder), and the synced copies are deleted only once the rebuilt Camera
+  Roll has them all.
+- **Voice memos** are `.m4a` files in `Recordings`, listed in Voice
+  Memos' database (`Recordings.db`). Export names them by date and label
+  and dates the files; recordings missing from the database are exported
+  too. Import copies the files over and adds them to the database, labelled
+  with their file names (an exported memo keeps its label) and dated by
+  their modification times. Close Voice Memos on the device first.
+
 ### Bringing changes back
 
 `bt pull` turns what changed on a device into an AppleScript for iTunes. Where
@@ -263,6 +313,14 @@ running it twice is harmless.
 Play statistics wait in a pending list until iTunes shows them, and a sync
 saves them before it changes the device.
 
+### Old firmware and other Macs
+
+- iOS 6 and older hang up on a TLS 1.2 greeting, so betterTunes speaks TLS
+  1.0 to them (and SSL 3 to iPhone OS 1.x).
+- A device that was erased no longer trusts the pairing usbmuxd kept from
+  before; `bt pair` pairs it again with betterTunes' own record (unlock it
+  first), which is then used in place of usbmuxd's.
+
 ### Devices current macOS ignores
 
 macOS no longer recognises iPhone OS 1.x devices. betterTunes then talks to them
@@ -272,12 +330,29 @@ encrypted session using the old SSL 3/TLS 1.0 the firmware knows.
 
 ## Roadmap
 
-1. First runs on real iPhones (iOS 6, 8) and classic iPods
-2. iPod classic and later nanos (signed databases)
-3. Running on the High Sierra Mac and on Linux (builds, untested so far)
-4. `bt device`: what's on a device compared with the library
-5. Faster USB transfers
-6. A desktop app on top of `core`
+Next:
+
+1. Photos synced automatically when a device is plugged in
+2. First runs on iPhones on iOS 8 and on classic iPods
+3. iPod classic and later nanos (signed databases)
+4. Running on the High Sierra Mac and on Linux (builds, untested so far)
+5. `bt device`: what's on a device compared with the library, and device
+   details like 3uTools or iMazing show (battery, storage, firmware)
+6. Voice memos and podcasts synced into their own places rather than as songs
+7. Faster USB transfers
+
+Planned:
+
+- Apps: back up app data from a device; an app manager for jailbroken
+  devices
+- A file manager over AFC (and AFC2 on jailbroken devices)
+- A desktop app on top of `core`
+
+Later, maybe: devices beyond Apple's, such as Pocket PCs and Nokia and Sony
+Ericsson phones.
+
+Known bugs: on the iPod touch 1G, some covers (for example "All Night" by
+The Dare) show partly broken.
 
 ## Project layout
 
@@ -288,9 +363,11 @@ encrypted session using the old SSL 3/TLS 1.0 the firmware knows.
   `grappa.rs`), conversion, device profiles, and `pull.rs`
 - `crates/device`: usbmuxd client, usbmux over USB for devices the system
   ignores (`usb.rs`), lockdown sessions and pairing, file access (AFC),
-  notifications, the iPhone sync service (`atc.rs`), classic iPod detection
+  notifications, the iPhone sync service (`atc.rs`), classic iPod detection,
+  and the relay that serves devices to another computer (`relay.rs`)
 - `crates/cli`: the `bt` command, the full-screen view (`tui.rs`) and syncing:
-  `push.rs` (iPod touch 1G), `phone.rs` (iOS 5+), `classic.rs` (classic iPods)
+  `push.rs` (iPod touch 1G), `phone.rs` (iOS 5+), `classic.rs` (classic iPods);
+  photos and voice memos in `media.rs`
 
 ## Testing
 

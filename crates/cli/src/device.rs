@@ -163,7 +163,7 @@ pub fn rename(device: &Device, name: &str) -> Result<(), String> {
 }
 
 /// The one USB-connected iOS device, or the one matching `wanted`.
-fn pick(wanted: Option<&str>) -> Option<Device> {
+pub(crate) fn pick(wanted: Option<&str>) -> Option<Device> {
     let mut devices: Vec<_> = find_devices(|e| eprintln!("bt: {e}"))
         .into_iter()
         .filter(|d| d.connection() != "Network")

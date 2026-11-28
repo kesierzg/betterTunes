@@ -19,11 +19,14 @@ pub const PORT: u16 = 62078;
 
 pub struct Lockdown {
     stream: Box<dyn Stream>,
+    /// Firmware before iOS 7, whose TLS hangs up on a TLS 1.2 greeting.
+    legacy_tls: bool,
 }
 
 impl Lockdown {
     pub fn connect(device: &Device) -> Result<Lockdown> {
         let mut lockdown = Lockdown {
+            legacy_tls: false,
             stream: device.connect(PORT)?,
         };
         let reply = lockdown.request("QueryType", Dictionary::new())?;
@@ -71,7 +74,21 @@ impl Lockdown {
     /// Pairs with the device, which stores the record's certificates. Old
     /// firmware does this silently; iOS 7 and later ask the user to trust.
     pub fn pair(&mut self, record: &PairRecord) -> Result<()> {
-        self.request("Pair", pair_args(record)).map(drop)
+        match self.request("Pair", pair_args(record)) {
+            Ok(_) => Ok(()),
+            Err(Error::Refused(m)) if m.contains("PasswordProtected") => Err(Error::Refused(
+                "the device is locked: unlock it (enter its passcode), then pair again".into(),
+            )),
+            Err(Error::Refused(m)) if m.contains("PairingDialogResponsePending") => Err(
+                Error::Refused("tap \"Trust\" on the device, then pair again".into()),
+            ),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether services should be opened with the old firmware's TLS.
+    pub(crate) fn legacy_tls(&self) -> bool {
+        self.legacy_tls
     }
 
     /// Starts a session, encrypted if the device asks for it. Firmware before
@@ -83,6 +100,7 @@ impl Lockdown {
             .flatten()
             .and_then(|v| v.as_string()?.split('.').next()?.parse::<u32>().ok());
         if major.is_none_or(|m| m < 7) {
+            self.legacy_tls = true;
             self.request("ValidatePair", pair_args(record))?;
         }
         let mut args = Dictionary::new();
@@ -91,7 +109,7 @@ impl Lockdown {
         let reply = self.request("StartSession", args)?;
         if reply.get("EnableSessionSSL").and_then(Value::as_boolean) == Some(true) {
             let plain = std::mem::replace(&mut self.stream, Box::new(io::Cursor::new(Vec::new())));
-            self.stream = tls(plain, record)?;
+            self.stream = tls(plain, record, self.legacy_tls)?;
         }
         Ok(())
     }
@@ -141,13 +159,22 @@ fn pair_args(record: &PairRecord) -> Dictionary {
 /// Anything goes, down to SSL 3, because the oldest firmware knows nothing
 /// newer than TLS 1.0. The device's certificate isn't checked: the record
 /// pins it, but the device presents it only for the session's sake.
-pub(crate) fn tls(stream: Box<dyn Stream>, record: &PairRecord) -> Result<Box<dyn Stream>> {
+pub(crate) fn tls(
+    stream: Box<dyn Stream>,
+    record: &PairRecord,
+    legacy: bool,
+) -> Result<Box<dyn Stream>> {
     let build = || -> std::result::Result<Ssl, ErrorStack> {
         let cert = X509::from_pem(&record.host_certificate)?;
         let key = PKey::private_key_from_pem(&record.host_private_key)?;
         let mut ctx = SslContext::builder(SslMethod::tls_client())?;
         ctx.set_security_level(0);
         ctx.set_min_proto_version(None)?;
+        // iOS 6 and older close the connection on a TLS 1.2 ClientHello
+        // (seen on an iPhone 4S, 6.1.3); TLS 1.0 they all speak.
+        if legacy {
+            ctx.set_max_proto_version(Some(openssl::ssl::SslVersion::TLS1))?;
+        }
         ctx.set_cipher_list("ALL:@SECLEVEL=0")?;
         ctx.set_verify(SslVerifyMode::NONE);
         // Firmware from before RFC 5746 (2010) can't do secure renegotiation.

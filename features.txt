@@ -3,6 +3,14 @@ most important:
 - comaptilibty with itunes library files
 - compitiblity with ipod and iphones no matter firmware
 - add photo export/import
+- add App Manager for jailbroken devices
+- backup App data from device
+- automatically sync photos when plugged
+
+future:
+- file manager over AFC/AFC2
+- pull info like 3uTools/iMazing
+- support for non apple hardware like PocketPC, Nokia/SE phones etc
 
 useful:
 
