@@ -1,15 +1,18 @@
 //! `bt pull`: bring changes made on a device back into the iTunes library.
 //!
 //! - iPod touch 1G (iPhone OS 1.x): play counts, skips, ratings and last
-//!   played dates from its "Play Counts" file. These wait in betterTunes'
-//!   pending list, and the file is removed from the device so they're never
-//!   counted twice.
-//! - iPhones (iOS 5 and later): playlist edits, from the music database
-//!   (`MediaLibrary.sqlitedb`). Editing a playlist synced from iTunes makes
-//!   the phone fork it into a new playlist, which iTunes then imports as
-//!   "Name 1"; both the fork and such copies are merged into the original.
-//!   Play statistics are left to iTunes, which still syncs these phones and
-//!   would otherwise count them twice.
+//!   played dates from its `PlayCounts.plist` (iPods: "Play Counts").
+//!   These wait in betterTunes' pending list, and the file is removed from
+//!   the device so they're never counted twice.
+//! - iPhones (iOS 5 and later): playlist edits and play statistics, from the
+//!   music database (`MediaLibrary.sqlitedb`). Editing a playlist synced
+//!   from iTunes makes the phone fork it into a new playlist, which iTunes
+//!   then imports as "Name 1"; both the fork and such copies are merged into
+//!   the original. Plays are counted from the phone's "recent" counters,
+//!   which a sync session resets; betterTunes remembers what it read, so
+//!   pulling twice doesn't count them twice. (A phone that iTunes also still
+//!   syncs would have them counted by iTunes as well.)
+//! - Classic iPods: play counts and On-The-Go playlists, as for the touch.
 //!
 //! The changes are applied with an AppleScript: run directly where iTunes is
 //! installed, otherwise saved for running on the Mac that has it.
@@ -17,7 +20,7 @@
 use crate::sync::track_name;
 use bettertunes_core::itunesdb;
 use bettertunes_core::profile::{self, Profile};
-use bettertunes_core::pull::{self, Changes, DevicePlaylist, Pending, Plays};
+use bettertunes_core::pull::{self, Changes, DevicePlaylist, Pending, PendingPlaylist, Plays};
 use bettertunes_core::Library;
 use bettertunes_device::afc::{self, Afc};
 use bettertunes_device::Device;
@@ -26,7 +29,9 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+const ITUNES_DIR: &str = "/iTunes_Control/iTunes";
 const PLAY_COUNTS: &str = "/iTunes_Control/iTunes/Play Counts";
+const PLAY_COUNTS_PLIST: &str = "/iTunes_Control/iTunes/PlayCounts.plist";
 const ITUNES: &str = "/Applications/iTunes.app";
 
 /// What a device has that the library doesn't, gathered and saved.
@@ -49,15 +54,47 @@ pub fn gather(device: &Device, profile: &Profile, lib: &Library) -> Result<Pulle
     let mut afc = Afc::new(device.start_service(afc::SERVICE).map_err(fail)?);
     let mut pending = Pending::load(&profile.id).map_err(|e| e.to_string())?;
     let mut device_playlists = Vec::new();
-    let mut plays_recorded = 0;
+    let plays_recorded;
     if version.starts_with("1.") {
-        plays_recorded = save_touch_plays(&mut afc, &profile.id, lib)?;
+        plays_recorded = save_device_changes(&mut afc, &profile.id, lib)?;
         pending = Pending::load(&profile.id).map_err(|e| e.to_string())?;
     } else {
-        device_playlists = iphone_playlists(&mut afc)?;
+        let (playlists, phone) = crate::phone::with_database(&mut afc, |db| {
+            let playlists = read_playlists(db).map_err(|e| e.to_string())?;
+            let phone = crate::phone::read_library(db).map_err(|e| e.to_string())?;
+            Ok((playlists, phone))
+        })?;
+        device_playlists = playlists;
+        let before = pending.stats.clone();
+        pending.record_phone(lib, &phone.stats);
+        plays_recorded = pending.stats.iter().filter(|s| !before.contains(s)).count();
     }
+    finish(pending, &profile.id, lib, device_playlists, plays_recorded)
+}
+
+/// Reads the changes of whichever device the profile is for: a classic iPod
+/// mounted here, or an iPhone or iPod touch on USB.
+pub fn gather_any(profile: &Profile, lib: &Library) -> Result<Pulled, String> {
+    if let Some(pod) = crate::classic::find(&profile.id) {
+        return crate::classic::gather(&pod, profile, lib);
+    }
+    let device = crate::push::find(&profile.id)
+        .ok_or_else(|| format!("{} isn't connected", profile.name))?;
+    gather(&device, profile, lib)
+}
+
+/// Saves the pending list and works out the changes, with the saved
+/// On-The-Go playlists counted as playlists made on the device.
+pub(crate) fn finish(
+    mut pending: Pending,
+    device_id: &str,
+    lib: &Library,
+    mut device_playlists: Vec<DevicePlaylist>,
+    plays_recorded: usize,
+) -> Result<Pulled, String> {
     pending.prune(lib);
-    pending.save(&profile.id).map_err(|e| e.to_string())?;
+    pending.save(device_id).map_err(|e| e.to_string())?;
+    device_playlists.extend(pending.playlists.iter().map(|p| p.device_playlist()));
     let mut changes = pull::playlist_changes(lib, &device_playlists);
     changes.stats = pending.stats;
     Ok(Pulled {
@@ -66,62 +103,128 @@ pub fn gather(device: &Device, profile: &Profile, lib: &Library) -> Result<Pulle
     })
 }
 
-/// Moves the touch's Play Counts into the pending list and removes the
-/// file, so the counts start again from zero. Returns how many songs had
-/// something recorded. Must run before a sync replaces the iTunesDB, which
-/// the file's entries refer to by position.
-pub fn save_touch_plays(afc: &mut Afc, device_id: &str, lib: &Library) -> Result<usize, String> {
-    let plays = touch_plays(afc).map_err(|e| e.to_string())?;
-    if plays.is_empty() {
-        return Ok(0);
-    }
-    let mut pending = Pending::load(device_id).map_err(|e| e.to_string())?;
-    pending.record(lib, &plays);
-    pending.save(device_id).map_err(|e| e.to_string())?;
-    afc.remove(PLAY_COUNTS).map_err(|e| e.to_string())?;
-    Ok(plays
-        .values()
-        .filter(|p| p.plays + p.skips > 0 || p.rating.is_some())
-        .count())
-}
-
-/// The touch's Play Counts, by track dbid (the library persistent ID).
-fn touch_plays(afc: &mut Afc) -> bettertunes_device::Result<HashMap<u64, Plays>> {
-    if afc.file_info(PLAY_COUNTS)?.is_none() {
-        return Ok(HashMap::new());
-    }
-    let counts = afc.read_file(PLAY_COUNTS)?;
-    let db = afc.read_file("/iTunes_Control/iTunes/iTunesDB")?;
-    let bad = |e: bettertunes_core::Error| bettertunes_device::Error::Protocol(e.to_string());
-    let tracks = itunesdb::parse(&db).map_err(bad)?.tracks;
-    let counts = itunesdb::parse_play_counts(&counts).map_err(bad)?;
-    Ok(tracks
-        .iter()
-        .zip(counts)
-        .map(|(t, p)| (t.dbid, p))
-        .collect())
-}
-
-/// The phone's own playlists, read from a copy of its music database.
-fn iphone_playlists(afc: &mut Afc) -> Result<Vec<DevicePlaylist>, String> {
-    let dir = std::env::temp_dir().join(format!("bettertunes-pull-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let result = (|| {
-        for name in [
-            "MediaLibrary.sqlitedb",
-            "MediaLibrary.sqlitedb-wal",
-            "MediaLibrary.sqlitedb-shm",
-        ] {
-            let path = format!("/iTunes_Control/iTunes/{name}");
-            if afc.file_info(&path).map_err(|e| e.to_string())?.is_some() {
-                let data = afc.read_file(&path).map_err(|e| e.to_string())?;
-                std::fs::write(dir.join(name), data).map_err(|e| e.to_string())?;
+/// Adds On-The-Go playlists (the first is "On-The-Go 1") to the pending
+/// list; songs already listed aren't added twice.
+pub(crate) fn merge_otg(pending: &mut Pending, lists: &[Vec<u64>]) {
+    for (n, tracks) in lists.iter().enumerate() {
+        let name = format!("On-The-Go {}", n + 1);
+        let new = PendingPlaylist::new(&name, tracks);
+        match pending.playlists.iter_mut().find(|p| p.name == name) {
+            Some(p) => {
+                for t in new.tracks {
+                    if !p.tracks.contains(&t) {
+                        p.tracks.push(t);
+                    }
+                }
             }
+            None => pending.playlists.push(new),
         }
-        read_playlists(&dir.join("MediaLibrary.sqlitedb")).map_err(|e| e.to_string())
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    }
+}
+
+/// Saves what the device recorded against its current iTunesDB (play
+/// counts and On-The-Go playlists) into the pending list and removes those
+/// files, so the device starts afresh. Must run before a sync replaces the
+/// iTunesDB, which those files refer to. Returns how many songs had plays
+/// recorded.
+pub fn save_device_changes(afc: &mut Afc, device_id: &str, lib: &Library) -> Result<usize, String> {
+    let fail = |e: bettertunes_device::Error| e.to_string();
+    let mut pending = Pending::load(device_id).map_err(|e| e.to_string())?;
+    let mut recorded = 0;
+    if let Some((plays, file)) = touch_plays(afc, device_id).map_err(fail)? {
+        pending.record(lib, &plays);
+        recorded = plays
+            .values()
+            .filter(|p| p.plays + p.skips > 0 || p.rating.is_some())
+            .count();
+        pending.save(device_id).map_err(|e| e.to_string())?;
+        afc.remove(file).map_err(fail)?;
+    }
+    let otg = on_the_go(afc).map_err(fail)?;
+    if !otg.is_empty() {
+        let lists: Vec<Vec<u64>> = otg.iter().map(|(_, t)| t.clone()).collect();
+        merge_otg(&mut pending, &lists);
+        pending.save(device_id).map_err(|e| e.to_string())?;
+        for (file, _) in &otg {
+            afc.remove(file).map_err(fail)?;
+        }
+    }
+    Ok(recorded)
+}
+
+/// On-The-Go playlists made on the device: each file and its songs.
+fn on_the_go(afc: &mut Afc) -> bettertunes_device::Result<Vec<(String, Vec<u64>)>> {
+    let names = afc.read_dir(ITUNES_DIR)?;
+    let mut files: Vec<String> = names
+        .into_iter()
+        .filter(|n| n == "OTGPlaylistInfo" || n.starts_with("OTGPlaylistInfo_"))
+        .collect();
+    // OTGPlaylistInfo, then _1, _2, ...
+    files.sort_by_key(|n| {
+        n.rsplit('_')
+            .next()
+            .and_then(|i| i.parse::<u32>().ok())
+            .unwrap_or(0)
+    });
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bad = |e: bettertunes_core::Error| bettertunes_device::Error::Protocol(e.to_string());
+    let db = afc.read_file(&format!("{ITUNES_DIR}/iTunesDB"))?;
+    let tracks = itunesdb::parse(&db).map_err(bad)?.tracks;
+    let mut out = Vec::new();
+    for name in files {
+        let path = format!("{ITUNES_DIR}/{name}");
+        let positions = itunesdb::parse_otg(&afc.read_file(&path)?).map_err(bad)?;
+        let ids = positions
+            .iter()
+            .filter_map(|&i| tracks.get(i as usize).map(|t| t.dbid))
+            .collect();
+        out.push((path, ids));
+    }
+    Ok(out)
+}
+
+/// What the device recorded since the last sync, by track dbid (the
+/// library persistent ID), and the file it came from: iPods' binary "Play
+/// Counts", or iPhone OS 1.x's `PlayCounts.plist`. A plist that can't be
+/// read is copied to `play-counts/` in the data folder before giving up.
+fn touch_plays(
+    afc: &mut Afc,
+    device_id: &str,
+) -> bettertunes_device::Result<Option<(HashMap<u64, Plays>, &'static str)>> {
+    let bad = |e: bettertunes_core::Error| bettertunes_device::Error::Protocol(e.to_string());
+    if afc.file_info(PLAY_COUNTS)?.is_some() {
+        let counts = afc.read_file(PLAY_COUNTS)?;
+        let db = afc.read_file("/iTunes_Control/iTunes/iTunesDB")?;
+        let tracks = itunesdb::parse(&db).map_err(bad)?.tracks;
+        let counts = itunesdb::parse_play_counts(&counts).map_err(bad)?;
+        let plays = tracks
+            .iter()
+            .zip(counts)
+            .map(|(t, p)| (t.dbid, p))
+            .collect();
+        return Ok(Some((plays, PLAY_COUNTS)));
+    }
+    if afc.file_info(PLAY_COUNTS_PLIST)?.is_none() {
+        return Ok(None);
+    }
+    let data = afc.read_file(PLAY_COUNTS_PLIST)?;
+    let now = itunesdb::mac_time(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    );
+    match pull::parse_play_counts_plist(&data, now) {
+        Ok(plays) if plays.is_empty() => Ok(None),
+        Ok(plays) => Ok(Some((plays, PLAY_COUNTS_PLIST))),
+        Err(e) => {
+            let dir = profile::data_dir().map_err(bad)?.join("play-counts");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(format!("{device_id}-unreadable.plist")), &data)?;
+            Err(bad(e))
+        }
+    }
 }
 
 /// Ordinary playlists (not smart, not folders, not built-in) with their
@@ -159,14 +262,13 @@ fn read_playlists(db: &Path) -> rusqlite::Result<Vec<DevicePlaylist>> {
 /// Lists the changes, then applies them: directly where iTunes is
 /// installed, otherwise by saving the script.
 pub fn run(
-    device: &Device,
     profile: &Profile,
     lib: &Library,
     script_path: Option<PathBuf>,
     yes: bool,
     out: &mut impl Write,
 ) -> io::Result<ExitCode> {
-    let pulled = match gather(device, profile, lib) {
+    let pulled = match gather_any(profile, lib) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("bt: pull failed: {e}");

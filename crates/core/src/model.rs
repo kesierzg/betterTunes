@@ -36,6 +36,83 @@ pub struct Track {
     pub rating: Option<u8>,
     /// Last played, in seconds since 1904 local time, as iTunes keeps it.
     pub last_played: Option<u32>,
+    /// What a video is (see [`VideoKind`]); `None` for songs, and for
+    /// videos whose kind isn't known, which then count as movies (music
+    /// videos when they have an artist).
+    pub video_kind: Option<VideoKind>,
+    /// For TV episodes: the show, season and episode number, and the
+    /// episode's ID ("S01E08").
+    pub show: Option<String>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub episode_id: Option<String>,
+    pub description: Option<String>,
+}
+
+/// The kinds of video devices file separately (Videos app sections).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoKind {
+    Movie,
+    TvShow,
+    MusicVideo,
+    HomeVideo,
+}
+
+impl VideoKind {
+    pub const ALL: [VideoKind; 4] = [
+        VideoKind::Movie,
+        VideoKind::TvShow,
+        VideoKind::MusicVideo,
+        VideoKind::HomeVideo,
+    ];
+
+    /// iTunes' media kind bit (also the iPod database's media type).
+    pub fn media_kind(self) -> u32 {
+        match self {
+            VideoKind::Movie => 0x02,
+            VideoKind::MusicVideo => 0x20,
+            VideoKind::TvShow => 0x40,
+            VideoKind::HomeVideo => 0x400,
+        }
+    }
+
+    /// As typed on the command line: "movie", "tv", "music-video", "home".
+    pub fn parse(s: &str) -> Option<VideoKind> {
+        Some(
+            match s.to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
+                "movie" | "movies" | "film" => VideoKind::Movie,
+                "tv" | "tv-show" | "tv-shows" | "show" | "episode" => VideoKind::TvShow,
+                "music-video" | "music-videos" | "mv" => VideoKind::MusicVideo,
+                "home" | "home-video" | "home-videos" => VideoKind::HomeVideo,
+                _ => return None,
+            },
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoKind::Movie => "Movie",
+            VideoKind::TvShow => "TV show",
+            VideoKind::MusicVideo => "Music video",
+            VideoKind::HomeVideo => "Home video",
+        }
+    }
+}
+
+impl Track {
+    /// What this video is, guessing from the artist when the kind isn't
+    /// known, as iTunes does for a video file dropped into it.
+    pub fn video_kind_or_guess(&self) -> VideoKind {
+        self.video_kind
+            .unwrap_or(if self.show.is_some() && self.episode.is_some() {
+                VideoKind::TvShow
+            } else if self.artist.is_some() {
+                VideoKind::MusicVideo
+            } else {
+                VideoKind::Movie
+            })
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]

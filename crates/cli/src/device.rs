@@ -21,6 +21,11 @@ pub struct DeviceArgs {
 
 #[derive(Subcommand)]
 enum DeviceCommand {
+    /// Rename the device (shown on it, in iTunes, and in betterTunes).
+    Rename { name: String },
+    /// Set the device's clock and time zone from this computer's (syncing
+    /// does this too).
+    SetClock,
     /// Copy the device's music, database and artwork (`iTunes_Control`) to
     /// this computer.
     Backup,
@@ -49,12 +54,42 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     let Some(device) = pick(args.device.as_deref()) else {
         return Ok(ExitCode::FAILURE);
     };
+    if let DeviceCommand::SetClock = &args.command {
+        let zone = crate::push::local_time_zone();
+        return match device.set_clock(crate::push::unix_now(), zone.as_deref()) {
+            Ok(()) => {
+                writeln!(
+                    out,
+                    "Clock set{}.",
+                    zone.map_or(String::new(), |z| format!(" ({z})"))
+                )?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                eprintln!("bt: {e}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
+    if let DeviceCommand::Rename { name } = &args.command {
+        return match rename(&device, name) {
+            Ok(()) => {
+                writeln!(out, "Renamed to \"{}\".", name.trim())?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                eprintln!("bt: {e}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
     let mut afc = Afc::new(
         device
             .start_service(afc::SERVICE)
             .map_err(io::Error::other)?,
     );
     match args.command {
+        DeviceCommand::Rename { .. } | DeviceCommand::SetClock => unreachable!(),
         DeviceCommand::Backup => {
             let dir = backup(&device, &mut afc, out)?;
             writeln!(out, "Backed up to {}", dir.display())?;
@@ -114,6 +149,17 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Renames the device and keeps its betterTunes profile in step; the next
+/// sync of an iPod touch also names its music library after it.
+pub fn rename(device: &Device, name: &str) -> Result<(), String> {
+    device.rename(name).map_err(|e| e.to_string())?;
+    if let Ok(Some(mut profile)) = bettertunes_core::profile::Profile::load(&device.udid) {
+        profile.name = name.trim().to_owned();
+        profile.save().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The one USB-connected iOS device, or the one matching `wanted`.

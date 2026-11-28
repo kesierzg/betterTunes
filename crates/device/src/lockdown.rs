@@ -57,6 +57,17 @@ impl Lockdown {
         Ok(reply.get("Value").cloned())
     }
 
+    /// Changes a device value, such as "DeviceName". Needs a session.
+    pub fn set_value(&mut self, domain: Option<&str>, key: &str, value: Value) -> Result<()> {
+        let mut args = Dictionary::new();
+        if let Some(domain) = domain {
+            args.insert("Domain".into(), domain.into());
+        }
+        args.insert("Key".into(), key.into());
+        args.insert("Value".into(), value);
+        self.request("SetValue", args).map(drop)
+    }
+
     /// Pairs with the device, which stores the record's certificates. Old
     /// firmware does this silently; iOS 7 and later ask the user to trust.
     pub fn pair(&mut self, record: &PairRecord) -> Result<()> {

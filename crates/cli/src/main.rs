@@ -7,7 +7,10 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod classic;
 mod device;
+mod phone;
+mod progress;
 mod pull;
 mod push;
 mod sync;
@@ -121,9 +124,20 @@ fn main() -> ExitCode {
             eprintln!("bt: no terminal for the full-screen view; see `bt --help`");
             return ExitCode::FAILURE;
         }
-        let Some((lib, path)) = open_library(cli.library) else {
+        let Some((mut lib, path)) = open_library(cli.library) else {
             return ExitCode::FAILURE;
         };
+        // Videos added from outside the library, for every device.
+        let profiles = profile::Profile::all().unwrap_or_default();
+        let videos: Vec<PathBuf> = profiles
+            .iter()
+            .flat_map(|p| p.selection.videos.iter().cloned())
+            .collect();
+        let kinds = profiles
+            .iter()
+            .flat_map(|p| p.selection.video_kinds.clone())
+            .collect();
+        sync::add_videos(&mut lib, &videos, &kinds);
         return match tui::run(&lib, &path, &remap(cli.remap)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -145,14 +159,10 @@ fn main() -> ExitCode {
             let Some(profile) = sync::resolve(device.as_deref(), false) else {
                 return Ok(ExitCode::FAILURE);
             };
-            let Some(dev) = push::find(&profile.id) else {
-                eprintln!("bt: {} isn't connected over USB", profile.name);
-                return Ok(ExitCode::FAILURE);
-            };
             let Some((lib, _)) = open_library(cli.library) else {
                 return Ok(ExitCode::FAILURE);
             };
-            pull::run(&dev, &profile, &lib, script, yes, out)
+            pull::run(&profile, &lib, script, yes, out)
         })(),
         Command::Library { path, reset } => set_library(path, reset, cli.remap, out),
         Command::Sync(args) => sync::run(

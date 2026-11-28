@@ -132,9 +132,18 @@ impl Afc {
     }
 
     /// Writes a file from `data`, replacing it. Returns the bytes written.
-    pub fn write_file(&mut self, path: &str, mut data: impl Read) -> Result<u64> {
+    pub fn write_file(&mut self, path: &str, data: impl Read) -> Result<u64> {
+        self.write_file_chunked(path, data, WRITE_CHUNK)
+    }
+
+    pub fn write_file_chunked(
+        &mut self,
+        path: &str,
+        mut data: impl Read,
+        chunk: usize,
+    ) -> Result<u64> {
         let handle = self.open(path, MODE_WRITE)?;
-        let mut buf = vec![0; WRITE_CHUNK];
+        let mut buf = vec![0; chunk];
         let mut written = 0;
         let result = loop {
             let n = match data.read(&mut buf) {

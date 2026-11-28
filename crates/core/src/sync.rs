@@ -7,9 +7,9 @@
 //! above the target or it is lossless. Formats iPods can't play (FLAC, Ogg
 //! and so on) are always converted, at the target rate or 256 kbps.
 
-use crate::{Library, Playlist, Track};
+use crate::{Library, Playlist, Track, VideoKind};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Bit rates offered for AAC conversion, in kbit/s.
@@ -26,6 +26,15 @@ pub struct Selection {
     pub artists: Vec<String>,
     pub albums: Vec<AlbumRef>,
     pub genres: Vec<String>,
+    /// Video files and folders to sync from outside the library (see
+    /// [`crate::videos`]); any track whose file is under one of them is
+    /// included.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub videos: Vec<PathBuf>,
+    /// What the videos under a path are, where the user said so (otherwise
+    /// it's worked out from their tags and names).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub video_kinds: BTreeMap<PathBuf, VideoKind>,
 }
 
 /// A playlist, by persistent ID where the library has one, else by name.
@@ -83,6 +92,14 @@ impl Selection {
             && self.artists.is_empty()
             && self.albums.is_empty()
             && self.genres.is_empty()
+            && self.videos.is_empty()
+    }
+
+    /// Whether the track's file is under one of the chosen video paths.
+    pub fn has_video(&self, t: &Track) -> bool {
+        t.location
+            .as_ref()
+            .is_some_and(|l| self.videos.iter().any(|v| l.starts_with(v)))
     }
 
     /// Selected playlists that are in the library, and the references that
@@ -146,7 +163,8 @@ impl Format {
             }
             "wav" | "aif" | "aiff" | "aifc" => Format::Lossless,
             "m4p" => Format::Protected,
-            "mp4" | "m4v" | "mov" => Format::Video,
+            "mp4" | "m4v" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "flv" | "mpg" | "mpeg"
+            | "ts" | "m2ts" | "3gp" | "ogv" => Format::Video,
             _ => Format::Unplayable,
         })
     }
@@ -155,7 +173,12 @@ impl Format {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Copy,
-    Convert { kbps: u32 },
+    Convert {
+        kbps: u32,
+    },
+    /// A video, rewrapped or re-encoded for the device (see
+    /// `transcode::prepare_video`).
+    Video,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +188,6 @@ pub enum Skip {
     /// The file isn't where the library says.
     Missing,
     Protected,
-    Video,
 }
 
 impl Skip {
@@ -174,7 +196,6 @@ impl Skip {
             Skip::NoFile => "not downloaded (no local file)",
             Skip::Missing => "file missing",
             Skip::Protected => "DRM-protected (.m4p)",
-            Skip::Video => "video",
         }
     }
 }
@@ -201,6 +222,10 @@ impl<'a> Plan<'a> {
         self.items.iter().map(|i| i.size).sum()
     }
 
+    pub fn videos(&self) -> impl Iterator<Item = &Item<'a>> {
+        self.items.iter().filter(|i| i.action == Action::Video)
+    }
+
     pub fn converted(&self) -> impl Iterator<Item = &Item<'a>> {
         self.items
             .iter()
@@ -214,7 +239,12 @@ impl<'a> Plan<'a> {
 pub struct Remap(pub Vec<(PathBuf, PathBuf)>);
 
 impl Remap {
+    /// A path that exists here as it is (such as a video added from this
+    /// computer) is left alone.
     pub fn apply(&self, path: &Path) -> PathBuf {
+        if !self.0.is_empty() && path.exists() {
+            return path.to_path_buf();
+        }
         for (from, to) in &self.0 {
             if let Ok(rest) = path.strip_prefix(from) {
                 return to.join(rest);
@@ -249,7 +279,11 @@ pub fn plan<'a>(
         }
     };
     if selection.everything {
-        lib.tracks.iter().for_each(&mut want);
+        // Videos from outside the library only through `videos`.
+        lib.tracks
+            .iter()
+            .filter(|t| !crate::videos::is_extra(t.persistent_id) || selection.has_video(t))
+            .for_each(&mut want);
     } else {
         for p in &playlists {
             p.track_ids
@@ -260,7 +294,8 @@ pub fn plan<'a>(
         for t in &lib.tracks {
             let artist =
                 |a: &String| t.artist.as_ref() == Some(a) || t.album_artist.as_ref() == Some(a);
-            if selection.artists.iter().any(artist)
+            if selection.has_video(t)
+                || selection.artists.iter().any(artist)
                 || selection.albums.iter().any(|a| a.matches(t))
                 || selection.genres.iter().any(|g| t.genre.as_ref() == Some(g))
             {
@@ -314,15 +349,14 @@ fn decide(
 ) -> Result<(Action, u64), Skip> {
     let path = t.location.as_ref().ok_or(Skip::NoFile)?;
     let format = Format::of(t).unwrap_or(Format::Unplayable);
-    match format {
-        Format::Protected => return Err(Skip::Protected),
-        Format::Video => return Err(Skip::Video),
-        _ => {}
+    if format == Format::Protected {
+        return Err(Skip::Protected);
     }
     if check_files && !remap.apply(path).is_file() {
         return Err(Skip::Missing);
     }
     let action = match (format, conversion) {
+        (Format::Video, _) => Action::Video,
         (Format::Unplayable, Conversion::Off) => Action::Convert {
             kbps: FALLBACK_KBPS,
         },
@@ -339,6 +373,13 @@ fn decide(
     let size = match action {
         Action::Copy => t.size.unwrap_or(0),
         Action::Convert { kbps } => estimate_aac_size(t, kbps),
+        // Re-encoded videos come out around 1.5 Mbit/s; never bigger.
+        Action::Video => {
+            let encoded = t
+                .duration_ms
+                .map_or(u64::MAX, |ms| u64::from(ms) * 1500 / 8);
+            t.size.unwrap_or(encoded).min(encoded)
+        }
     };
     Ok((action, size))
 }
@@ -476,6 +517,44 @@ mod tests {
             .find(|i| i.track.persistent_id == 1)
             .unwrap();
         assert_eq!(converted.size, 7_168_000);
+    }
+
+    #[test]
+    fn adds_videos_from_outside_the_library() {
+        let mut lib = library();
+        let outside = Track {
+            persistent_id: 0xB7B7_0000_0000_0001,
+            title: Some("ep 1".into()),
+            location: Some(PathBuf::from("/films/show/ep 1.mkv")),
+            duration_ms: Some(1_200_000),
+            size: Some(900_000_000),
+            ..Track::default()
+        };
+        lib.tracks.push(outside);
+        let everything = Selection {
+            everything: true,
+            ..Selection::default()
+        };
+        let ids = |s: &Selection| {
+            plan(&lib, s, Conversion::Off, &Remap::default(), false)
+                .items
+                .iter()
+                .map(|i| (i.track.persistent_id, i.action, i.size))
+                .collect::<Vec<_>>()
+        };
+        // Not through "everything": only through its folder.
+        assert!(!ids(&everything)
+            .iter()
+            .any(|(id, ..)| *id == 0xB7B7_0000_0000_0001));
+        let folder = Selection {
+            videos: vec![PathBuf::from("/films")],
+            ..Selection::default()
+        };
+        // Re-encoded at about 1.5 Mbit/s: 20 minutes is 225 MB.
+        assert_eq!(
+            ids(&folder),
+            [(0xB7B7_0000_0000_0001, Action::Video, 225_000_000)]
+        );
     }
 
     #[test]

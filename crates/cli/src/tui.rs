@@ -5,7 +5,7 @@ use crate::sync::{self as cli, Seen};
 use bettertunes_core::profile::{self, Profile, Storage};
 use bettertunes_core::sync::{self, AlbumRef, Conversion, PlaylistRef, Remap, Skip, AAC_RATES};
 use bettertunes_core::transcode::{self, Encoder};
-use bettertunes_core::Library;
+use bettertunes_core::{Library, VideoKind};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -14,12 +14,13 @@ use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table, Table
 use ratatui::{DefaultTerminal, Frame};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread::Scope;
 use std::time::Duration;
 
-const TAB_NAMES: [&str; 4] = ["Playlists", "Artists", "Albums", "Genres"];
+const TAB_NAMES: [&str; 5] = ["Playlists", "Artists", "Albums", "Genres", "Videos"];
 
 /// Conversion settings in the order `c` steps through them.
 fn conversions() -> Vec<Conversion> {
@@ -31,6 +32,8 @@ fn conversions() -> Vec<Conversion> {
 /// What a row stands for in the selection.
 #[derive(Clone)]
 enum Key {
+    /// A video file or folder added to the device (not from the library).
+    Video(PathBuf),
     Everything,
     /// Index into the library's playlists.
     Playlist(usize),
@@ -65,6 +68,10 @@ enum Msg {
     },
     /// Progress of a sync.
     Status(String),
+    /// Progress of the current stage of a sync or conversion.
+    Bar(String, usize, usize),
+    /// A device (by index) got a new name.
+    Renamed(usize, String),
     Finished(String),
 }
 
@@ -77,12 +84,18 @@ struct App<'a> {
     devices: Vec<Device>,
     current: usize,
     tab: usize,
-    items: [Vec<Item>; 4],
+    items: [Vec<Item>; 5],
     /// Rows shown in the current tab, as indices into its items.
     visible: Vec<usize>,
     table: TableState,
     filter: String,
     searching: bool,
+    /// Stage, done and total of a running sync or conversion.
+    progress: Option<(String, usize, usize)>,
+    /// The new name being typed for the current device.
+    renaming: Option<String>,
+    /// The video file or folder being typed in.
+    adding_video: Option<String>,
     /// Size of each planned track at the current conversion.
     sizes: HashMap<u64, u64>,
     planned: HashSet<u64>,
@@ -163,7 +176,7 @@ fn devices(seen: Vec<Seen>, tx: &mpsc::Sender<Msg>) -> Vec<Device> {
     devices
 }
 
-fn build_items(lib: &Library) -> [Vec<Item>; 4] {
+fn build_items(lib: &Library) -> [Vec<Item>; 5] {
     let item = |name: String, detail: String, key, tracks| Item {
         name,
         detail,
@@ -244,7 +257,8 @@ fn build_items(lib: &Library) -> [Vec<Item>; 4] {
     let genres = sorted(genres)
         .map(|((_, name, _), ids)| item(name.clone(), String::new(), Key::Genre(name), ids))
         .collect();
-    [playlists, artists, albums, genres]
+    // Videos depend on the device; see `refresh_videos`.
+    [playlists, artists, albums, genres, Vec::new()]
 }
 
 impl<'a> App<'a> {
@@ -269,6 +283,9 @@ impl<'a> App<'a> {
             table: TableState::default().with_selected(0),
             filter: String::new(),
             searching: false,
+            progress: None,
+            renaming: None,
+            adding_video: None,
             sizes: HashMap::new(),
             planned: HashSet::new(),
             plan_size: 0,
@@ -325,20 +342,61 @@ impl<'a> App<'a> {
                 total,
                 failed,
             } => {
+                self.progress = Some(("Converting".into(), done, total));
                 self.message = format!("Converting: {done} of {total} songs");
                 if failed > 0 {
                     self.message += &format!(", {failed} failed");
                 }
             }
-            Msg::Status(text) => self.message = text,
+            Msg::Status(text) => {
+                self.message = text;
+                self.progress = None;
+            }
+            Msg::Bar(label, done, total) => self.progress = Some((label, done, total)),
+            Msg::Renamed(i, name) => {
+                self.busy = false;
+                self.devices[i].profile.name = name.clone();
+                self.message = format!("Renamed to \"{name}\".");
+            }
             Msg::Finished(text) => {
                 self.busy = false;
+                self.progress = None;
                 self.message = text;
             }
         }
     }
 
     fn key<'s>(&mut self, key: KeyEvent, scope: &'s Scope<'s, 'a>) {
+        if let Some(path) = &mut self.adding_video {
+            match key.code {
+                KeyCode::Esc => self.adding_video = None,
+                KeyCode::Enter => {
+                    let path = self.adding_video.take().unwrap_or_default();
+                    self.add_video(&path);
+                }
+                KeyCode::Backspace => {
+                    path.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => path.push(c),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(name) = &mut self.renaming {
+            match key.code {
+                KeyCode::Esc => self.renaming = None,
+                KeyCode::Enter => {
+                    let name = self.renaming.take().unwrap_or_default();
+                    self.start_rename(name, scope);
+                }
+                KeyCode::Backspace => {
+                    name.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => name.push(c),
+                _ => {}
+            }
+            return;
+        }
         if self.searching {
             match key.code {
                 KeyCode::Esc => {
@@ -389,12 +447,27 @@ impl<'a> App<'a> {
             KeyCode::Char('c') => self.step_conversion(1),
             KeyCode::Char('C') => self.step_conversion(conversions().len() - 1),
             KeyCode::Char('d') => self.switch_device(),
+            KeyCode::Char('r') => {
+                let d = &mut self.devices[self.current];
+                d.profile.remove_others = !d.profile.remove_others;
+                d.dirty = true;
+                self.message = cli::describe_others(&d.profile).into();
+            }
             KeyCode::Char('s') => {
                 self.save_all();
                 self.message = "Saved.".into();
             }
             KeyCode::Char('p') => self.start_conversion(scope),
             KeyCode::Char('P') => self.start_pull(scope),
+            KeyCode::Char('v') => self.adding_video = Some("~/".into()),
+            KeyCode::Char('t') if self.tab == 4 => self.cycle_video_kind(),
+            KeyCode::Char('n') => {
+                if self.devices[self.current].connected {
+                    self.renaming = Some(self.profile().name.clone());
+                } else {
+                    self.message = format!("{} isn't connected.", self.profile().name);
+                }
+            }
             _ => {}
         }
     }
@@ -433,8 +506,88 @@ impl<'a> App<'a> {
         self.conversion_changed();
     }
 
+    /// The Videos tab: the current device's added video files and folders.
+    fn refresh_videos(&mut self) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let rows = self
+            .profile()
+            .selection
+            .videos
+            .iter()
+            .map(|p| {
+                let shown = match home.as_ref().and_then(|h| p.strip_prefix(h).ok()) {
+                    Some(rest) => format!("~/{}", rest.display()),
+                    None => p.display().to_string(),
+                };
+                let tracks = self
+                    .lib
+                    .tracks
+                    .iter()
+                    .filter(|t| t.location.as_ref().is_some_and(|l| l.starts_with(p)))
+                    .map(|t| t.persistent_id)
+                    .collect();
+                let kind = self
+                    .profile()
+                    .selection
+                    .video_kinds
+                    .get(p)
+                    .map_or(String::new(), |k| {
+                        format!(", as {}", k.label().to_lowercase())
+                    });
+                Item {
+                    name: shown,
+                    detail: format!("{}{kind}", if p.is_dir() { "folder" } else { "file" }),
+                    key: Key::Video(p.clone()),
+                    tracks,
+                    size: 0,
+                }
+            })
+            .collect();
+        self.items[4] = rows;
+        self.refilter();
+    }
+
+    /// Adds a typed-in video file or folder to the current device.
+    fn add_video(&mut self, typed: &str) {
+        let typed = typed.trim();
+        if typed.is_empty() || typed == "~/" {
+            return;
+        }
+        let expanded = match (typed.strip_prefix("~/"), std::env::var_os("HOME")) {
+            (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+            _ => PathBuf::from(typed),
+        };
+        let Ok(path) = std::path::absolute(&expanded) else {
+            return;
+        };
+        if !path.is_dir() && !bettertunes_core::videos::is_video(&path) {
+            self.message = format!("{} isn't a folder or a video file.", path.display());
+            return;
+        }
+        let d = &mut self.devices[self.current];
+        if !d.profile.selection.videos.contains(&path) {
+            d.profile.selection.videos.push(path.clone());
+            d.dirty = true;
+        }
+        self.save_all();
+        self.conversion_changed();
+        let known = self.items[4]
+            .iter()
+            .find(|i| matches!(&i.key, Key::Video(p) if *p == path))
+            .is_some_and(|i| !i.tracks.is_empty());
+        self.message = if known {
+            format!("Added {}.", path.display())
+        } else {
+            format!(
+                "Added {}: its videos go on the device with the next sync (they show here after restarting bt).",
+                path.display()
+            )
+        };
+    }
+
     /// Recomputes every size after the conversion (or device) changed.
     fn conversion_changed(&mut self) {
+        self.refresh_videos();
         let conversion = self.profile().conversion;
         self.sizes = self
             .lib
@@ -487,7 +640,44 @@ impl<'a> App<'a> {
             Key::Artist(a) => sel.artists.contains(a),
             Key::Album(a) => sel.albums.contains(a),
             Key::Genre(g) => sel.genres.contains(g),
+            Key::Video(_) => true,
         }
+    }
+
+    /// On the Videos tab: what the chosen file or folder's videos are, in
+    /// turn worked out from their names and tags, then each kind.
+    fn cycle_video_kind(&mut self) {
+        let Some(&index) = self.table.selected().and_then(|i| self.visible.get(i)) else {
+            return;
+        };
+        let Key::Video(path) = self.items[self.tab][index].key.clone() else {
+            return;
+        };
+        let d = &mut self.devices[self.current];
+        let kinds = &mut d.profile.selection.video_kinds;
+        let next = match kinds.get(&path) {
+            None => Some(VideoKind::ALL[0]),
+            Some(k) => VideoKind::ALL
+                .iter()
+                .position(|x| x == k)
+                .and_then(|i| VideoKind::ALL.get(i + 1))
+                .copied(),
+        };
+        match next {
+            Some(k) => {
+                kinds.insert(path.clone(), k);
+            }
+            None => {
+                kinds.remove(&path);
+            }
+        }
+        d.dirty = true;
+        self.message = format!(
+            "{}: {} (applies from the next sync).",
+            path.display(),
+            next.map_or("kind worked out from names and tags", |k| k.label())
+        );
+        self.refresh_videos();
     }
 
     fn toggle(&mut self) {
@@ -517,6 +707,15 @@ impl<'a> App<'a> {
             Key::Artist(a) => set(&mut sel.artists, a, on),
             Key::Album(a) => set(&mut sel.albums, a, on),
             Key::Genre(g) => set(&mut sel.genres, g, on),
+            // Rows here are what's added; space takes one off.
+            Key::Video(p) => {
+                sel.videos.retain(|x| *x != p);
+                sel.video_kinds.remove(&p);
+                self.message = format!("Removed {}.", p.display());
+                d.dirty = true;
+                self.conversion_changed();
+                return;
+            }
         }
         d.dirty = true;
         self.replan();
@@ -561,29 +760,28 @@ impl<'a> App<'a> {
         self.message = format!("Syncing {}...", p.name);
         let (lib, remap, tx) = (self.lib, self.remap, self.tx.clone());
         scope.spawn(move || {
-            let Some(device) = crate::push::find(&p.id) else {
-                let _ = tx.send(Msg::Finished(format!(
-                    "{} isn't connected over USB.",
-                    p.name
-                )));
-                return;
-            };
             let status = Mutex::new(tx.clone());
             let progress = |e: crate::push::Event| {
-                let text = match e {
-                    crate::push::Event::Step(s) => format!("{s}..."),
+                let tx = status.lock().unwrap();
+                let _ = match e {
+                    crate::push::Event::Step(s) => tx.send(Msg::Status(format!("{s}..."))),
                     crate::push::Event::Converting { done, total } => {
-                        format!("Converting: {done} of {total} songs")
+                        tx.send(Msg::Bar("Converting".into(), done, total))
                     }
-                    crate::push::Event::Copying { done, total, track } => format!(
-                        "Copying {} of {total}: {}",
+                    crate::push::Event::PreparingArt { done, total } => {
+                        tx.send(Msg::Bar("Preparing cover art".into(), done, total))
+                    }
+                    crate::push::Event::PreparingVideo { done, total } => {
+                        tx.send(Msg::Bar("Preparing videos".into(), done, total))
+                    }
+                    crate::push::Event::Copying { done, total, track } => tx.send(Msg::Bar(
+                        format!("Copying {}", cli::track_name(track)),
                         done + 1,
-                        cli::track_name(track)
-                    ),
+                        total,
+                    )),
                 };
-                let _ = status.lock().unwrap().send(Msg::Status(text));
             };
-            let text = match crate::push::run(&device, lib, &p, remap, &progress) {
+            let text = match crate::push::sync(lib, &p, remap, &progress) {
                 Ok(r) => {
                     let mut text = format!(
                         "Synced: {} songs, {} playlists (copied {}, kept {}, removed {}).",
@@ -594,6 +792,9 @@ impl<'a> App<'a> {
                             " {} couldn't be synced (see `bt sync run`).",
                             r.failed.len()
                         );
+                    }
+                    for w in &r.warnings {
+                        text += &format!(" Note: {w}.");
                     }
                     text
                 }
@@ -620,9 +821,7 @@ impl<'a> App<'a> {
         let (lib, tx) = (self.lib, self.tx.clone());
         scope.spawn(move || {
             let text = (|| {
-                let device = crate::push::find(&p.id)
-                    .ok_or(format!("{} isn't connected over USB.", p.name))?;
-                let pulled = crate::pull::gather(&device, &p, lib)?;
+                let pulled = crate::pull::gather_any(&p, lib)?;
                 if pulled.changes.is_empty() {
                     return Ok(format!("Nothing to bring back from {}.", p.name));
                 }
@@ -638,6 +837,29 @@ impl<'a> App<'a> {
             })()
             .unwrap_or_else(|e: String| format!("Pull failed: {e}"));
             let _ = tx.send(Msg::Finished(text));
+        });
+    }
+
+    fn start_rename<'s>(&mut self, name: String, scope: &'s Scope<'s, 'a>) {
+        let name = name.trim().to_owned();
+        if name.is_empty() || name == self.profile().name {
+            return;
+        }
+        if self.busy {
+            self.message = "Wait for the current conversion or sync to finish.".into();
+            return;
+        }
+        let (index, id, tx) = (self.current, self.profile().id.clone(), self.tx.clone());
+        self.busy = true;
+        self.message = format!("Renaming to \"{name}\"...");
+        scope.spawn(move || {
+            let result = crate::push::find(&id)
+                .ok_or_else(|| "the device isn't connected over USB".to_owned())
+                .and_then(|d| crate::device::rename(&d, &name));
+            let _ = tx.send(match result {
+                Ok(()) => Msg::Renamed(index, name),
+                Err(e) => Msg::Finished(format!("Couldn't rename: {e}")),
+            });
         });
     }
 
@@ -823,12 +1045,19 @@ impl<'a> App<'a> {
             }
             _ => (0.0, Color::Gray, "room unknown".into()),
         };
-        let label = format!(
+        let mut label = format!(
             "{} songs, {} of {} ({verdict})",
             self.plan_songs,
             cli::size(self.plan_size),
             room.map_or_else(|| "?".into(), cli::size)
         );
+        let (mut ratio, mut color) = (ratio, color);
+        // While syncing or converting, the bar shows that instead.
+        if let Some((stage, done, total)) = &self.progress {
+            ratio = (*done as f64 / (*total).max(1) as f64).min(1.0);
+            color = Color::Cyan;
+            label = format!("{done}/{total}  {stage}");
+        }
         f.render_widget(
             Gauge::default()
                 .ratio(ratio)
@@ -839,12 +1068,18 @@ impl<'a> App<'a> {
         let mut lines = vec![Line::from(vec![
             Span::styled(" Conversion: ", Style::new().fg(Color::DarkGray)),
             Span::raw(cli::describe_conversion(p.conversion)),
+            Span::styled("   Not chosen: ", Style::new().fg(Color::DarkGray)),
+            Span::raw(if p.remove_others { "removed" } else { "kept" }),
         ])];
-        let status = if !self.message.is_empty() {
+        let status = if let Some(name) = &self.renaming {
+            format!("New name: {name}_")
+        } else if let Some(path) = &self.adding_video {
+            format!("Add video file or folder: {path}_")
+        } else if !self.message.is_empty() {
             self.message.clone()
         } else if self.plan_skipped > 0 {
             format!(
-                "{} chosen songs can't be synced (not downloaded, video or DRM)",
+                "{} chosen songs can't be synced (not downloaded or DRM-protected)",
                 self.plan_skipped
             )
         } else {
@@ -855,10 +1090,14 @@ impl<'a> App<'a> {
             Style::new().fg(Color::Yellow),
         ));
         f.render_widget(Paragraph::new(lines), info);
-        let help = if self.searching {
+        let help = if self.adding_video.is_some() {
+            " type a path (~ is your home)   enter add   esc cancel"
+        } else if self.renaming.is_some() {
+            " type the device's new name   enter rename   esc cancel"
+        } else if self.searching {
             " type to search   enter done   esc clear"
         } else {
-            " space choose  enter sync  P pull  ←/→ lists  / search  c/C conversion  d device  p convert  q quit"
+            " space choose  enter sync  P pull  v add video  t video kind  n rename  ←/→ lists  / search  c/C conversion  r remove others  d device  p convert  q quit"
         };
         f.render_widget(
             Paragraph::new(help).style(Style::new().fg(Color::Black).bg(Color::Gray)),
@@ -889,6 +1128,15 @@ fn convert(
     let cache = match profile::cache_dir() {
         Ok(c) => c,
         Err(e) => return e.to_string(),
+    };
+    let video_failures =
+        crate::push::prepare_videos(&plan, &cache, remap, p.video_target(), |done, total| {
+            let _ = tx.send(Msg::Bar("Preparing videos".into(), done, total));
+        });
+    // Reported with the other missing files.
+    let missing = match video_failures.len() {
+        0 => missing,
+        n => format!("{missing} {n} videos couldn't be prepared (see `bt sync prepare`)."),
     };
     let (todo, cached) = transcode::jobs(&plan, &cache, remap);
     if todo.is_empty() {
@@ -1069,6 +1317,73 @@ mod tests {
             "{s}"
         );
         assert!(app.devices[0].dirty);
+    }
+
+    #[test]
+    fn asks_for_a_new_name() {
+        let lib = library();
+        let remap = Remap::default();
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(&lib, &remap, &cancel, vec![device(None)], tx, rx);
+        press(&mut app, &[KeyCode::Char('n')]);
+        assert_eq!(app.renaming.as_deref(), Some("Test iPod"));
+        press(
+            &mut app,
+            &[
+                KeyCode::Backspace,
+                KeyCode::Backspace,
+                KeyCode::Backspace,
+                KeyCode::Char('d'),
+            ],
+        );
+        let s = screen(&mut app, 90, 16);
+        assert!(s.contains("New name: Test id_"), "{s}");
+        assert!(s.contains("enter rename"), "{s}");
+        // Escape leaves the name alone.
+        press(&mut app, &[KeyCode::Esc]);
+        assert_eq!(app.renaming, None);
+        assert_eq!(app.profile().name, "Test iPod");
+    }
+
+    #[test]
+    fn adds_and_removes_video_folders() {
+        let dir = std::env::temp_dir().join(format!("bt-tui-videos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lib = library();
+        lib.tracks.push(Track {
+            persistent_id: 0xB7B7_0000_0000_0009,
+            title: Some("clip".into()),
+            location: Some(dir.join("clip.mp4")),
+            size: Some(5 << 20),
+            duration_ms: Some(10_000),
+            ..Track::default()
+        });
+        let remap = Remap::default();
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let mut app = App::new(&lib, &remap, &cancel, vec![device(None)], tx, rx);
+        press(&mut app, &[KeyCode::Char('v')]);
+        assert_eq!(app.adding_video.as_deref(), Some("~/"));
+        // Replace the suggestion with the folder.
+        press(&mut app, &[KeyCode::Backspace, KeyCode::Backspace]);
+        let typed: Vec<KeyCode> = dir.to_string_lossy().chars().map(KeyCode::Char).collect();
+        press(&mut app, &typed);
+        app.devices[0].dirty = false;
+        // Enter adds it (saving the profile, so point HOME somewhere harmless).
+        std::env::set_var("HOME", &dir);
+        press(&mut app, &[KeyCode::Enter]);
+        assert_eq!(app.profile().selection.videos, std::slice::from_ref(&dir));
+        assert!(app.planned.contains(&0xB7B7_0000_0000_0009));
+        app.tab = 4;
+        app.refilter();
+        let s = screen(&mut app, 90, 16);
+        assert!(s.contains("Videos (1)") && s.contains("folder"), "{s}");
+        // Space takes it off again.
+        press(&mut app, &[KeyCode::Char(' ')]);
+        assert!(app.profile().selection.videos.is_empty());
+        assert!(!app.planned.contains(&0xB7B7_0000_0000_0009));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Prints the screen for a real library: `BT_ITL=... cargo test -p

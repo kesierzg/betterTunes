@@ -2,7 +2,7 @@
 //! (`iTunes Library.xml`, File > Library > Export Library).
 
 use crate::model::file_url_to_path;
-use crate::{Error, Library, Playlist, Result, Track};
+use crate::{Error, Library, Playlist, Result, Track, VideoKind};
 use plist::{Dictionary, Value};
 use std::collections::HashMap;
 
@@ -100,6 +100,20 @@ fn parse_track(d: &Dictionary) -> Track {
             .filter(|&r| r > 0),
         last_played: uint(d, "Play Date").and_then(|n| u32::try_from(n).ok()),
         location: string(d, "Location").and_then(|u| file_url_to_path(&u)),
+        video_kind: [
+            ("TV Show", VideoKind::TvShow),
+            ("Movie", VideoKind::Movie),
+            ("Music Video", VideoKind::MusicVideo),
+            ("Home Video", VideoKind::HomeVideo),
+        ]
+        .into_iter()
+        .find(|(key, _)| d.get(key).and_then(Value::as_boolean) == Some(true))
+        .map(|(_, kind)| kind),
+        show: string(d, "Series"),
+        season: uint(d, "Season").and_then(|n| n.try_into().ok()),
+        episode: uint(d, "Episode Order").and_then(|n| n.try_into().ok()),
+        episode_id: string(d, "Episode"),
+        description: None,
     }
 }
 

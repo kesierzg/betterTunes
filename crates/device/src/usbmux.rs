@@ -30,11 +30,20 @@ pub struct Client {
 }
 
 impl Client {
+    /// Connects to usbmuxd at `/var/run/usbmuxd`, or at the Unix socket named
+    /// by `USBMUXD_SOCKET_ADDRESS` (optionally prefixed `UNIX:`, as in
+    /// libimobiledevice). Pointing it at an `ssh -L` forward of another
+    /// machine's socket drives devices plugged into that machine.
     pub fn connect() -> Result<Client> {
-        let stream = UnixStream::connect(SOCKET_PATH).map_err(|e| {
+        let path = std::env::var("USBMUXD_SOCKET_ADDRESS")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.strip_prefix("UNIX:").map(str::to_owned).unwrap_or(s))
+            .unwrap_or_else(|| SOCKET_PATH.to_owned());
+        let stream = UnixStream::connect(&path).map_err(|e| {
             Error::Io(std::io::Error::new(
                 e.kind(),
-                format!("can't reach usbmuxd at {SOCKET_PATH}: {e}"),
+                format!("can't reach usbmuxd at {path}: {e}"),
             ))
         })?;
         Ok(Client { stream, tag: 0 })

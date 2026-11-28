@@ -179,11 +179,114 @@ pub struct Plays {
     pub rating: Option<u8>,
 }
 
+/// Reads iPhone OS 1.x's `PlayCounts.plist`: a `tracks` array with, per
+/// song played, skipped or rated since the last sync, its `persistentID`
+/// (the library's), `playCount`, `skipCount`, `userRating` (0-100) and
+/// `playMacOSDate` (seconds since 1904, stored signed). Dates later than
+/// `now_mac` (the device clock can be off) are taken as `now_mac`.
+pub fn parse_play_counts_plist(data: &[u8], now_mac: u32) -> Result<HashMap<u64, Plays>> {
+    let root: plist::Dictionary =
+        plist::from_bytes(data).map_err(|e| Error::format(format!("PlayCounts.plist: {e}")))?;
+    let tracks = root
+        .get("tracks")
+        .and_then(plist::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut plays = HashMap::new();
+    for t in tracks.iter().filter_map(plist::Value::as_dictionary) {
+        let int = |k: &str| {
+            t.get(k).and_then(|v| {
+                v.as_signed_integer()
+                    .or_else(|| v.as_unsigned_integer().map(|u| u as i64))
+            })
+        };
+        if t.get("deleted").and_then(plist::Value::as_boolean) == Some(true) {
+            continue;
+        }
+        let Some(id) = int("persistentID") else {
+            continue;
+        };
+        let count = |k: &str| int(k).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+        let last_played = int("playMacOSDate")
+            .filter(|&d| d != 0)
+            .map(|d| (d as i32 as u32).min(now_mac));
+        plays.insert(
+            id as u64,
+            Plays {
+                plays: count("playCount"),
+                skips: count("skipCount"),
+                last_played,
+                rating: int("userRating")
+                    .and_then(|r| u8::try_from(r).ok())
+                    .filter(|&r| r > 0),
+            },
+        );
+    }
+    Ok(plays)
+}
+
+/// One song's statistics in an iPhone's music database (iOS 5 and later).
+/// The "recent" counters cover plays since the last sync session; every
+/// session zeroes them, so they must be read before one starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PhoneStats {
+    pub plays_recent: u32,
+    pub skips_recent: u32,
+    /// 0-100.
+    pub rating: u8,
+    /// Seconds since 1904, local time.
+    pub last_played: Option<u32>,
+}
+
+/// What an iPhone's counters showed when last read, so a second read before
+/// the next sync session doesn't count the same plays again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Seen {
+    pub plays: u32,
+    pub skips: u32,
+    pub rating: u8,
+}
+
 /// Statistics still to be applied to the library for one device.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Pending {
     pub stats: Vec<Stat>,
+    /// Playlists made on the device (On-The-Go), saved before a sync
+    /// replaced the database their songs were listed against.
+    pub playlists: Vec<PendingPlaylist>,
+    /// iPhones: each song's counters when last read, by persistent ID in hex.
+    pub seen: std::collections::BTreeMap<String, Seen>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct PendingPlaylist {
+    pub name: String,
+    /// Persistent IDs, in hex.
+    pub tracks: Vec<String>,
+}
+
+impl PendingPlaylist {
+    pub fn new(name: &str, tracks: &[u64]) -> PendingPlaylist {
+        PendingPlaylist {
+            name: name.to_owned(),
+            tracks: tracks.iter().map(|t| format!("{t:016X}")).collect(),
+        }
+    }
+
+    pub fn device_playlist(&self) -> DevicePlaylist {
+        DevicePlaylist {
+            sync_id: None,
+            name: self.name.clone(),
+            tracks: self
+                .tracks
+                .iter()
+                .filter_map(|t| u64::from_str_radix(t, 16).ok())
+                .collect(),
+        }
+    }
 }
 
 impl Pending {
@@ -206,7 +309,7 @@ impl Pending {
 
     pub fn save(&self, device: &str) -> Result<()> {
         let path = Pending::path(device)?;
-        if self.stats.is_empty() {
+        if self.stats.is_empty() && self.playlists.is_empty() && self.seen.is_empty() {
             let _ = std::fs::remove_file(path);
             return Ok(());
         }
@@ -249,8 +352,61 @@ impl Pending {
         self.stats.sort_by(|a, b| a.track.cmp(&b.track));
     }
 
+    /// Records what an iPhone counted since its counters were last read:
+    /// plays and skips beyond what was seen (all of them after a sync
+    /// session reset the counters), and ratings changed since the last read.
+    /// The first read of a song only notes its rating, since the phone got
+    /// that from the library.
+    pub fn record_phone(&mut self, lib: &Library, stats: &HashMap<u64, PhoneStats>) {
+        let mut plays = HashMap::new();
+        for (&id, s) in stats {
+            let key = format!("{id:016X}");
+            let seen = self.seen.get(&key).copied();
+            let base = seen.unwrap_or_default();
+            let new = |now: u32, before: u32| if now >= before { now - before } else { now };
+            let p = Plays {
+                plays: new(s.plays_recent, base.plays),
+                skips: new(s.skips_recent, base.skips),
+                last_played: s.last_played.filter(|_| s.plays_recent > base.plays),
+                rating: seen
+                    .filter(|b| b.rating != s.rating && s.rating > 0)
+                    .map(|_| s.rating),
+            };
+            if p.plays + p.skips > 0 || p.rating.is_some() {
+                plays.insert(id, p);
+            }
+            self.seen.insert(
+                key,
+                Seen {
+                    plays: s.plays_recent,
+                    skips: s.skips_recent,
+                    rating: s.rating,
+                },
+            );
+        }
+        self.seen
+            .retain(|k, _| u64::from_str_radix(k, 16).is_ok_and(|id| stats.contains_key(&id)));
+        self.record(lib, &plays);
+    }
+
+    /// After a sync session: the phone has zeroed its recent counters.
+    pub fn phone_counters_reset(&mut self) {
+        for s in self.seen.values_mut() {
+            s.plays = 0;
+            s.skips = 0;
+        }
+    }
+
     /// Drops what the library already shows.
     pub fn prune(&mut self, lib: &Library) {
+        self.playlists.retain(|p| {
+            let have = lib
+                .playlists
+                .iter()
+                .find(|l| l.is_user() && l.name == p.name);
+            let wanted = p.device_playlist().tracks;
+            !have.is_some_and(|l| wanted.iter().all(|t| l.track_ids.contains(t)))
+        });
         self.stats.retain(|s| {
             let Some(t) = s.id().and_then(|id| lib.track(id)) else {
                 return false;
@@ -534,6 +690,70 @@ mod tests {
         t.last_played = Some(3_900_000_000);
         pending.prune(&lib);
         assert!(pending.stats.is_empty());
+    }
+
+    #[test]
+    fn counts_iphone_plays_once() {
+        let lib = lib();
+        let mut pending = Pending::default();
+        let stats = |plays, rating| {
+            HashMap::from([(
+                2,
+                PhoneStats {
+                    plays_recent: plays,
+                    rating,
+                    last_played: Some(3_900_000_000),
+                    ..PhoneStats::default()
+                },
+            )])
+        };
+        // First read: the plays count, the rating is the library's own.
+        pending.record_phone(&lib, &stats(2, 60));
+        assert_eq!(pending.stats[0].play_count, 3 + 2);
+        assert_eq!(pending.stats[0].rating, None);
+        // Read again before a sync: only what's new.
+        pending.record_phone(&lib, &stats(2, 60));
+        assert_eq!(pending.stats[0].play_count, 5);
+        pending.record_phone(&lib, &stats(3, 80));
+        assert_eq!(pending.stats[0].play_count, 6);
+        assert_eq!(pending.stats[0].rating, Some(80));
+        // A sync session zeroed the counters.
+        pending.phone_counters_reset();
+        pending.record_phone(&lib, &stats(1, 80));
+        assert_eq!(pending.stats[0].play_count, 7);
+        // The phone was reset without betterTunes knowing: counters went down.
+        pending.record_phone(&lib, &stats(0, 80));
+        pending.record_phone(&lib, &stats(1, 80));
+        assert_eq!(pending.stats[0].play_count, 8);
+    }
+
+    #[test]
+    fn reads_iphone_os_1_play_counts() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>DBTimestampMasOSDate</key><integer>1826150542</integer>
+  <key>tracks</key><array>
+    <dict><key>deleted</key><false/><key>persistentID</key><integer>8405134361353683272</integer>
+      <key>playCount</key><integer>2</integer><key>playMacOSDate</key><integer>-385934636</integer>
+      <key>skipCount</key><integer>1</integer><key>userRating</key><integer>80</integer></dict>
+    <dict><key>deleted</key><true/><key>persistentID</key><integer>5</integer>
+      <key>playCount</key><integer>9</integer></dict>
+    <dict><key>persistentID</key><integer>-1</integer><key>playCount</key><integer>0</integer>
+      <key>userRating</key><integer>0</integer></dict>
+  </array><key>version</key><integer>0</integer></dict></plist>"#;
+        // The date is in late 2027 (the device clock was a year ahead); a
+        // "now" before it caps it.
+        let plays = parse_play_counts_plist(xml, 3_900_000_000).unwrap();
+        let p = plays[&0x74A5_092B_59EA_8148];
+        assert_eq!((p.plays, p.skips, p.rating), (2, 1, Some(80)));
+        assert_eq!(p.last_played, Some(3_900_000_000));
+        let later = parse_play_counts_plist(xml, u32::MAX).unwrap();
+        assert_eq!(
+            later[&0x74A5_092B_59EA_8148].last_played,
+            Some((-385_934_636i32) as u32)
+        );
+        assert!(!plays.contains_key(&5));
+        assert_eq!(plays[&u64::MAX], Plays::default());
     }
 
     #[test]

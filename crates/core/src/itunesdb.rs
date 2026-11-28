@@ -20,8 +20,14 @@
 //! ```
 //!
 //! Strings (mhod) are UTF-16LE. Times are seconds since 1904.
+//!
+//! Classic iPods keep the database iTunes last wrote; [`update`] changes it
+//! in place: records that stay are kept byte for byte, new ones are added
+//! in this layout, so nothing iTunes knew about is lost.
 
+use crate::pull::Plays;
 use crate::{Error, Result};
+use std::collections::{HashMap, HashSet};
 
 pub const VERSION: u32 = 0x19;
 const MHIT_HEADER: usize = 0x248;
@@ -37,6 +43,9 @@ pub mod mhod {
     pub const GENRE: u32 = 5;
     pub const KIND: u32 = 6;
     pub const COMPOSER: u32 = 12;
+    pub const DESCRIPTION: u32 = 14;
+    pub const TV_SHOW: u32 = 19;
+    pub const TV_EPISODE: u32 = 20;
     pub const ALBUM_ARTIST: u32 = 22;
     pub const LIBRARY_INDEX: u32 = 52;
     pub const LIBRARY_JUMP_TABLE: u32 = 53;
@@ -74,6 +83,29 @@ pub struct DbTrack {
     pub added: u64,
     /// The cover's image ID in the ArtworkDB and the source image's size.
     pub artwork: Option<(u32, u32)>,
+    /// What the track is: [`media::AUDIO`] (also when 0), [`media::MOVIE`]
+    /// or [`media::MUSIC_VIDEO`].
+    pub media_type: u32,
+    /// 0-100 (20 per star).
+    pub rating: u8,
+    /// For TV episodes ([`media::TV_SHOW`]).
+    pub show: Option<String>,
+    pub episode_id: Option<String>,
+    pub season: u32,
+    pub episode: u32,
+    pub description: Option<String>,
+}
+
+/// Media types in the mhit (libgpod's values).
+pub mod media {
+    pub const AUDIO: u32 = 0x01;
+    pub const MOVIE: u32 = 0x02;
+    pub const MUSIC_VIDEO: u32 = 0x20;
+    pub const TV_SHOW: u32 = 0x40;
+
+    pub fn is_video(t: u32) -> bool {
+        t & (MOVIE | MUSIC_VIDEO | TV_SHOW) != 0
+    }
 }
 
 impl DbTrack {
@@ -228,13 +260,26 @@ impl Database {
         put32(0x60, t.disc_count);
         put32(0x68, mac_time(t.added));
         put32(0x88, (t.sample_rate as f32).to_bits());
-        put32(0xd0, 1); // media type: audio
+        put32(
+            0xd0,
+            if t.media_type == 0 {
+                media::AUDIO
+            } else {
+                t.media_type
+            },
+        );
+        put32(0xd4, t.season);
+        put32(0xd8, t.episode);
         put32(0x12c, t.size);
         put32(0x168, 1);
         h[..4].copy_from_slice(b"mhit");
+        h[0x1f] = t.rating;
         if t.is_mp3() {
             h[0x1c] = 1;
             h[0x1d] = 1;
+        }
+        if media::is_video(t.media_type) {
+            h[0xb1] = 1; // movie flag
         }
         h[0x70..0x78].copy_from_slice(&t.dbid.to_le_bytes());
         h[0xa8..0xb0].copy_from_slice(&t.dbid.to_le_bytes());
@@ -260,6 +305,9 @@ impl Database {
             (mhod::KIND, t.kind.as_deref()),
             (mhod::COMPOSER, t.composer.as_deref()),
             (mhod::ALBUM_ARTIST, t.album_artist.as_deref()),
+            (mhod::DESCRIPTION, t.description.as_deref()),
+            (mhod::TV_SHOW, t.show.as_deref()),
+            (mhod::TV_EPISODE, t.episode_id.as_deref()),
         ];
         let mut count = 0;
         for (kind, s) in strings {
@@ -459,6 +507,211 @@ fn view_settings_mhod(b: &mut Buf) {
     b.zeros(0x288 - (b.pos() - start));
 }
 
+/// Changes to make to a database already on an iPod.
+#[derive(Debug, Default)]
+pub struct Update {
+    /// New tracks, with IDs not used in the database.
+    pub add: Vec<DbTrack>,
+    /// IDs of tracks to drop (from playlists too).
+    pub remove: HashSet<u32>,
+    /// Playlists to write, replacing ordinary playlists of the same ID or
+    /// name.
+    pub playlists: Vec<DbPlaylist>,
+    /// IDs of playlists to drop.
+    pub remove_playlists: HashSet<u64>,
+    /// Plays to add to tracks, by track ID (from the device's Play Counts).
+    pub plays: HashMap<u32, Plays>,
+}
+
+/// The ID a new track can take: one past the highest in use.
+pub fn next_track_id(db: &Database) -> u32 {
+    db.tracks
+        .iter()
+        .map(|t| t.id + 1)
+        .max()
+        .unwrap_or(100)
+        .max(100)
+}
+
+/// Whether the database is signed (iPod classic, nano 3G and later), which
+/// [`update`] can't do.
+pub fn is_signed(data: &[u8]) -> bool {
+    data.get(0x30..0x32).is_some_and(|s| s != [0, 0])
+        || data
+            .get(0x58..0x6c)
+            .is_some_and(|h| h.iter().any(|&b| b != 0))
+}
+
+/// Applies `u` to the database `data`, keeping every record that stays as
+/// it was. The master playlists are rebuilt over the new track list.
+pub fn update(data: &[u8], u: &Update) -> Result<Vec<u8>> {
+    let old = parse(data)?;
+    if is_signed(data) {
+        return Err(Error::format(
+            "this iPod's database is signed, which isn't supported",
+        ));
+    }
+    let u32_at = |at: usize| -> Result<usize> {
+        data.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+            .ok_or_else(|| Error::format("iTunesDB truncated"))
+    };
+    let all: Vec<DbTrack> = old
+        .tracks
+        .iter()
+        .filter(|t| !u.remove.contains(&t.id))
+        .chain(&u.add)
+        .cloned()
+        .collect();
+    let db = Database {
+        id: old.id,
+        name: old.name.clone(),
+        tracks: all,
+        playlists: Vec::new(),
+    };
+    let replaced = |p: &DbPlaylist| {
+        u.remove_playlists.contains(&p.id)
+            || u.playlists.iter().any(|n| n.id == p.id || n.name == p.name)
+    };
+
+    let header = u32_at(4)?;
+    let mut b = Buf(data[..header].to_vec());
+    let mut at = header;
+    while at < data.len() {
+        let (sd_header, total, kind) = (u32_at(at + 4)?, u32_at(at + 8)?, u32_at(at + 12)?);
+        if data.get(at..at + 4) != Some(b"mhsd") || total < sd_header || at + total > data.len() {
+            return Err(Error::format("bad mhsd"));
+        }
+        let list = at + sd_header;
+        let list_header = u32_at(list + 4)?;
+        let count = u32_at(list + 8)?;
+        let mut items = Vec::new();
+        let mut item = list + list_header;
+        for _ in 0..count {
+            let len = u32_at(item + 8)?;
+            items.push(
+                data.get(item..item + len)
+                    .ok_or_else(|| Error::format("iTunesDB truncated"))?,
+            );
+            item += len;
+        }
+        match kind {
+            1 => {
+                let start = b.pos();
+                b.0.extend(&data[at..list + list_header]);
+                b.put_u32(list + 8 - at + start, db.tracks.len() as u32);
+                for rec in items {
+                    let id = u32::from_le_bytes(rec[0x10..0x14].try_into().unwrap());
+                    if u.remove.contains(&id) {
+                        continue;
+                    }
+                    let mut rec = rec.to_vec();
+                    if let Some(p) = u.plays.get(&id) {
+                        add_plays(&mut rec, p);
+                    }
+                    b.0.extend(rec);
+                }
+                for t in &u.add {
+                    db.mhit(&mut b, t);
+                }
+                b.close(start);
+            }
+            2 | 3 => {
+                let start = b.pos();
+                b.0.extend(&data[at..list + list_header]);
+                let mut written = 0;
+                for rec in items {
+                    if rec.get(..4) != Some(b"mhyp") {
+                        b.0.extend(rec);
+                        written += 1;
+                        continue;
+                    }
+                    let p = parse_mhyp(rec)?;
+                    if rec[20] == 1 {
+                        let master = DbPlaylist {
+                            id: p.id,
+                            name: p.name,
+                            tracks: db.tracks.iter().map(|t| t.id).collect(),
+                        };
+                        db.mhyp(&mut b, &master, true);
+                    } else if is_smart(rec) || !replaced(&p) {
+                        b.0.extend(without_tracks(rec, &u.remove));
+                    } else {
+                        continue;
+                    }
+                    written += 1;
+                }
+                for p in &u.playlists {
+                    db.mhyp(&mut b, p, false);
+                    written += 1;
+                }
+                b.put_u32(list + 8 - at + start, written);
+                b.close(start);
+            }
+            _ => b.0.extend(&data[at..at + total]),
+        }
+        at += total;
+    }
+    b.close(0);
+    Ok(b.0)
+}
+
+/// Adds plays, skips, the last played date and a new rating to an mhit, as
+/// far as its header has the fields.
+fn add_plays(rec: &mut [u8], p: &Plays) {
+    let header = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize;
+    let mut add = |at: usize, n: u32| {
+        if at + 4 <= header {
+            let v = u32::from_le_bytes(rec[at..at + 4].try_into().unwrap());
+            rec[at..at + 4].copy_from_slice(&v.saturating_add(n).to_le_bytes());
+        }
+    };
+    add(0x50, p.plays);
+    add(0x54, p.plays);
+    add(0x9c, p.skips);
+    if let Some(when) = p.last_played {
+        let last = u32::from_le_bytes(rec[0x58..0x5c].try_into().unwrap());
+        rec[0x58..0x5c].copy_from_slice(&last.max(when).to_le_bytes());
+    }
+    if let Some(r) = p.rating {
+        rec[0x1f] = r;
+    }
+}
+
+/// Smart playlists carry their rules in mhods 50 and 51.
+fn is_smart(rec: &[u8]) -> bool {
+    let header = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize;
+    children(rec, header).any(|c| {
+        c.starts_with(b"mhod")
+            && matches!(
+                c.get(12..16)
+                    .map(|k| u32::from_le_bytes(k.try_into().unwrap())),
+                Some(50 | 51)
+            )
+    })
+}
+
+/// A playlist record without the items of `removed` tracks.
+fn without_tracks(rec: &[u8], removed: &HashSet<u32>) -> Vec<u8> {
+    let header = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize;
+    let mut out = rec[..header].to_vec();
+    let mut items = 0u32;
+    for c in children(rec, header) {
+        if c.starts_with(b"mhip") {
+            let id = u32::from_le_bytes(c[24..28].try_into().unwrap());
+            if removed.contains(&id) {
+                continue;
+            }
+            items += 1;
+        }
+        out.extend(c);
+    }
+    out[16..20].copy_from_slice(&items.to_le_bytes());
+    let len = out.len() as u32;
+    out[8..12].copy_from_slice(&len.to_le_bytes());
+    out
+}
+
 /// Reads a device's "Play Counts" file: what was played, skipped and rated
 /// since the iTunesDB was written, one entry per track in database order.
 /// Entries are 12 to 28 bytes depending on the firmware: plays, last played,
@@ -494,6 +747,27 @@ pub fn parse_play_counts(data: &[u8]) -> Result<Vec<crate::pull::Plays>> {
                     .and_then(|r| u8::try_from(r).ok())
                     .filter(|&r| r > 0),
             })
+        })
+        .collect()
+}
+
+/// Reads an On-The-Go playlist file (`OTGPlaylistInfo`, `_1`, ...): the
+/// songs' positions in the iTunesDB's track list, in playlist order.
+pub fn parse_otg(data: &[u8]) -> Result<Vec<u32>> {
+    let u32_at = |at: usize| {
+        data.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    };
+    if !data.starts_with(b"mhpo") {
+        return Err(Error::format("not an On-The-Go playlist"));
+    }
+    let (header, entry, count) = match (u32_at(4), u32_at(8), u32_at(12)) {
+        (Some(h), Some(e), Some(n)) if e >= 4 => (h as usize, e as usize, n as usize),
+        _ => return Err(Error::format("bad On-The-Go header")),
+    };
+    (0..count)
+        .map(|i| {
+            u32_at(header + i * entry).ok_or_else(|| Error::format("On-The-Go playlist truncated"))
         })
         .collect()
 }
@@ -564,6 +838,9 @@ fn mhod_string(m: &[u8]) -> Option<String> {
 }
 
 fn parse_mhit(rec: &[u8]) -> Result<DbTrack> {
+    if rec.len() < 0x9c {
+        return Err(Error::format("mhit too short"));
+    }
     let u32_at = |at: usize| u32::from_le_bytes(rec[at..at + 4].try_into().unwrap());
     let header = u32_at(4) as usize;
     let mut t = DbTrack {
@@ -579,7 +856,12 @@ fn parse_mhit(rec: &[u8]) -> Result<DbTrack> {
         disc_count: u32_at(0x60),
         dbid: u64::from_le_bytes(rec[0x70..0x78].try_into().unwrap()),
         added: u64::from(u32_at(0x68)).saturating_sub(MAC_EPOCH_OFFSET),
-        artwork: (rec[0xa4] == 1).then(|| (u32_at(0x160), u32_at(0x80))),
+        // Older databases have shorter headers, without these fields.
+        artwork: (header >= 0x164 && rec[0xa4] == 1).then(|| (u32_at(0x160), u32_at(0x80))),
+        media_type: if header >= 0xd4 { u32_at(0xd0) } else { 0 },
+        season: if header >= 0xd8 { u32_at(0xd4) } else { 0 },
+        episode: if header >= 0xdc { u32_at(0xd8) } else { 0 },
+        rating: rec[0x1f],
         ..DbTrack::default()
     };
     for m in children(rec, header).filter(|m| m.starts_with(b"mhod")) {
@@ -594,6 +876,9 @@ fn parse_mhit(rec: &[u8]) -> Result<DbTrack> {
             mhod::KIND => t.kind = s,
             mhod::COMPOSER => t.composer = s,
             mhod::ALBUM_ARTIST => t.album_artist = s,
+            mhod::DESCRIPTION => t.description = s,
+            mhod::TV_SHOW => t.show = s,
+            mhod::TV_EPISODE => t.episode_id = s,
             _ => {}
         }
     }
@@ -639,6 +924,11 @@ mod tests {
             sample_rate: 44_100,
             added: 1_700_000_000,
             artwork: (id == 100).then_some((100, 96_999)),
+            media_type: if ext == "m4v" {
+                media::MUSIC_VIDEO
+            } else {
+                media::AUDIO
+            },
             ..DbTrack::default()
         };
         Database {
@@ -659,7 +949,18 @@ mod tests {
 
     #[test]
     fn writes_what_it_reads_back() {
-        let db = database();
+        let mut db = database();
+        // One of them a TV episode.
+        db.tracks[2] = DbTrack {
+            media_type: media::TV_SHOW,
+            show: Some("South Park".into()),
+            episode_id: Some("S01E08".into()),
+            season: 1,
+            episode: 8,
+            description: Some("Cartman sells his Ethiopian".into()),
+            location: ":iTunes_Control:Music:F01:102.m4v".into(),
+            ..db.tracks[2].clone()
+        };
         let bytes = db.to_bytes();
         assert_eq!(
             u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize,
@@ -691,6 +992,92 @@ mod tests {
         assert_eq!(u32_at(settings + 8), 0x288);
         assert_eq!(u32_at(settings + 12), mhod::PLAYLIST);
         assert_eq!(u32_at(find(b"mhip") + 8), 76 + 44);
+    }
+
+    #[test]
+    fn updates_a_database_in_place() {
+        let mut old = database();
+        old.tracks[1].rating = 40;
+        let bytes = old.to_bytes();
+        // Something only iTunes knows, in a track record: it must survive.
+        let mut bytes = bytes;
+        let mhit = bytes.windows(4).position(|w| w == b"mhit").unwrap();
+        bytes[mhit + 0x150] = 0x5A;
+        let mut new = database().tracks[2].clone();
+        new.id = next_track_id(&old);
+        new.dbid = 0xFEED;
+        new.title = Some("Fresh".into());
+        let u = Update {
+            add: vec![new.clone()],
+            remove: HashSet::from([102]),
+            playlists: vec![DbPlaylist {
+                id: 0x77,
+                name: "fresh".into(),
+                tracks: vec![new.id, 100],
+            }],
+            plays: HashMap::from([(
+                100,
+                Plays {
+                    plays: 3,
+                    skips: 1,
+                    last_played: Some(3_900_000_000),
+                    rating: Some(80),
+                },
+            )]),
+            ..Update::default()
+        };
+        assert_eq!(new.id, 103);
+        let out = update(&bytes, &u).unwrap();
+        let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+        assert_eq!(u32_at(8) as usize, out.len());
+        assert_eq!(out[mhit + 0x150], 0x5A);
+        assert_eq!(u32_at(mhit + 0x50), 3);
+        assert_eq!(u32_at(mhit + 0x9c), 1);
+        assert_eq!(u32_at(mhit + 0x58), 3_900_000_000);
+        let back = parse(&out).unwrap();
+        assert_eq!(
+            back.tracks.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [100, 101, 103]
+        );
+        assert_eq!(back.tracks[0].rating, 80);
+        assert_eq!(back.tracks[1].rating, 40);
+        assert_eq!(back.tracks[2].title.as_deref(), Some("Fresh"));
+        // The master, the old playlist without the removed track, the new
+        // one (in the ordinary list; the podcast list matches).
+        assert_eq!(back.playlists.len(), 3);
+        assert_eq!(back.playlists[0].tracks, [100, 101, 103]);
+        assert_eq!(back.playlists[1].tracks, [100]);
+        assert_eq!(back.playlists[2].tracks, [103, 100]);
+        assert_eq!(back.name, "My iPod");
+        // A playlist of the same name is replaced, not doubled.
+        let again = Update {
+            playlists: vec![DbPlaylist {
+                id: 0x99,
+                name: "★ night ☾".into(),
+                tracks: vec![101],
+            }],
+            ..Update::default()
+        };
+        let back = parse(&update(&out, &again).unwrap()).unwrap();
+        let names: Vec<&str> = back.playlists.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["My iPod", "fresh", "★ night ☾"]);
+        // Signed databases are refused.
+        let mut signed = bytes.clone();
+        signed[0x30] = 1;
+        assert!(update(&signed, &Update::default()).is_err());
+    }
+
+    #[test]
+    fn reads_on_the_go_playlists() {
+        let mut data = b"mhpo".to_vec();
+        for v in [0x14u32, 4, 3, 0] {
+            data.extend(v.to_le_bytes());
+        }
+        for v in [2u32, 0, 1] {
+            data.extend(v.to_le_bytes());
+        }
+        assert_eq!(parse_otg(&data).unwrap(), [2, 0, 1]);
+        assert!(parse_otg(&data[..24]).is_err());
     }
 
     #[test]

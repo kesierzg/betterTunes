@@ -144,6 +144,7 @@ dependencies = [
  "clap",
  "dialoguer",
  "image",
+ "libc",
  "plist",
  "ratatui",
  "rusqlite",

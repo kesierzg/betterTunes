@@ -2,7 +2,12 @@ most important:
 
 - comaptilibty with itunes library files
 - compitiblity with ipod and iphones no matter firmware
+- add photo export/import
 
 useful:
 
 - remove unsupported characters for devices that cant display them
+
+
+found bugs:
+ipod touch 1g - all night by the dare cover art is broken partially

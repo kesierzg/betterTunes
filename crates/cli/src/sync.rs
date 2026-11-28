@@ -11,6 +11,7 @@ use bettertunes_device::{find_devices, ipod, model_name};
 use clap::{Args, Subcommand};
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Mutex;
 
@@ -31,10 +32,23 @@ enum SyncCommand {
     List,
     /// Choose what goes on the device. With no options, asks interactively.
     Select(SelectArgs),
+    /// Videos to sync straight from files and folders, without adding them
+    /// to iTunes.
+    Videos {
+        #[command(subcommand)]
+        action: VideosCommand,
+    },
     /// Set conversion: `off`, or an AAC bit rate (128, 160, 192, 224, 256 or
     /// 320). Lossless songs and songs above the rate are converted.
     Convert {
         #[arg(value_name = "off|KBPS")]
+        setting: String,
+    },
+    /// Whether syncing removes songs and playlists that aren't chosen
+    /// (`on`) or leaves them on the device (`off`, the default). The iPod
+    /// touch 1G always matches the selection.
+    RemoveOthers {
+        #[arg(value_name = "on|off")]
         setting: String,
     },
     /// Show what would go on the device and whether it fits.
@@ -46,15 +60,42 @@ enum SyncCommand {
         #[arg(long)]
         no_check: bool,
     },
-    /// Sync: put the chosen songs and playlists on the device, replacing
-    /// what's there. Works for the first iPod touch (iPhone OS 1.x) so far.
-    Run,
+    /// Sync: put the chosen songs and playlists on the device. The iPod
+    /// touch 1G is made to match the selection; other devices get what's
+    /// missing (and lose what isn't chosen with `remove-others on`).
+    Run {
+        /// Only show what would change (classic iPods, iOS 5 and later).
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Convert the songs that need it ahead of syncing, into the cache.
     Prepare {
         /// Conversions to run at once; defaults to the number of CPU cores.
         #[arg(short, long)]
         jobs: Option<usize>,
     },
+}
+
+#[derive(Subcommand)]
+enum VideosCommand {
+    /// Add video files or folders (searched with their subfolders). What
+    /// each video is comes from its tags and name ("Show.S01E08.Title.mp4"
+    /// is a TV episode); `--as` says it for everything under the paths.
+    Add {
+        paths: Vec<PathBuf>,
+        /// movie, tv, music-video or home (Home Videos).
+        #[arg(long = "as", value_name = "KIND", value_parser = parse_video_kind)]
+        kind: Option<bettertunes_core::VideoKind>,
+    },
+    /// Stop syncing these files or folders.
+    Remove { paths: Vec<PathBuf> },
+    /// Show the added files and folders and the videos found in them.
+    List,
+}
+
+fn parse_video_kind(s: &str) -> Result<bettertunes_core::VideoKind, String> {
+    bettertunes_core::VideoKind::parse(s)
+        .ok_or_else(|| format!("{s:?} isn't a kind of video: use movie, tv, music-video or home"))
 }
 
 #[derive(Args)]
@@ -107,6 +148,22 @@ pub fn run(
     let Some(mut profile) = resolve(args.device.as_deref(), refresh) else {
         return Ok(ExitCode::FAILURE);
     };
+    if let SyncCommand::Videos { action } = &args.command {
+        return videos(&mut profile, action, out);
+    }
+    if let SyncCommand::RemoveOthers { setting } = &args.command {
+        profile.remove_others = match setting.to_ascii_lowercase().as_str() {
+            "on" | "yes" | "true" => true,
+            "off" | "no" | "false" => false,
+            _ => {
+                eprintln!("bt: say `on` or `off`");
+                return Ok(ExitCode::FAILURE);
+            }
+        };
+        save(&profile)?;
+        writeln!(out, "{}: {}", profile.name, describe_others(&profile))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if let SyncCommand::Convert { setting } = &args.command {
         let Some(conversion) = parse_conversion(setting) else {
             eprintln!("bt: conversion is `off` or one of {AAC_RATES:?} kbps");
@@ -117,9 +174,14 @@ pub fn run(
         writeln!(out, "{}: {}", profile.name, describe_conversion(conversion))?;
         return Ok(ExitCode::SUCCESS);
     }
-    let Some(lib) = library() else {
+    let Some(mut lib) = library() else {
         return Ok(ExitCode::FAILURE);
     };
+    add_videos(
+        &mut lib,
+        &profile.selection.videos,
+        &profile.selection.video_kinds,
+    );
     match args.command {
         SyncCommand::Select(sel) if sel.is_empty() => {
             if !io::stdin().is_terminal() {
@@ -156,8 +218,22 @@ pub fn run(
             Ok(code)
         }
         SyncCommand::Prepare { jobs } => prepare(&lib, &profile, remap, jobs, out),
-        SyncCommand::Run => run_sync(&lib, &profile, remap, out),
-        SyncCommand::List | SyncCommand::Convert { .. } => unreachable!(),
+        SyncCommand::Run { dry_run } => run_sync(&lib, &profile, remap, dry_run, out),
+        SyncCommand::List
+        | SyncCommand::Convert { .. }
+        | SyncCommand::RemoveOthers { .. }
+        | SyncCommand::Videos { .. } => {
+            unreachable!()
+        }
+    }
+}
+
+/// What a sync does with songs that aren't chosen.
+pub(crate) fn describe_others(profile: &Profile) -> &'static str {
+    if profile.remove_others {
+        "songs and playlists that aren't chosen are removed when syncing"
+    } else {
+        "songs and playlists that aren't chosen stay on the device (except on an iPod touch 1G)"
     }
 }
 
@@ -631,6 +707,7 @@ fn list_tracks(plan: &Plan, out: &mut impl Write) -> io::Result<()> {
         let action = match item.action {
             Action::Copy => "copy       ".to_owned(),
             Action::Convert { kbps } => format!("aac {kbps:<7}"),
+            Action::Video => "video      ".to_owned(),
         };
         writeln!(
             out,
@@ -664,6 +741,16 @@ fn prepare(
         );
     }
     let cache = profile::cache_dir().map_err(io::Error::other)?;
+    let video_failures = crate::push::prepare_videos(
+        &plan,
+        &cache,
+        remap,
+        profile.video_target(),
+        |done, total| eprintln!("[video {}/{total}]", done + 1),
+    );
+    for (_, e) in &video_failures {
+        eprintln!("bt: {e}");
+    }
     let encoders = Encoder::available();
     if encoders.is_empty() && plan.converted().next().is_some() {
         eprintln!("bt: no AAC encoder found; install ffmpeg");
@@ -712,32 +799,67 @@ fn run_sync(
     lib: &Library,
     profile: &Profile,
     remap: &Remap,
+    dry_run: bool,
     out: &mut impl Write,
 ) -> io::Result<ExitCode> {
-    let Some(device) = crate::push::find(&profile.id) else {
-        eprintln!("bt: {} isn't connected over USB", profile.name);
-        return Ok(ExitCode::FAILURE);
-    };
+    if dry_run {
+        let preview = match crate::classic::find(&profile.id) {
+            Some(pod) => crate::classic::preview(&pod, lib, profile, remap),
+            None => match crate::push::find(&profile.id) {
+                Some(device) => crate::phone::preview(&device, lib, profile, remap),
+                None => Err(format!("{} isn't connected", profile.name)),
+            },
+        };
+        return match preview {
+            Ok(lines) => {
+                for line in lines {
+                    writeln!(out, "{line}")?;
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                eprintln!("bt: {e} (a dry run needs a classic iPod or a device on iOS 5 or later; see `bt sync plan` otherwise)");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
     writeln!(
         out,
         "Syncing {} ({})",
         profile.name,
         describe_selection(&profile.selection)
     )?;
-    let progress = |e: crate::push::Event| match e {
-        crate::push::Event::Step(s) => eprintln!("{s}..."),
-        crate::push::Event::Converting { done, total } => {
-            eprintln!("  converted {done} of {total}")
-        }
-        crate::push::Event::Copying { done, total, track } => {
-            eprintln!("  [{}/{total}] {}", done + 1, track_name(track))
+    let bar = std::sync::Mutex::new(crate::progress::Bar::new());
+    let progress = |e: crate::push::Event| {
+        let mut bar = bar.lock().unwrap();
+        match e {
+            crate::push::Event::Step(s) => bar.step(s),
+            crate::push::Event::Converting { done, total } => {
+                bar.update("Converting", done, total, "")
+            }
+            crate::push::Event::PreparingArt { done, total } => {
+                bar.update("Cover art ", done, total, "")
+            }
+            crate::push::Event::PreparingVideo { done, total } => {
+                bar.update("Videos    ", done, total, "")
+            }
+            crate::push::Event::Copying { done, total, track } => {
+                bar.update("Copying   ", done + 1, total, &track_name(track))
+            }
         }
     };
-    match crate::push::run(&device, lib, profile, remap, &progress) {
+    let result = crate::push::sync(lib, profile, remap, &progress);
+    bar.lock().unwrap().end_line();
+    match result {
         Ok(r) => {
+            let videos = if r.videos > 0 {
+                format!(" ({} of them videos)", r.videos)
+            } else {
+                String::new()
+            };
             writeln!(
                 out,
-                "Done: {} songs and {} playlists on {}. Copied {} ({}), kept {}, removed {}.",
+                "Done: {} songs and videos, {} playlists on {}. Copied {}{videos} ({}), kept {}, removed {}.",
                 r.songs,
                 r.playlists,
                 profile.name,
@@ -762,6 +884,127 @@ fn run_sync(
             eprintln!("bt: sync failed: {e}");
             Ok(ExitCode::FAILURE)
         }
+    }
+}
+
+/// Adds the videos from these files and folders to the library, for
+/// planning and syncing.
+pub(crate) fn add_videos(
+    lib: &mut Library,
+    paths: &[PathBuf],
+    kinds: &std::collections::BTreeMap<PathBuf, bettertunes_core::VideoKind>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    lib.tracks.extend(bettertunes_core::videos::scan(
+        paths,
+        kinds,
+        probe_cache().as_deref(),
+    ));
+}
+
+/// Where what ffprobe said about added videos is kept.
+fn probe_cache() -> Option<PathBuf> {
+    profile::cache_dir()
+        .ok()
+        .map(|d| d.join("video").join("probe.plist"))
+}
+
+fn videos(
+    profile: &mut Profile,
+    action: &VideosCommand,
+    out: &mut impl Write,
+) -> io::Result<ExitCode> {
+    let selection = &mut profile.selection;
+    let paths = &mut selection.videos;
+    match action {
+        VideosCommand::Add { paths: new, kind } => {
+            for p in new {
+                let p = std::path::absolute(p)?;
+                if !p.is_dir() && !bettertunes_core::videos::is_video(&p) {
+                    eprintln!("bt: {} isn't a folder or a video file", p.display());
+                    return Ok(ExitCode::FAILURE);
+                }
+                match kind {
+                    Some(k) => {
+                        selection.video_kinds.insert(p.clone(), *k);
+                    }
+                    None => {
+                        selection.video_kinds.remove(&p);
+                    }
+                }
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+        VideosCommand::Remove { paths: gone } => {
+            for p in gone {
+                let p = std::path::absolute(p)?;
+                if !paths.contains(&p) {
+                    eprintln!("bt: {} wasn't added", p.display());
+                    return Ok(ExitCode::FAILURE);
+                }
+                paths.retain(|x| *x != p);
+                selection.video_kinds.remove(&p);
+            }
+        }
+        VideosCommand::List => {}
+    }
+    save(profile)?;
+    let paths = &profile.selection.videos;
+    if paths.is_empty() {
+        writeln!(
+            out,
+            "No videos added for {}; add some with `bt sync videos add PATH`.",
+            profile.name
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let kinds = &profile.selection.video_kinds;
+    let found = bettertunes_core::videos::scan(paths, kinds, probe_cache().as_deref());
+    for p in paths {
+        let under: Vec<_> = found
+            .iter()
+            .filter(|t| t.location.as_ref().is_some_and(|l| l.starts_with(p)))
+            .collect();
+        let given = kinds
+            .get(p)
+            .map(|k| format!(", as {}", k.label().to_lowercase()))
+            .unwrap_or_default();
+        writeln!(out, "{}  ({} videos{given})", p.display(), under.len())?;
+        for t in under.iter().take(30) {
+            writeln!(out, "    {}", video_name(t))?;
+        }
+        if under.len() > 30 {
+            writeln!(out, "    ... and {} more", under.len() - 30)?;
+        }
+    }
+    let total: u64 = found.iter().filter_map(|t| t.size).sum();
+    writeln!(
+        out,
+        "{} videos, {} before conversion",
+        found.len(),
+        size(total)
+    )?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A video as the device will file it: "TV show: South Park S01E08 Starvin' Marvin".
+pub(crate) fn video_name(t: &bettertunes_core::Track) -> String {
+    let kind = t.video_kind_or_guess();
+    let title = t.title.as_deref().unwrap_or("(untitled)");
+    match (kind, &t.show) {
+        (bettertunes_core::VideoKind::TvShow, Some(show)) => format!(
+            "{}: {show} {} {title}",
+            kind.label(),
+            t.episode_id.as_deref().unwrap_or_default()
+        ),
+        (bettertunes_core::VideoKind::MusicVideo, _) => {
+            format!("{}: {}", kind.label(), track_name(t))
+        }
+        _ => format!("{}: {title}", kind.label()),
     }
 }
 

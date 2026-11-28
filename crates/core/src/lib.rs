@@ -2,10 +2,12 @@
 //! iTunes / Music.app library formats.
 
 pub mod artwork;
+pub mod atc;
 mod bytes;
 mod chunks;
 pub mod clones;
 mod error;
+pub mod grappa;
 pub mod hash58;
 pub mod itl;
 pub mod itunesdb;
@@ -15,12 +17,16 @@ pub mod plist_xml;
 pub mod profile;
 pub mod pull;
 pub mod sync;
+pub mod text;
 pub mod transcode;
+pub mod videos;
 
 pub use error::{Error, Result};
-pub use model::{Library, Playlist, Track};
+pub use model::{Library, Playlist, Track, VideoKind};
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 impl Library {
     /// Opens a library, detecting its format from the file contents.
@@ -59,4 +65,26 @@ impl Library {
             music.join("iTunes/iTunes Music Library.xml"),
         ]
     }
+}
+
+/// Maps `f` over `items` on all cores, keeping the order.
+pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new((0..items.len()).map(|_| None).collect::<Vec<Option<R>>>());
+    std::thread::scope(|s| {
+        for _ in 0..transcode::default_threads().min(items.len().max(1)) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let r = f(item);
+                results.lock().unwrap()[i] = Some(r);
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(Option::unwrap)
+        .collect()
 }

@@ -7,6 +7,7 @@
 //! iPods are plain USB disks.
 
 pub mod afc;
+pub mod atc;
 pub mod ipod;
 pub mod lockdown;
 pub mod notify;
@@ -107,13 +108,21 @@ impl Device {
     }
 
     /// The pair record for this device: usbmuxd's, or betterTunes' own for
-    /// devices driven directly.
+    /// devices driven directly. A device on a usbmuxd that has no record for
+    /// it (an iPhone OS 1.x device on another Mac's usbmuxd, reached over a
+    /// forwarded socket) uses betterTunes' own, when it has one.
     pub fn pair_record(&self) -> Result<Option<pair::PairRecord>> {
         match &self.link {
-            Link::Usbmuxd(_) => usbmux::Client::connect()?
-                .read_pair_record(&self.udid)?
-                .map(|bytes| pair::PairRecord::from_plist(&bytes))
-                .transpose(),
+            Link::Usbmuxd(_) => {
+                let from_usbmuxd = usbmux::Client::connect()?
+                    .read_pair_record(&self.udid)
+                    .ok()
+                    .flatten();
+                match from_usbmuxd {
+                    Some(bytes) => pair::PairRecord::from_plist(&bytes).map(Some),
+                    None => pair::Store::open()?.get(&self.udid),
+                }
+            }
             Link::Direct(_) => pair::Store::open()?.get(&self.udid),
         }
     }
@@ -122,7 +131,13 @@ impl Device {
     /// This stores betterTunes' certificates on the device, as iTunes does on
     /// first connection; old firmware doesn't ask the user.
     pub fn pair(&self) -> Result<()> {
-        if !matches!(self.link, Link::Direct(_)) {
+        let usbmuxd_has_it = matches!(self.link, Link::Usbmuxd(_))
+            && usbmux::Client::connect()?
+                .read_pair_record(&self.udid)
+                .ok()
+                .flatten()
+                .is_some();
+        if usbmuxd_has_it {
             return Err(Error::Refused(
                 "devices on the system usbmuxd are paired by it (iTunes, Finder or a trust prompt)"
                     .into(),
@@ -161,6 +176,30 @@ impl Device {
         };
         let music = afc.disk_usage("/iTunes_Control/Music").unwrap_or(0);
         Ok((number("FSTotalBytes"), number("FSFreeBytes"), music))
+    }
+
+    /// Renames the device, as shown on it and in iTunes.
+    pub fn rename(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::Refused("the name can't be empty".into()));
+        }
+        self.session()?.set_value(None, "DeviceName", name.into())
+    }
+
+    /// Sets the device's clock, and its time zone when given (an Olson name
+    /// such as "Europe/Warsaw"), as iTunes does when syncing. Newer firmware
+    /// takes the time as a real number, older as an integer; both are tried.
+    pub fn set_clock(&self, unix_seconds: u64, time_zone: Option<&str>) -> Result<()> {
+        let mut session = self.session()?;
+        let real = session.set_value(None, "TimeIntervalSince1970", (unix_seconds as f64).into());
+        if real.is_err() {
+            session.set_value(None, "TimeIntervalSince1970", unix_seconds.into())?;
+        }
+        if let Some(zone) = time_zone {
+            session.set_value(None, "TimeZone", zone.into())?;
+        }
+        Ok(())
     }
 
     /// Starts a service such as "com.apple.afc" and connects to it.

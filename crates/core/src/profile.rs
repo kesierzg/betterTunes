@@ -18,6 +18,17 @@ pub struct Profile {
     pub storage: Option<Storage>,
     pub selection: Selection,
     pub conversion: Conversion,
+    /// Remove songs and playlists from the device that aren't chosen. Off,
+    /// songs only get added, except on the iPod touch 1G, which is always
+    /// synced to match the selection.
+    pub remove_others: bool,
+}
+
+impl Profile {
+    /// What videos are made into for this device.
+    pub fn video_target(&self) -> crate::transcode::VideoTarget {
+        crate::transcode::VideoTarget::for_product(&self.model)
+    }
 }
 
 /// Storage figures from the last time the device was connected.
@@ -88,6 +99,9 @@ pub struct Settings {
     pub library: Option<PathBuf>,
     /// How the library's song paths map to paths here.
     pub remap: Vec<PathMap>,
+    /// The library identity given to iPhones that no iTunes ever synced,
+    /// made up once (16 hex digits).
+    pub library_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -165,6 +179,17 @@ pub fn data_dir() -> Result<PathBuf> {
             .unwrap_or_else(|| home.join(".local/share"))
             .join("bettertunes")
     })
+}
+
+/// This computer's name, as shown to devices.
+pub fn host_name() -> String {
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().trim_end_matches(".local").to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "betterTunes".into())
 }
 
 /// Where converted files are kept between syncs.

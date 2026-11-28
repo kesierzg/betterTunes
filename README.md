@@ -11,19 +11,26 @@ current macOS and iTunes no longer handle (such as the first iPod touch on its
 original firmware).
 
 **Status: early, but it syncs.** The first iPod touch syncs fully: songs,
-playlists and cover art. Other devices are on the roadmap. Your iTunes
-library stays the master copy: betterTunes reads it, and changes made on a
-device go back into iTunes through AppleScript.
+videos, playlists and cover art. iPhones and iPads (iOS 5 and later, no
+jailbreak) sync songs, playlists and videos (movies and TV shows land in the
+Videos app); this is tested on an iPad Air on iOS 10.3.3, other iOS versions
+not yet. Classic iPods have syncing written and tested against copies of
+their databases, but not yet on the devices themselves. Your iTunes library
+stays the master copy: betterTunes reads it, and changes made on a device go
+back into iTunes through AppleScript.
+
+Not synced yet: apps, photos, books, podcasts and device backups. Voice
+memos in the library go on as songs rather than into Voice Memos.
 
 ## What works
 
 | | |
 |---|---|
 | **Library** | Reads `iTunes Library.itl` (iTunes 12.8, likely 10+), Music.app's library and iTunes XML exports. A library on another Mac can be used over a network mount. |
-| **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, playlists, cover art. Works on current macOS, which no longer recognises it, by talking to it over USB directly. |
-| **iPhones** (iOS 5+) | Reading only: device info, files, and playlist edits made on the phone, which `bt pull` merges into iTunes (no more "Name 1" copies left behind). Syncing to them is on the roadmap. |
-| **Classic iPods** | Detected; syncing is on the roadmap. |
-| **Conversion** | Lossless and high bit rate songs to AAC (128–320 kbps), like iTunes' "Convert higher bit rate songs", using `afconvert` on macOS or `ffmpeg`. Converted files are cached. |
+| **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes. Works on current macOS, which no longer recognises it, by talking to it over USB directly. |
+| **iPhones and iPads** (iOS 5+) | Sync without a jailbreak, through the device's own sync service as iTunes does: adds songs with covers, and movies, TV episodes, music videos and home videos into the Videos/TV app; creates and updates playlists, and optionally removes what isn't chosen. Play counts, ratings and playlist edits made on the device go back to iTunes with `bt pull` (no more "Name 1" copies). Tested on an iPad Air on iOS 10.3.3. |
+| **Classic iPods** (3G "2003", 4G, 5G video, mini, early nanos) | Sync onto the disk, adding to the database that's there without changing what's already on the iPod; covers and videos on the iPod video; play counts and On-The-Go playlists back to iTunes. **Untested on a real iPod yet.** iPod classic and later nanos (signed databases) aren't supported. |
+| **Conversion** | Lossless and high bit rate songs to AAC (128–320 kbps), like iTunes' "Convert higher bit rate songs", using `afconvert` on macOS or `ffmpeg`; videos to what the device plays (ffmpeg). Converted files are cached. |
 
 ## Build
 
@@ -63,11 +70,15 @@ MACOSX_DEPLOYMENT_TARGET=10.13 cargo build --release --target x86_64-apple-darwi
 |---|---|
 | space | choose or unchoose a playlist, artist, album or genre |
 | enter | sync the device |
-| ← → / tab | switch between Playlists, Artists, Albums, Genres |
+| ← → / tab | switch between Playlists, Artists, Albums, Genres, Videos |
 | `/` | search |
 | `c` / `C` | conversion: off, or AAC 128 to 320 kbps |
+| `r` | remove songs and playlists that aren't chosen when syncing (on/off) |
 | `P` | bring changes made on the device back into iTunes |
 | `p` | convert now, without syncing |
+| `v` | add a video file or folder (outside iTunes) |
+| `t` | on the Videos tab: what the chosen folder's videos are (movie, TV, ...) |
+| `n` | rename the device |
 | `d` | switch device |
 | `q` | quit (choices are saved) |
 
@@ -89,13 +100,25 @@ bt playlists NAME             # songs of a playlist (name, part of it, or ID)
 bt sync select                # choose what goes on the device (asks)
 bt sync select -p "Road trip" --artist "Some Artist" --genre Trance   # or directly
 bt sync convert 256           # or off, 128, 160, 192, 224, 320
+bt sync remove-others on      # also remove what isn't chosen (default off)
 bt sync plan [--tracks]       # what would go on, and whether it fits
+bt sync run --dry-run         # what a sync would change (iPhones, classic iPods)
 bt sync run                   # sync
 bt pull [--script FILE]       # bring device changes back into iTunes
 
+bt device rename "New name"   # rename an iPhone or iPod touch
+bt device set-clock           # set its clock from this computer (syncing does too)
 bt device backup              # copy a device's music and database here
 bt device erase-music         # remove synced music (asks about a backup first)
 bt clones [--script FILE]     # find "Name 1" playlist copies in the library
+```
+
+`USBMUXD_SOCKET_ADDRESS=/path/to.sock` talks to another usbmuxd, such as
+another Mac's forwarded over SSH, to sync a device plugged into that Mac:
+
+```sh
+ssh -f -N -L /tmp/other-mac.sock:/var/run/usbmuxd other-mac
+USBMUXD_SOCKET_ADDRESS=/tmp/other-mac.sock bt devices
 ```
 
 `-l PATH` uses a library for one command; `-d DEVICE` picks a device by UDID
@@ -117,8 +140,108 @@ converted songs in `~/Library/Caches/betterTunes` (Linux: `~/.cache/bettertunes`
 betterTunes copies the songs into the device's `iTunes_Control/Music`,
 renders each cover in the five sizes the device asks for, and writes a new
 iTunesDB in the iTunes 7.4 layout, signed the way iPhone OS 1.x requires
-("hash58"). Songs already on the device are kept, so later syncs only copy
-what changed.
+("hash58"). It also sets the device's clock from the computer's, as
+iTunes does. Symbols the device's fonts lack (✮ ⋆ ☁ ☾, emoji) are replaced with
+look-alikes or left out on the device only, so names don't show as boxes.
+Covers come from the song files, or from iTunes' artwork cache for songs
+without one. Songs already on the device are kept, and covers that haven't
+changed aren't sent again, so later syncs only copy what changed. Like
+iTunes, it holds the device's sync lock while it works, which makes the music
+player reload afterwards; if an interrupted sync left that lock behind, the
+sync still completes but asks you to restart the device.
+
+### Syncing iPhones (iOS 5 and later)
+
+No jailbreak and nothing installed on the phone: betterTunes speaks the
+phone's sync service (`com.apple.atc`) the way iTunes and Finder do. It reads
+the phone's music database, works out what's missing, and sends the changes
+as an operation file signed the way the phone demands; the phone then asks
+for the songs and covers it needs. The protocol and the signature come from
+the [rustunes](https://github.com/fbiba/rustunes) project's research.
+
+- It adds chosen songs and creates or updates chosen playlists. With
+  `bt sync remove-others on` it also removes synced songs and playlists that
+  aren't chosen (the phone deletes the files itself); otherwise nothing is
+  removed. Songs bought or made on the phone are never touched.
+- It keeps the identity of the iTunes library that last synced the phone, so
+  the songs already there stay. A phone that no iTunes has synced gets
+  betterTunes' own identity.
+- Every sync session resets the phone's "played since last sync" counters, so
+  betterTunes saves them first, for `bt pull`.
+- Once betterTunes syncs a phone, turn off syncing for it in iTunes: iTunes
+  would see the phone has moved on and send its whole library again (and
+  count the same plays a second time).
+
+- Videos go on the same way, described with the keys iTunes 12.8 uses
+  (`is_tv_show`, `series_name`, `season_number`, `episode_id`, ...), so the
+  Videos app files TV episodes under their show and season.
+- Files are copied to the device's staging folder before the sync session
+  starts, and only renamed when the device asks for them: the device gives
+  up on a session that goes quiet, which a long video upload would cause.
+  Songs or videos an interrupted sync left without their file are sent
+  again by the next one.
+- The device's own main list (named after it) and built-in playlists such
+  as Voice Memos are never removed, even with `remove-others on`.
+
+rustunes worked this out on iOS 26 and 27; betterTunes has been run on iOS
+10.3.3 (iPad Air). iOS 6 and 8 may differ, so try `bt sync run --dry-run`
+first, then a small playlist.
+
+### Syncing classic iPods
+
+A classic iPod is a disk: mount it (enable disk use in iTunes once if it isn't
+mounted) and betterTunes finds it under `/Volumes` or `/media`. The sync never
+starts the iPod over: songs and playlists already on it, with everything
+iTunes recorded about them, are kept byte for byte, and new ones are added to
+the same database. Songs already on it are recognised by their iTunes ID or,
+for ones an older iTunes put there, by title, artist, album and length, so
+they aren't copied again. Chosen playlists replace ones of the same name.
+With `remove-others on`, the library's songs and playlists that aren't chosen
+are removed; songs the library doesn't know always stay.
+
+Before writing, the old iTunesDB and ArtworkDB are copied to `backups/` in
+betterTunes' data folder (the last ten are kept). The iPod video also gets
+covers (added to its ArtworkDB in new files) and videos. Eject the iPod before
+unplugging it.
+
+### Videos
+
+Videos don't have to be in iTunes: add files or folders per device, and every
+video in them (mp4, m4v, mov, mkv, avi, webm, ...) goes on the device, files
+added to the folders later included:
+
+```sh
+bt sync videos add ~/Movies/Seriale ~/Downloads/clip.mkv
+bt sync videos add --as home ~/Movies/Holidays     # movie, tv, music-video or home
+bt sync videos list                                # what each video was taken to be
+bt sync videos remove ~/Downloads/clip.mkv
+```
+
+or press `v` in the full-screen view (its Videos tab lists them; space takes
+one off, `t` sets what the videos in it are). Videos in a chosen iTunes
+playlist go on the device too.
+
+What a video is, and its titles, come from the kind you gave its folder, then
+the file's tags (as iTunes writes them), then its name. Release names are
+understood: `South.Park.S01E08.Starvin'.Marvin.1080p.BluRay.mp4` is episode 8
+of season 1 of South Park, "Starvin' Marvin", and goes under TV Shows,
+grouped by show and season; a name without an episode number is a movie
+(`Some.Film.2019.1080p.mkv` is "Some Film", 2019). A show missing from the
+name is taken from the folder (skipping "Season 1" folders).
+
+Each video is checked with `ffprobe` and made into what the device plays.
+One that already fits is only rewrapped as `.m4v` (fast, no quality loss);
+anything else (HEVC, AV1, MKV, too large, ...) is re-encoded to H.264 with
+AAC stereo:
+
+| Device | Plays |
+|---|---|
+| iPod touch 1G, iPhone, iPhone 3G/3GS, iPod video | 640x480, H.264 Baseline 3.0 |
+| iPhone 4, iPod touch 4, iPad 1 | 1280x720, H.264 Main 3.1 |
+| iPhone 4S, iPad 2 and later | 1920x1080, H.264 High 4.1 |
+
+Results are cached like converted songs. On iOS 5 and later a frame from the
+video becomes its picture. This needs ffmpeg.
 
 ### Bringing changes back
 
@@ -131,9 +254,14 @@ running it twice is harmless.
   new one with the same name, which iTunes imports as "Name 1". betterTunes adds
   those songs to the original playlist and deletes the copies. Songs are only
   ever added, never removed, and playlists the phone got from iTunes are left
-  as iTunes has them.
-- **iPod touch 1G:** play counts, skips, ratings and last played dates (in
-  progress: iPhone OS 1.x keeps them in a format still being worked out).
+  as iTunes has them. Play counts, skips, ratings and last played dates come
+  from the phone's music database; betterTunes remembers what it read, so
+  pulling twice doesn't count plays twice.
+- **iPod touch 1G and classic iPods:** play counts, skips, ratings and last
+  played dates, and On-The-Go playlists (as "On-The-Go 1", ...).
+
+Play statistics wait in a pending list until iTunes shows them, and a sync
+saves them before it changes the device.
 
 ### Devices current macOS ignores
 
@@ -144,29 +272,25 @@ encrypted session using the old SSL 3/TLS 1.0 the firmware knows.
 
 ## Roadmap
 
-1. Classic iPods (3G "2003", 5G video): write the iTunesDB directly, adopting
-   what's already on them so nothing has to be copied again
-2. Jailbroken iPhones (iOS 6, 8, 10): an on-device helper that adds songs and
-   edits playlists through iOS's own music library code; this also ends the
-   "Name 1" playlist copies for good
-3. Play counts from the iPod touch 1G
-4. Running on the High Sierra Mac and on Linux (builds, untested so far)
-5. `bt device`: what's on a device compared with the library
-6. Faster USB transfers; skipping unchanged cover art; covers from iTunes'
-   artwork cache
-7. A desktop app on top of `core`
+1. First runs on real iPhones (iOS 6, 8) and classic iPods
+2. iPod classic and later nanos (signed databases)
+3. Running on the High Sierra Mac and on Linux (builds, untested so far)
+4. `bt device`: what's on a device compared with the library
+5. Faster USB transfers
+6. A desktop app on top of `core`
 
 ## Project layout
 
 - `crates/core`: library readers (`itl.rs`, `musicdb.rs` and `chunks.rs`
   document the reverse-engineered formats), selection and planning (`sync.rs`),
   the iPod database and its signature (`itunesdb.rs`, `hash58.rs`), cover art
-  (`artwork.rs`), conversion, device profiles, and `pull.rs`
+  (`artwork.rs`), the iPhone sync operations and signature (`atc.rs`,
+  `grappa.rs`), conversion, device profiles, and `pull.rs`
 - `crates/device`: usbmuxd client, usbmux over USB for devices the system
   ignores (`usb.rs`), lockdown sessions and pairing, file access (AFC),
-  notifications, classic iPod detection
-- `crates/cli`: the `bt` command, the full-screen view (`tui.rs`) and syncing
-  (`push.rs`)
+  notifications, the iPhone sync service (`atc.rs`), classic iPod detection
+- `crates/cli`: the `bt` command, the full-screen view (`tui.rs`) and syncing:
+  `push.rs` (iPod touch 1G), `phone.rs` (iOS 5+), `classic.rs` (classic iPods)
 
 ## Testing
 
@@ -185,7 +309,8 @@ BT_ITL=".../iTunes Library.itl" BT_XML=".../iTunes Library.xml" \
 ## Credits
 
 The iPod database layout, its hash58 signature and the sync handshake follow
-[libgpod](https://github.com/gtkpod/libgpod).
+[libgpod](https://github.com/gtkpod/libgpod). The iOS 5+ sync protocol and its
+signature follow [rustunes](https://github.com/fbiba/rustunes).
 
 ## Licence
 
@@ -195,4 +320,5 @@ copies, as long as what you distribute, changed or not, stays under the same
 licence with its source code available.
 
 `crates/core/src/hash58.rs` contains tables and an algorithm from libgpod
-under its BSD licence; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+under its BSD licence, and the iPhone sync code follows rustunes (MIT); see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

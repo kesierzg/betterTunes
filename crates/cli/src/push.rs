@@ -1,7 +1,7 @@
 //! Syncing a plan onto an iPhone OS 1.x device (the iPod touch 1G): copy the
 //! songs into `iTunes_Control/Music`, then replace the iTunesDB with a new,
-//! signed one. Later iOS versions keep their library elsewhere and need the
-//! on-device helper instead.
+//! signed one. iOS 5 and later go through their sync service instead
+//! (`phone`), and classic iPods are disks (`classic`).
 //!
 //! The sync is bracketed the way iTunes (and libgpod) do it: post
 //! "syncWillStart", take the lock on `/com.apple.itunes.lock_sync` after
@@ -13,11 +13,11 @@
 //! keep files that are already there with the right size.
 
 use bettertunes_core::artwork::{self, Format};
-use bettertunes_core::itunesdb::{Database, DbPlaylist, DbTrack};
+use bettertunes_core::itunesdb::{media, Database, DbPlaylist, DbTrack};
 use bettertunes_core::profile::{self, Profile};
 use bettertunes_core::sync::{self, Action, Remap, Skip};
 use bettertunes_core::transcode::{self, Encoder};
-use bettertunes_core::{hash58, Library, Track};
+use bettertunes_core::{hash58, par_map, text, Library, Track, VideoKind};
 use bettertunes_device::afc::{self, Afc};
 use bettertunes_device::{notify, Device};
 use std::collections::{HashMap, HashSet};
@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const MUSIC: &str = "/iTunes_Control/Music";
 const DATABASE: &str = "/iTunes_Control/iTunes/iTunesDB";
 const ARTWORK: &str = "/iTunes_Control/Artwork";
+const LOCK_FILE: &str = "/com.apple.itunes.lock_sync";
 const FOLDERS: u64 = 50;
 
 /// Finds the connected device with `udid`. A device that was just used may
@@ -55,6 +56,14 @@ pub enum Event<'a> {
         done: usize,
         total: usize,
     },
+    PreparingArt {
+        done: usize,
+        total: usize,
+    },
+    PreparingVideo {
+        done: usize,
+        total: usize,
+    },
     Copying {
         done: usize,
         total: usize,
@@ -65,6 +74,8 @@ pub enum Event<'a> {
 #[derive(Debug, Default)]
 pub struct Report {
     pub copied: usize,
+    /// Of those copied, how many were videos.
+    pub videos: usize,
     pub kept: usize,
     pub removed: usize,
     pub bytes: u64,
@@ -75,6 +86,21 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
+/// Syncs whichever device the profile is for: a classic iPod mounted here,
+/// or an iPhone or iPod touch on USB.
+pub fn sync(
+    lib: &Library,
+    profile: &Profile,
+    remap: &Remap,
+    progress: &(dyn Fn(Event) + Sync),
+) -> Result<Report, String> {
+    if let Some(pod) = crate::classic::find(&profile.id) {
+        return crate::classic::run(&pod, lib, profile, remap, progress);
+    }
+    let device = find(&profile.id).ok_or_else(|| format!("{} isn't connected", profile.name))?;
+    run(&device, lib, profile, remap, progress)
+}
+
 pub fn run(
     device: &Device,
     lib: &Library,
@@ -83,6 +109,23 @@ pub fn run(
     progress: &(dyn Fn(Event) + Sync),
 ) -> Result<Report, String> {
     let fail = |e: bettertunes_device::Error| e.to_string();
+    // The device's videos from outside the library, scanned afresh so files
+    // added to its folders since are included.
+    let with_videos;
+    let lib = if profile.selection.videos.is_empty() {
+        lib
+    } else {
+        let mut l = lib.clone();
+        l.tracks
+            .retain(|t| !bettertunes_core::videos::is_extra(t.persistent_id));
+        crate::sync::add_videos(
+            &mut l,
+            &profile.selection.videos,
+            &profile.selection.video_kinds,
+        );
+        with_videos = l;
+        &with_videos
+    };
     let (version, art_formats) = {
         let mut session = device.session().map_err(fail)?;
         let version = session
@@ -96,10 +139,18 @@ pub fn run(
             .flatten();
         (version, art.as_ref().map(art_formats).unwrap_or_default())
     };
-    if !version.starts_with("1.") {
+    let major: u32 = version
+        .split('.')
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if major >= 5 {
+        // iOS 5 and later keep their library behind the sync service.
+        return crate::phone::run(device, &version, lib, profile, remap, progress);
+    }
+    if major != 1 {
         return Err(format!(
-            "syncing iOS {version} needs betterTunes' on-device helper, which isn't built yet; \
-             only iPhone OS 1.x (the first iPod touch) can be synced so far"
+            "syncing iOS {version} isn't supported: betterTunes syncs iPhone OS 1.x and iOS 5 or later"
         ));
     }
     let guid = firewire_guid(&device.udid).ok_or("device UDID isn't 40 hex digits")?;
@@ -110,6 +161,12 @@ pub fn run(
         return Err("nothing chosen to sync".into());
     }
     let mut report = Report::default();
+    // Like iTunes, set the device's clock from this computer's.
+    if let Err(e) = device.set_clock(unix_now(), local_time_zone().as_deref()) {
+        report
+            .warnings
+            .push(format!("couldn't set the device's clock: {e}"));
+    }
     for (t, skip) in &plan.skipped {
         if *skip == Skip::Missing {
             report.failed.push(format!("{}: file not found", name(t)));
@@ -146,6 +203,14 @@ pub fn run(
             report.failed.push(e);
         }
     }
+    // iPhone OS 1.x devices all play 640x480 Baseline.
+    let target = transcode::VideoTarget::SD;
+    for (id, e) in prepare_videos(&plan, &cache, remap, target, |done, total| {
+        progress(Event::PreparingVideo { done, total })
+    }) {
+        not_converted.insert(id);
+        report.failed.push(e);
+    }
 
     // What goes where.
     struct Copy<'a> {
@@ -164,6 +229,7 @@ pub fn run(
         let (source, kbps) = match item.action {
             Action::Convert { kbps } => (transcode::cached_path(&cache, t, kbps), Some(kbps)),
             Action::Copy => (remap.apply(t.location.as_ref().unwrap()), None),
+            Action::Video => (transcode::video_path(&cache, t, target), None),
         };
         let Ok(meta) = std::fs::metadata(&source) else {
             report.failed.push(format!("{}: file not found", name(t)));
@@ -188,6 +254,37 @@ pub fn run(
         });
     }
 
+    // Covers are prepared before the device is touched: this can take a
+    // while the first time, and the device drops connections left idle.
+    let art_cache = (!art_formats.is_empty())
+        .then(|| artwork::Cache::open(&cache.join("artwork"), &art_formats));
+    let mut covers: HashMap<u64, artwork::Cover> = HashMap::new();
+    let itunes_art = itunes_artwork_dir();
+    if let Some(art_cache) = &art_cache {
+        progress(Event::Step("Preparing cover art"));
+        let done = AtomicUsize::new(0);
+        let found = par_map(&copies, |c| {
+            let cover = c.track.location.as_ref().and_then(|l| {
+                art_cache.prepare(
+                    &remap.apply(l),
+                    c.track.persistent_id,
+                    itunes_art.as_deref(),
+                )
+            });
+            progress(Event::PreparingArt {
+                done: done.fetch_add(1, Ordering::Relaxed) + 1,
+                total: copies.len(),
+            });
+            cover
+        });
+        art_cache.save();
+        for (c, cover) in copies.iter().zip(found) {
+            if let Some(cover) = cover {
+                covers.insert(c.track.persistent_id, cover);
+            }
+        }
+    }
+
     let mut afc = Afc::new(device.start_service(afc::SERVICE).map_err(fail)?);
     let info = afc.device_info().map_err(fail)?;
     let free: u64 = info
@@ -196,9 +293,17 @@ pub fn run(
         .unwrap_or(0);
 
     progress(Event::Step("Starting the sync on the device"));
-    let lock = begin(device, &mut afc).map_err(fail)?;
-    // Play counts refer to the old database; keep them before replacing it.
-    let saved = crate::pull::save_touch_plays(&mut afc, &profile.id, lib);
+    let lock = begin(device, &mut afc).map_err(|e| format!("starting the sync: {e}"))?;
+    if lock.is_none() {
+        report.warnings.push(
+            "the device's sync lock was held (left over from an interrupted sync?), so it \
+             won't reload its library by itself: restart it to see the new music"
+                .into(),
+        );
+    }
+    // Play counts and On-The-Go playlists refer to the old database; keep
+    // them before replacing it.
+    let saved = crate::pull::save_device_changes(&mut afc, &profile.id, lib);
     if let Err(e) = saved {
         let _ = end(device, &mut afc, lock);
         return Err(format!("couldn't save the device's play counts: {e}"));
@@ -206,7 +311,7 @@ pub fn run(
     let result = (|| {
         let existing: HashMap<String, u64> = afc
             .walk(MUSIC)
-            .map_err(fail)?
+            .map_err(|e| format!("listing the songs on the device: {e}"))?
             .into_iter()
             .filter_map(|e| Some((e.path, e.size?)))
             .collect();
@@ -252,8 +357,6 @@ pub fn run(
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let mut tracks = Vec::new();
-        // Original files, for their cover art (converted copies may lack it).
-        let mut originals = Vec::new();
         let mut db_ids = HashMap::new();
         for (i, c) in copies.iter().enumerate() {
             progress(Event::Copying {
@@ -264,12 +367,20 @@ pub fn run(
             if existing.get(&c.dest) == Some(&c.size) {
                 report.kept += 1;
             } else {
-                let copied = std::fs::File::open(&c.source)
-                    .map_err(|e| e.to_string())
-                    .and_then(|f| {
-                        afc.write_file(&c.dest, std::io::BufReader::new(f))
-                            .map_err(fail)
-                    });
+                let copy = |afc: &mut Afc| {
+                    let f = std::fs::File::open(&c.source).map_err(|e| e.to_string())?;
+                    afc.write_file(&c.dest, std::io::BufReader::new(f))
+                        .map_err(fail)
+                };
+                let mut copied = copy(&mut afc);
+                if copied.is_err() {
+                    // The device may have dropped the connection; try once
+                    // more on a new one.
+                    if let Ok(stream) = device.start_service(afc::SERVICE) {
+                        afc = Afc::new(stream);
+                        copied = copy(&mut afc);
+                    }
+                }
                 match copied {
                     Ok(n) => {
                         report.copied += 1;
@@ -284,15 +395,17 @@ pub fn run(
             }
             let id = 100 + tracks.len() as u32;
             db_ids.insert(c.track.persistent_id, id);
-            tracks.push(db_track(c.track, id, &c.dest, c.size, c.kbps, now));
-            originals.push(c.track.location.as_ref().map(|l| remap.apply(l)));
+            let mut t = db_track(c.track, id, &c.dest, c.size, c.kbps, now);
+            t.artwork = covers
+                .get(&c.track.persistent_id)
+                .map(|cover| (0, cover.source_size));
+            tracks.push(t);
         }
 
-        if !art_formats.is_empty() {
-            progress(Event::Step("Preparing cover art"));
-            let (db, files) = cover_art(&art_formats, &mut tracks, &originals);
+        if let Some(art_cache) = &art_cache {
             progress(Event::Step("Copying cover art"));
-            write_artwork(&mut afc, &db, &files).map_err(fail)?;
+            let (db, files) = cover_art(&art_formats, art_cache, &mut tracks, &covers);
+            write_artwork(&mut afc, &device.udid, &db, &files).map_err(fail)?;
         }
 
         progress(Event::Step("Writing the music database"));
@@ -301,7 +414,7 @@ pub fn run(
             .iter()
             .map(|(p, ids)| DbPlaylist {
                 id: p.persistent_id.unwrap_or_else(|| name_id(&p.name)),
-                name: p.name.clone(),
+                name: text::for_old_device(&p.name).unwrap_or_else(|| "Playlist".into()),
                 tracks: ids
                     .iter()
                     .filter_map(|id| db_ids.get(id).copied())
@@ -312,7 +425,7 @@ pub fn run(
         report.playlists = playlists.len();
         let db = Database {
             id: name_id(&device.udid) ^ now,
-            name: profile.name.clone(),
+            name: text::for_old_device(&profile.name).unwrap_or_else(|| "iPod".into()),
             tracks,
             playlists,
         };
@@ -324,7 +437,7 @@ pub fn run(
         Ok(())
     })();
     progress(Event::Step("Finishing"));
-    let finished = end(device, &mut afc, lock).map_err(fail);
+    let finished = end(device, &mut afc, lock).map_err(|e| format!("finishing the sync: {e}"));
     result?;
     finished?;
     Ok(report)
@@ -362,52 +475,66 @@ fn art_formats(value: &plist::Value) -> Vec<Format> {
                 background: color,
                 row_alignment: int(d, "RowBytesAlignment").max(1),
                 offset_alignment: int(d, "OffsetAlignment").max(1),
+                rgb565: false,
             }
         })
         .filter(|f| f.width > 2 * f.inset && f.height > 2 * f.inset)
         .collect()
 }
 
-/// Takes each track's cover from its original file, renders every distinct
-/// cover once in each format, links the tracks to them, and returns the
-/// ArtworkDB and ithmb files.
+/// Prepares the plan's videos that aren't cached yet, one at a time
+/// (ffmpeg uses every core on its own). Returns the ones that failed.
+pub fn prepare_videos(
+    plan: &sync::Plan,
+    cache: &std::path::Path,
+    remap: &Remap,
+    target: transcode::VideoTarget,
+    mut progress: impl FnMut(usize, usize),
+) -> Vec<(u64, String)> {
+    let (videos, _) = transcode::video_jobs(plan, cache, remap, target);
+    let mut failed = Vec::new();
+    for (i, job) in videos.iter().enumerate() {
+        progress(i, videos.len());
+        if let Err(e) = transcode::prepare_video(&job.source, &job.dest, target) {
+            failed.push((job.track.persistent_id, format!("{}: {e}", name(job.track))));
+        }
+    }
+    failed
+}
+
+/// Builds the ArtworkDB and ithmb files from prepared covers, one image
+/// per distinct cover, and links the tracks to them.
 fn cover_art(
     formats: &[Format],
+    cache: &artwork::Cache,
     tracks: &mut [DbTrack],
-    originals: &[Option<PathBuf>],
+    covers: &HashMap<u64, artwork::Cover>,
 ) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let covers = par_map(originals, |p| p.as_deref().and_then(artwork::extract));
-    // One image per distinct cover.
-    let mut distinct: Vec<(Vec<u8>, u64)> = Vec::new();
-    let mut by_hash = HashMap::new();
+    let mut distinct: Vec<(&artwork::Cover, u64)> = Vec::new();
+    let mut index_of: HashMap<&str, usize> = HashMap::new();
     let mut image_of = vec![None; tracks.len()];
-    for (i, cover) in covers.into_iter().enumerate() {
-        let Some(cover) = cover else { continue };
-        let mut h = DefaultHasher::new();
-        cover.hash(&mut h);
-        let index = *by_hash.entry(h.finish()).or_insert_with(|| {
-            distinct.push((cover, tracks[i].dbid));
+    for (i, t) in tracks.iter().enumerate() {
+        let Some(cover) = covers.get(&t.dbid) else {
+            continue;
+        };
+        let index = *index_of.entry(&cover.fingerprint).or_insert_with(|| {
+            distinct.push((cover, t.dbid));
             distinct.len() - 1
         });
         image_of[i] = Some(index);
     }
-    let rendered = par_map(&distinct, |(bytes, _)| {
-        let image = image::load_from_memory(bytes).ok()?;
-        Some(formats.iter().map(|f| f.render(&image)).collect::<Vec<_>>())
-    });
-    // Number the images that decoded.
+    let rendered = par_map(&distinct, |(cover, _)| cache.rendered(&cover.fingerprint));
     let mut images = Vec::new();
     let mut pixels = Vec::new();
     let mut id_of = vec![None; distinct.len()];
-    for (index, (r, (bytes, song))) in rendered.into_iter().zip(&distinct).enumerate() {
+    for (index, (r, (cover, song))) in rendered.into_iter().zip(&distinct).enumerate() {
         if let Some(r) = r {
             let id = 100 + images.len() as u32;
-            id_of[index] = Some((id, bytes.len() as u32));
+            id_of[index] = Some((id, cover.source_size));
             images.push(artwork::Image {
                 id,
                 song: *song,
-                source_size: bytes.len() as u32,
+                source_size: cover.source_size,
             });
             pixels.push(r);
         }
@@ -418,16 +545,42 @@ fn cover_art(
     artwork::build(formats, &images, &pixels)
 }
 
+/// Uploads the artwork files, skipping those the device already has: same
+/// fingerprint as last sent (remembered per device) and same size there.
 fn write_artwork(
     afc: &mut Afc,
+    udid: &str,
     db: &[u8],
     files: &[(String, Vec<u8>)],
 ) -> bettertunes_device::Result<()> {
     if afc.file_info(ARTWORK)?.is_none() {
         afc.make_dir(ARTWORK)?;
     }
+    let record = profile::data_dir()
+        .ok()
+        .map(|d| d.join("artwork").join(format!("{udid}.plist")));
+    let mut sent: HashMap<String, String> = record
+        .as_ref()
+        .and_then(|p| plist::from_file(p).ok())
+        .unwrap_or_default();
     for (name, data) in files {
-        afc.write_file(&format!("{ARTWORK}/{name}"), &data[..])?;
+        let path = format!("{ARTWORK}/{name}");
+        let print = artwork::fingerprint(data);
+        let on_device = afc
+            .file_info(&path)?
+            .and_then(|i| i.get("st_size").and_then(|s| s.parse::<usize>().ok()));
+        if sent.get(name) == Some(&print) && on_device == Some(data.len()) {
+            continue;
+        }
+        sent.remove(name);
+        afc.write_file(&path, &data[..])?;
+        sent.insert(name.clone(), print);
+    }
+    sent.retain(|name, _| files.iter().any(|(n, _)| n == name));
+    if let Some(path) = record {
+        // Only a speed-up: a lost record just means sending again.
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let _ = plist::to_file_xml(&path, &sent);
     }
     let keep: HashSet<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
     for name in afc.read_dir(ARTWORK)? {
@@ -440,39 +593,32 @@ fn write_artwork(
     afc.rename(&tmp, &format!("{ARTWORK}/ArtworkDB"))
 }
 
-/// Maps `f` over `items` on all cores, keeping the order.
-fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let next = AtomicUsize::new(0);
-    let results = Mutex::new((0..items.len()).map(|_| None).collect::<Vec<Option<R>>>());
-    std::thread::scope(|s| {
-        for _ in 0..transcode::default_threads().min(items.len().max(1)) {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(item) = items.get(i) else { break };
-                let r = f(item);
-                results.lock().unwrap()[i] = Some(r);
-            });
-        }
-    });
-    results
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(Option::unwrap)
-        .collect()
-}
-
-/// Announces the sync. iPhone OS 1.x has no sync lock to take: its
-/// SpringBoard answers "syncWillStart" with "syncingUnblocked", while
-/// `/com.apple.itunes.lock_sync` stays locked and "syncLockRequest" goes
-/// unanswered (seen in the device log). Later versions hand the lock over
-/// on request; that's for when those are synced this way.
-fn begin(device: &Device, _afc: &mut Afc) -> bettertunes_device::Result<Option<u64>> {
+/// Announces the sync and takes the sync lock on
+/// `/com.apple.itunes.lock_sync`, as iTunes does. Holding it is what shows
+/// "Sync in progress" on the device and makes the music player reload its
+/// library afterwards. A lock left behind by an interrupted sync stays held
+/// until the device restarts; after 5 seconds the sync goes ahead without
+/// it (returning `None`), and the device then needs a restart to show the
+/// new music.
+fn begin(device: &Device, afc: &mut Afc) -> bettertunes_device::Result<Option<u64>> {
     notify::post(device, notify::SYNC_WILL_START)?;
-    // Give the music player a moment to stop using the library.
-    std::thread::sleep(Duration::from_secs(1));
+    let handle = afc.open_rw(LOCK_FILE)?;
+    notify::post(device, notify::SYNC_LOCK_REQUEST)?;
+    let mut locked = false;
+    for _ in 0..25 {
+        if afc.lock(handle, true)? {
+            locked = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     notify::post(device, notify::SYNC_DID_START)?;
-    Ok(None)
+    if locked {
+        Ok(Some(handle))
+    } else {
+        afc.close(handle)?;
+        Ok(None)
+    }
 }
 
 fn end(device: &Device, afc: &mut Afc, lock: Option<u64>) -> bettertunes_device::Result<()> {
@@ -481,6 +627,40 @@ fn end(device: &Device, afc: &mut Afc, lock: Option<u64>) -> bettertunes_device:
         afc.close(lock)?;
     }
     notify::post(device, notify::SYNC_DID_FINISH)
+}
+
+/// iTunes' "Album Artwork" folder, next to the library chosen with `bt
+/// library` (or the usual one), for covers songs don't carry themselves.
+pub(crate) fn itunes_artwork_dir() -> Option<PathBuf> {
+    let library = profile::Settings::load().ok().and_then(|s| s.library);
+    let folder = match library {
+        Some(p) if p.is_dir() => p,
+        Some(p) => p.parent()?.to_path_buf(),
+        None => PathBuf::from(std::env::var_os("HOME")?).join("Music/iTunes"),
+    };
+    let dir = folder.join("Album Artwork");
+    dir.is_dir().then_some(dir)
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// This computer's time zone as an Olson name ("Europe/Warsaw"): from `TZ`,
+/// or where `/etc/localtime` points (macOS and most Linux systems).
+pub fn local_time_zone() -> Option<String> {
+    if let Ok(tz) = std::env::var("TZ") {
+        let tz = tz.trim_start_matches(':');
+        if tz.contains('/') && !tz.starts_with('/') {
+            return Some(tz.to_owned());
+        }
+    }
+    let target = std::fs::read_link("/etc/localtime").ok()?;
+    let target = target.to_string_lossy();
+    let (_, zone) = target.split_once("zoneinfo/")?;
+    Some(zone.to_owned())
 }
 
 /// On iPhone OS devices the FireWire GUID is the first 8 bytes of the UDID.
@@ -492,9 +672,19 @@ fn firewire_guid(udid: &str) -> Option<[u8; 8]> {
     (udid.len() == 40).then_some(guid)
 }
 
-fn db_track(t: &Track, id: u32, dest: &str, size: u64, kbps: Option<u32>, now: u64) -> DbTrack {
+pub(crate) fn db_track(
+    t: &Track,
+    id: u32,
+    dest: &str,
+    size: u64,
+    kbps: Option<u32>,
+    now: u64,
+) -> DbTrack {
     let ext = dest.rsplit('.').next().unwrap_or_default();
+    let video = matches!(ext, "m4v" | "mp4" | "mov");
+    let tv = video && t.video_kind_or_guess() == VideoKind::TvShow;
     let kind = match (ext, kbps) {
+        _ if video => "MPEG-4 video file",
         ("mp3", _) => "MPEG audio file",
         ("wav", _) => "WAV audio file",
         ("aif" | "aiff", _) => "AIFF audio file",
@@ -515,12 +705,20 @@ fn db_track(t: &Track, id: u32, dest: &str, size: u64, kbps: Option<u32>, now: u
     DbTrack {
         id,
         dbid: t.persistent_id,
-        title: t.title.clone(),
-        artist: t.artist.clone(),
-        album: t.album.clone(),
-        album_artist: t.album_artist.clone(),
-        genre: t.genre.clone(),
-        composer: t.composer.clone(),
+        // Without the original name the song would be blank in lists.
+        title: shown(&t.title).or_else(|| t.title.as_ref().map(|_| "Untitled".into())),
+        // An episode without them is listed under its show, as iTunes does.
+        artist: shown(&t.artist).or_else(|| tv.then(|| shown(&t.show)).flatten()),
+        album: shown(&t.album).or_else(|| {
+            let show = tv.then(|| shown(&t.show)).flatten()?;
+            Some(match t.season {
+                Some(s) => format!("{show}, Season {s}"),
+                None => show,
+            })
+        }),
+        album_artist: shown(&t.album_artist),
+        genre: shown(&t.genre),
+        composer: shown(&t.composer),
         kind: Some(kind.into()),
         location: dest.replace('/', ":"),
         size: size.min(u64::from(u32::MAX)) as u32,
@@ -534,11 +732,31 @@ fn db_track(t: &Track, id: u32, dest: &str, size: u64, kbps: Option<u32>, now: u
         sample_rate,
         added: now,
         artwork: None,
+        // iPhone OS 1.x and classic iPods have no Home Videos; those count
+        // as movies.
+        media_type: match (video, t.video_kind_or_guess()) {
+            (false, _) => media::AUDIO,
+            (true, VideoKind::MusicVideo) => media::MUSIC_VIDEO,
+            (true, VideoKind::TvShow) => media::TV_SHOW,
+            (true, VideoKind::Movie | VideoKind::HomeVideo) => media::MOVIE,
+        },
+        rating: t.rating.unwrap_or(0),
+        show: tv.then(|| shown(&t.show)).flatten(),
+        episode_id: tv.then(|| t.episode_id.clone()).flatten(),
+        season: if tv { t.season.unwrap_or(0) } else { 0 },
+        episode: if tv { t.episode.unwrap_or(0) } else { 0 },
+        description: video.then(|| shown(&t.description)).flatten(),
     }
 }
 
+/// Text as iPhone OS 1.x can draw it: symbols its fonts lack replaced or
+/// removed.
+fn shown(s: &Option<String>) -> Option<String> {
+    s.as_deref().and_then(text::for_old_device)
+}
+
 /// A stable 64-bit ID from a name (FNV-1a), for playlists without one.
-fn name_id(s: &str) -> u64 {
+pub(crate) fn name_id(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })

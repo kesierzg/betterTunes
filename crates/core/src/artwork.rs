@@ -26,9 +26,21 @@
 
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, Rgba, RgbaImage};
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// A short fingerprint of a file's contents (hex SHA-1), to tell whether a
+/// file already on a device needs sending again.
+pub fn fingerprint(data: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    Sha1::digest(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// One image size a device wants.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,6 +56,8 @@ pub struct Format {
     pub background: [u8; 4],
     pub row_alignment: u32,
     pub offset_alignment: u32,
+    /// RGB565 pixels (classic iPods) instead of RGB555.
+    pub rgb565: bool,
 }
 
 impl Format {
@@ -67,7 +81,28 @@ impl Format {
     }
 
     pub fn file_name(&self) -> String {
-        format!("F{}_1.ithmb", self.id)
+        self.file_name_at(1)
+    }
+
+    /// The name of the format's `index`th ithmb file.
+    pub fn file_name_at(&self, index: u32) -> String {
+        format!("F{}_{index}.ithmb", self.id)
+    }
+
+    /// The video iPod's (5th generation) two cover sizes.
+    pub fn video_ipod() -> [Format; 2] {
+        let format = |id, size| Format {
+            id,
+            width: size,
+            height: size,
+            inset: 0,
+            twiddled: false,
+            background: [0, 0, 0, 255],
+            row_alignment: 1,
+            offset_alignment: 1,
+            rgb565: true,
+        };
+        [format(1028, 100), format(1029, 200)]
     }
 
     /// Renders `cover` to this format's pixels.
@@ -89,10 +124,19 @@ impl Format {
             } else {
                 (y * self.stride() + x * 2) as usize
             };
-            out[at..at + 2].copy_from_slice(&rgb555(r, g, b).to_le_bytes());
+            let px = if self.rgb565 {
+                rgb565(r, g, b)
+            } else {
+                rgb555(r, g, b)
+            };
+            out[at..at + 2].copy_from_slice(&px.to_le_bytes());
         }
         out
     }
+}
+
+fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+    (u16::from(r >> 3) << 11) | (u16::from(g >> 2) << 5) | u16::from(b >> 3)
 }
 
 fn rgb555(r: u8, g: u8, b: u8) -> u16 {
@@ -293,6 +337,221 @@ fn flac_picture(f: &mut File) -> Option<Vec<u8>> {
     }
 }
 
+/// A song's cover, ready for the ArtworkDB: identified by the fingerprint
+/// of the image embedded in the song file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cover {
+    pub fingerprint: String,
+    /// Size of the embedded image.
+    pub source_size: u32,
+}
+
+/// Covers rendered for a set of formats, kept on disk between syncs:
+/// which cover each song file has (keyed by path, size and modification
+/// time, so unchanged files aren't read again), and each cover's rendered
+/// pixels, compressed. Safe to use from several threads.
+pub struct Cache {
+    dir: PathBuf,
+    formats: Vec<Format>,
+    /// File key -> "fingerprint size", or "" for files without a cover.
+    index: Mutex<HashMap<String, String>>,
+}
+
+impl Cache {
+    /// Opens the cache in `dir` for `formats` (each set of formats gets its
+    /// own rendered images).
+    pub fn open(dir: &Path, formats: &[Format]) -> Cache {
+        // Without the RGB565 flag where it's off, so caches made before it
+        // existed stay valid.
+        let key = fingerprint(
+            format!("{formats:?}")
+                .replace(", rgb565: false", "")
+                .as_bytes(),
+        );
+        let index = plist::from_file(dir.join("index.plist")).unwrap_or_default();
+        Cache {
+            dir: dir.join(&key[..12]),
+            formats: formats.to_vec(),
+            index: Mutex::new(index),
+        }
+    }
+
+    /// The cover of the song at `path`, rendered and cached if it wasn't.
+    /// Songs without an embedded cover fall back to the one iTunes cached
+    /// for `track` (its persistent ID) under `itunes_artwork`, iTunes'
+    /// "Album Artwork" folder.
+    pub fn prepare(&self, path: &Path, track: u64, itunes_artwork: Option<&Path>) -> Option<Cover> {
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let key = format!("{}|{}|{mtime}", path.display(), meta.len());
+        let known = self.index.lock().unwrap().get(&key).cloned();
+        let from_itunes = || itunes_artwork.and_then(|dir| from_itunes_cache(dir, track));
+        let source = match known.as_deref().map(parse_entry) {
+            Some(Some(c)) if self.rendered_path(&c.fingerprint).exists() => return Some(c),
+            // Known to have no embedded cover: only iTunes' may have one now.
+            Some(None) => from_itunes(),
+            _ => extract(path).or_else(from_itunes),
+        };
+        let cover = source.and_then(|bytes| {
+            let fingerprint = fingerprint(&bytes);
+            if !self.rendered_path(&fingerprint).exists() {
+                self.render(&bytes, &fingerprint)?;
+            }
+            Some(Cover {
+                fingerprint,
+                source_size: bytes.len() as u32,
+            })
+        });
+        let entry = cover.as_ref().map_or(String::new(), |c| {
+            format!("{} {}", c.fingerprint, c.source_size)
+        });
+        self.index.lock().unwrap().insert(key, entry);
+        cover
+    }
+
+    /// A prepared cover's pixels, one buffer per format.
+    pub fn rendered(&self, fingerprint: &str) -> Option<Vec<Vec<u8>>> {
+        let file = File::open(self.rendered_path(fingerprint)).ok()?;
+        let mut all = Vec::new();
+        flate2::read::ZlibDecoder::new(file)
+            .read_to_end(&mut all)
+            .ok()?;
+        let mut out = Vec::new();
+        let mut at = 0;
+        for f in &self.formats {
+            let size = f.image_size() as usize;
+            out.push(all.get(at..at + size)?.to_vec());
+            at += size;
+        }
+        Some(out)
+    }
+
+    /// Writes the index; call after preparing.
+    pub fn save(&self) {
+        let Some(parent) = self.dir.parent() else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(parent);
+        let _ = plist::to_file_binary(parent.join("index.plist"), &*self.index.lock().unwrap());
+    }
+
+    fn rendered_path(&self, fingerprint: &str) -> PathBuf {
+        self.dir.join(format!("{fingerprint}.z"))
+    }
+
+    fn render(&self, bytes: &[u8], fingerprint: &str) -> Option<()> {
+        let image = image::load_from_memory(bytes).ok()?;
+        // Shrink once to about twice the largest size, cheaply; each format
+        // is then resized from that instead of the full picture.
+        let largest = self
+            .formats
+            .iter()
+            .map(|f| f.width.max(f.height))
+            .max()
+            .unwrap_or(320);
+        let image = if image.width().max(image.height()) > largest * 2 {
+            image.thumbnail(largest * 2, largest * 2)
+        } else {
+            image
+        };
+        std::fs::create_dir_all(&self.dir).ok()?;
+        let tmp = self.dir.join(format!(
+            "{fingerprint}.tmp{:?}",
+            std::thread::current().id()
+        ));
+        let mut z =
+            flate2::write::ZlibEncoder::new(File::create(&tmp).ok()?, flate2::Compression::fast());
+        for f in &self.formats {
+            z.write_all(&f.render(&image)).ok()?;
+        }
+        z.finish().ok()?;
+        std::fs::rename(&tmp, self.rendered_path(fingerprint)).ok()
+    }
+}
+
+fn parse_entry(entry: &str) -> Option<Cover> {
+    let (fingerprint, size) = entry.split_once(' ')?;
+    Some(Cover {
+        fingerprint: fingerprint.to_owned(),
+        source_size: size.parse().ok()?,
+    })
+}
+
+/// The cover iTunes keeps for `track` in its artwork cache (`Album
+/// Artwork/Cache/<library ID>/<d>/<d>/<d>/<library ID>-<track ID>.itc`,
+/// the directories being the track ID's last three hex digits, reversed,
+/// as two-digit numbers), as an encoded image (PNG or JPEG).
+///
+/// An .itc file is a big-endian `itch` header followed by `item`s, one per
+/// size: size, "item", header length, ..., format at +48 ("ARGb" raw
+/// pixels, "PNGf", or JPEG), width and height at +56, then the image.
+pub fn from_itunes_cache(artwork_dir: &Path, track: u64) -> Option<Vec<u8>> {
+    let hex = format!("{track:016X}");
+    let digits: Vec<String> = hex
+        .chars()
+        .rev()
+        .take(3)
+        .map(|c| format!("{:02}", c.to_digit(16).unwrap_or(0)))
+        .collect();
+    let cache = artwork_dir.join("Cache");
+    for library in std::fs::read_dir(&cache).ok()?.flatten() {
+        let library = library.file_name();
+        let library = library.to_string_lossy();
+        let path = cache
+            .join(&*library)
+            .join(&digits[0])
+            .join(&digits[1])
+            .join(&digits[2])
+            .join(format!("{library}-{hex}.itc"));
+        if let Some(image) = std::fs::read(&path).ok().and_then(|d| parse_itc(&d)) {
+            return Some(image);
+        }
+    }
+    None
+}
+
+/// The largest image in an .itc file, as PNG or JPEG.
+fn parse_itc(d: &[u8]) -> Option<Vec<u8>> {
+    let be32 = |at: usize| {
+        d.get(at..at + 4)
+            .map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize)
+    };
+    let mut at = be32(0)?;
+    let mut best: Option<(usize, usize, usize)> = None; // (pixels, start, end)
+    while at + 64 <= d.len() {
+        let size = be32(at)?;
+        if size < 64 || &d[at + 4..at + 8] != b"item" || at + size > d.len() {
+            break;
+        }
+        let pixels = be32(at + 56)? * be32(at + 60)?;
+        if best.is_none_or(|b| pixels > b.0) {
+            best = Some((pixels, at, at + size));
+        }
+        at += size;
+    }
+    let (_, start, end) = best?;
+    let header = be32(start + 8)?;
+    let data = d.get(start + header..end)?;
+    if &d[start + 48..start + 52] != b"ARGb" {
+        return Some(data.to_vec());
+    }
+    let (w, h) = (be32(start + 56)? as u32, be32(start + 60)? as u32);
+    let mut rgba = Vec::with_capacity(data.len());
+    for &[a, r, g, b] in data.as_chunks::<4>().0 {
+        rgba.extend([r, g, b, a]);
+    }
+    let image = RgbaImage::from_raw(w, h, rgba)?;
+    let mut png = Vec::new();
+    DynamicImage::ImageRgba8(image)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
+}
+
 /// An image in the ArtworkDB.
 pub struct Image {
     pub id: u32,
@@ -309,9 +568,21 @@ pub fn build(
     images: &[Image],
     rendered: &[Vec<Vec<u8>>],
 ) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+    build_with(formats, images, rendered, 1, 1)
+}
+
+/// [`build`], with the images in the `file_index`th ithmb files and the
+/// ArtworkDB flag at 0x30 (1 on iPhone OS devices, 2 on iPods).
+pub fn build_with(
+    formats: &[Format],
+    images: &[Image],
+    rendered: &[Vec<Vec<u8>>],
+    file_index: u32,
+    flag: u8,
+) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
     let mut files: Vec<(String, Vec<u8>)> = formats
         .iter()
-        .map(|f| (f.file_name(), Vec::new()))
+        .map(|f| (f.file_name_at(file_index), Vec::new()))
         .collect();
     let mut b = Vec::new();
     let put = |b: &mut Vec<u8>, v: &[u8]| b.extend_from_slice(v);
@@ -332,7 +603,7 @@ pub fn build(
     let next_id = images.iter().map(|i| i.id + 1).max().unwrap_or(100);
     put(&mut b, &le32(next_id));
     b.resize(132, 0);
-    b[0x30] = 1;
+    b[0x30] = flag;
 
     // Image list.
     let mhsd = |b: &mut Vec<u8>, kind: u16| {
@@ -392,7 +663,7 @@ pub fn build(
             put(&mut b, &le32(format.image_size()));
             b.resize(mhni + 76, 0);
             // File name, UTF-16LE.
-            let name: Vec<u8> = format!(":{}", format.file_name())
+            let name: Vec<u8> = format!(":{}", format.file_name_at(file_index))
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect();
@@ -435,9 +706,139 @@ pub fn build(
     (b, files)
 }
 
+/// The ID the next image in an ArtworkDB gets.
+pub fn next_image_id(db: &[u8]) -> Option<u32> {
+    (db.starts_with(b"mhfd") && db.len() >= 0x20)
+        .then(|| u32::from_le_bytes(db[0x1c..0x20].try_into().unwrap()))
+}
+
+/// Each list of an ArtworkDB: its mhsd type, the mhsd and list headers and
+/// the items.
+type Lists<'d> = Vec<(u16, &'d [u8], &'d [u8], Vec<&'d [u8]>)>;
+
+fn lists(d: &[u8]) -> crate::Result<(usize, Lists<'_>)> {
+    let bad = || crate::Error::format("ArtworkDB is damaged");
+    let u32_at = |at: usize| -> crate::Result<usize> {
+        d.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+            .ok_or_else(bad)
+    };
+    if !d.starts_with(b"mhfd") {
+        return Err(bad());
+    }
+    let header = u32_at(4)?;
+    let mut out = Vec::new();
+    let mut at = header;
+    while at + 12 <= d.len() {
+        let (sd_header, total) = (u32_at(at + 4)?, u32_at(at + 8)?);
+        if d.get(at..at + 4) != Some(b"mhsd") || total < sd_header || at + total > d.len() {
+            return Err(bad());
+        }
+        let kind = u16::from_le_bytes(d[at + 12..at + 14].try_into().unwrap());
+        let list = at + sd_header;
+        let (list_header, count) = (u32_at(list + 4)?, u32_at(list + 8)?);
+        let mut items = Vec::new();
+        let mut item = list + list_header;
+        for _ in 0..count {
+            let len = u32_at(item + 8)?;
+            items.push(d.get(item..item + len).ok_or_else(bad)?);
+            item += len;
+        }
+        out.push((kind, &d[at..list], &d[list..list + list_header], items));
+        at += total;
+    }
+    Ok((header, out))
+}
+
+/// Adds the images of `new` (made by [`build_with`], with IDs from
+/// [`next_image_id`]) to the ArtworkDB `old`, keeping what's there, and the
+/// file entries of formats `old` lacks.
+pub fn append(old: &[u8], new: &[u8]) -> crate::Result<Vec<u8>> {
+    let (header, old_lists) = lists(old)?;
+    let (_, new_lists) = lists(new)?;
+    let added = |kind: u16| {
+        new_lists
+            .iter()
+            .find(|l| l.0 == kind)
+            .map(|l| l.3.clone())
+            .unwrap_or_default()
+    };
+    let format_of = |mhif: &[u8]| mhif.get(16..20).map(<[u8]>::to_vec);
+    let mut b = old[..header].to_vec();
+    for (kind, sd, list, items) in old_lists {
+        let mut items = items;
+        match kind {
+            1 => items.extend(added(1)),
+            3 => {
+                let have: Vec<_> = items.iter().filter_map(|i| format_of(i)).collect();
+                items.extend(
+                    added(3)
+                        .into_iter()
+                        .filter(|i| !have.contains(&format_of(i).unwrap_or_default())),
+                );
+            }
+            _ => {}
+        }
+        let start = b.len();
+        b.extend(sd);
+        let at = b.len();
+        b.extend(list);
+        b[at + 8..at + 12].copy_from_slice(&(items.len() as u32).to_le_bytes());
+        for i in items {
+            b.extend(i);
+        }
+        let len = (b.len() - start) as u32;
+        b[start + 8..start + 12].copy_from_slice(&len.to_le_bytes());
+    }
+    let next = next_image_id(old)
+        .unwrap_or(0)
+        .max(next_image_id(new).unwrap_or(0));
+    b[0x1c..0x20].copy_from_slice(&next.to_le_bytes());
+    let len = b.len() as u32;
+    b[8..12].copy_from_slice(&len.to_le_bytes());
+    Ok(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adds_images_to_an_artwork_db() {
+        let formats = Format::video_ipod();
+        let image = |id| Image {
+            id,
+            song: u64::from(id),
+            source_size: 10,
+        };
+        let pixels = |n: usize| -> Vec<Vec<Vec<u8>>> {
+            (0..n)
+                .map(|_| {
+                    formats
+                        .iter()
+                        .map(|f| vec![1; f.image_size() as usize])
+                        .collect()
+                })
+                .collect()
+        };
+        let (old, _) = build_with(&formats, &[image(100), image(101)], &pixels(2), 1, 2);
+        let next = next_image_id(&old).unwrap();
+        assert_eq!(next, 102);
+        let (new, files) = build_with(&formats, &[image(next)], &pixels(1), 2, 2);
+        assert_eq!(files[0].0, "F1028_2.ithmb");
+        assert_eq!(files[1].1.len(), 80_000);
+        let merged = append(&old, &new).unwrap();
+        let u32_at = |at: usize| u32::from_le_bytes(merged[at..at + 4].try_into().unwrap());
+        assert_eq!(u32_at(8) as usize, merged.len());
+        assert_eq!(u32_at(0x1c), 103);
+        let count = |tag: &[u8]| merged.windows(4).filter(|w| *w == tag).count();
+        assert_eq!((count(b"mhii"), count(b"mhni"), count(b"mhif")), (3, 6, 2));
+        // The list counts follow.
+        let mhli = merged.windows(4).position(|w| w == b"mhli").unwrap();
+        assert_eq!(u32_at(mhli + 8), 3);
+        assert_eq!(rgb565(255, 255, 255), 0xFFFF);
+        assert_eq!(rgb565(0, 255, 0), 0x07E0);
+    }
 
     fn format(id: u32, size: u32, inset: u32, twiddled: bool) -> Format {
         Format {
@@ -449,6 +850,7 @@ mod tests {
             background: [0, 0, 0, 0],
             row_alignment: 16,
             offset_alignment: 4096,
+            rgb565: false,
         }
     }
 
@@ -528,6 +930,76 @@ mod tests {
                 .as_slice()
         });
         assert!(name);
+    }
+
+    #[test]
+    fn caches_rendered_covers() {
+        let dir = std::env::temp_dir().join(format!("bt-artcache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut png = Vec::new();
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(700, 700, Rgba([0, 0, 255, 255])))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let atom = |name: &[u8], body: &[u8]| {
+            let mut a = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+            a.extend(name);
+            a.extend(body);
+            a
+        };
+        let data = atom(
+            b"data",
+            &[[0, 0, 0, 14, 0, 0, 0, 0].as_slice(), &png].concat(),
+        );
+        let meta = atom(
+            b"meta",
+            &[[0; 4].as_slice(), &atom(b"ilst", &atom(b"covr", &data))].concat(),
+        );
+        let song = dir.join("song.m4a");
+        std::fs::write(
+            &song,
+            [atom(b"ftyp", b"M4A "), atom(b"moov", &atom(b"udta", &meta))].concat(),
+        )
+        .unwrap();
+
+        let formats = [format(3006, 55, 0, false), format(3003, 64, 1, true)];
+        let cache = Cache::open(&dir.join("cache"), &formats);
+        let cover = cache.prepare(&song, 1, None).unwrap();
+        assert_eq!(cover.source_size as usize, png.len());
+        let pixels = cache.rendered(&cover.fingerprint).unwrap();
+        assert_eq!(pixels[0].len(), 6160);
+        assert_eq!(&pixels[1][..2], &[0x00, 0x80]); // the border
+        cache.save();
+        // A second cache finds it without reading the song.
+        let again = Cache::open(&dir.join("cache"), &formats);
+        std::fs::write(dir.join("other.m4a"), b"not a song").unwrap();
+        assert_eq!(again.prepare(&song, 1, None), Some(cover));
+        assert_eq!(again.prepare(&dir.join("other.m4a"), 2, None), None);
+        // A song without a cover gets the one iTunes cached for it.
+        let itc_dir = dir.join("Album Artwork/Cache/AAAA000000000001/02/00/01");
+        std::fs::create_dir_all(&itc_dir).unwrap();
+        let mut itc = 0x11Cu32.to_be_bytes().to_vec();
+        itc.extend(b"itch");
+        itc.resize(0x11C, 0);
+        let mut item = vec![0u8; 196];
+        item[..4].copy_from_slice(&(196u32 + 2 * 2 * 4).to_be_bytes());
+        item[4..8].copy_from_slice(b"item");
+        item[8..12].copy_from_slice(&196u32.to_be_bytes());
+        item[48..52].copy_from_slice(b"ARGb");
+        item[56..60].copy_from_slice(&2u32.to_be_bytes());
+        item[60..64].copy_from_slice(&2u32.to_be_bytes());
+        item.extend([255, 255, 0, 0].repeat(4)); // opaque red
+        itc.extend(item);
+        std::fs::write(itc_dir.join("AAAA000000000001-0000000000000102.itc"), itc).unwrap();
+        let png = from_itunes_cache(&dir.join("Album Artwork"), 0x102).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(1, 1), &Rgba([255, 0, 0, 255]));
+        let other = dir.join("plain.m4a");
+        std::fs::write(&other, b"no tags").unwrap();
+        let cover = again
+            .prepare(&other, 0x102, Some(&dir.join("Album Artwork")))
+            .unwrap();
+        assert_eq!(cover.source_size as usize, png.len());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
