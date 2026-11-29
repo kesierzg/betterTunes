@@ -599,6 +599,39 @@ fn phone_library(afc: &mut Afc) -> Result<PhoneLibrary, String> {
     })
 }
 
+/// Saves the database files next to `db` under betterTunes' backups
+/// (`<udid>/<time> music database`); the last ten are kept. Failing to only
+/// costs the copy.
+fn keep_database(db: &Path, udid: &str) {
+    let Ok(base) = profile::data_dir() else {
+        return;
+    };
+    let backups = base.join("backups").join(udid);
+    let secs = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let dest = backups.join(format!("{secs} music database"));
+    if std::fs::create_dir_all(&dest).is_err() {
+        return;
+    }
+    if let Some(dir) = db.parent() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let _ = std::fs::copy(entry.path(), dest.join(entry.file_name()));
+        }
+    }
+    let mut kept: Vec<_> = std::fs::read_dir(&backups)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(" music database"))
+        .collect();
+    kept.sort();
+    while kept.len() > 10 {
+        let _ = std::fs::remove_dir_all(kept.remove(0));
+    }
+}
+
 /// Copies the phone's music database (with its journal) to a temporary
 /// folder and hands `read` its path.
 pub(crate) fn with_database<T>(
@@ -774,7 +807,12 @@ pub fn run(
         None => Vec::new(),
     };
     let library_id = identity(&prefs)?;
-    let phone = phone_library(&mut afc)?;
+    // A copy of the phone's database as it was, kept before anything
+    // changes: what was on it can be seen afterwards whatever happens.
+    let phone = with_database(&mut afc, |db| {
+        keep_database(db, &device.udid);
+        read_library(db).map_err(|e| format!("reading the device's music database: {e}"))
+    })?;
 
     progress(Event::Step("Checking song files"));
     let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, true);
@@ -1041,7 +1079,22 @@ pub fn run(
     // Stage the operation files. Nothing has changed on the device so far.
     ensure_dir(&mut afc, "/iTunes_Control/Sync").map_err(fail)?;
     ensure_dir(&mut afc, atc::STAGING_DIR).map_err(fail)?;
-    let leftovers = afc.read_dir(atc::STAGING_DIR).map_err(fail)?;
+    let mut leftovers = afc.read_dir(atc::STAGING_DIR).map_err(fail)?;
+    // Signatures whose operation file is gone (the device imported it):
+    // nothing will apply them, and the new files take their names.
+    let orphans: Vec<String> = leftovers
+        .iter()
+        .filter(|f| {
+            f.strip_suffix(".cig")
+                .is_some_and(|plist| !leftovers.iter().any(|o| o == plist))
+        })
+        .cloned()
+        .collect();
+    for f in &orphans {
+        afc.remove(&format!("{}/{f}", atc::STAGING_DIR))
+            .map_err(fail)?;
+    }
+    leftovers.retain(|f| !orphans.contains(f));
     if !leftovers.is_empty() {
         return Err(format!(
             "another sync left files in the device's staging folder ({}); sync it with iTunes once, or remove them",

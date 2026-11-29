@@ -99,6 +99,10 @@ impl Atc {
         let mut grappa = false;
         loop {
             let (command, params) = self.read()?;
+            // For looking into a device's answers: BT_ATC_DEBUG=1.
+            if std::env::var_os("BT_ATC_DEBUG").is_some() {
+                eprintln!("atc <- {command}: {params:?}");
+            }
             match command.as_str() {
                 "Capabilities" => grappa = params.contains_key("GrappaSupportInfo"),
                 "SyncAllowed" => {
@@ -108,8 +112,18 @@ impl Atc {
                             "unlock the device once, then sync again".into(),
                         ));
                     }
+                    // "ManualSync" false: iTunes manages the device's music
+                    // itself ("Manually manage music" off). An iPod touch on
+                    // iOS 8.4.1 saying so erased all its music after a sync
+                    // from here, so that's refused, before anything changes.
                     if flag("ManualSync") == Some(false) {
-                        return Err(Error::Refused("the device isn't accepting a sync right now (is something else syncing it?)".into()));
+                        return Err(Error::Refused(
+                            "iTunes manages this device's music by itself (\"Manually manage music\" is off), \
+                             and syncing such a device from betterTunes made an iPod touch on iOS 8.4.1 erase \
+                             all its music. Turn on \"Manually manage music\" for it in iTunes (or Finder) and \
+                             sync there once, then sync here"
+                                .into(),
+                        ));
                     }
                     let disabled = params.get("DisabledAssetTypes").and_then(Value::as_array);
                     if disabled.is_some_and(|d| d.iter().any(|t| t.as_string() == Some("Music"))) {
@@ -401,6 +415,38 @@ mod tests {
             at += 4 + len;
         }
         out
+    }
+
+    #[test]
+    fn refuses_a_device_itunes_manages() {
+        // As an iPod touch on iOS 8.4.1 said before erasing its music.
+        let allowed = dict(vec![
+            ("DataProtected", false.into()),
+            ("ManualSync", false.into()),
+            ("AutoSync", false.into()),
+            ("PurgeAllowed", true.into()),
+            ("DisabledAssetTypes", Value::Array(vec![])),
+        ]);
+        let mut phone = Vec::new();
+        phone.extend(frame(
+            "Capabilities",
+            Some(dict(vec![("GrappaSupportInfo", dict(vec![]))])),
+        ));
+        phone.extend(frame("Pong", None));
+        phone.extend(frame("SyncAllowed", Some(allowed)));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut atc = Atc::new(Box::new(Script {
+            incoming: Cursor::new(phone),
+            sent: sent.clone(),
+        }));
+        let err = atc.handshake().unwrap_err().to_string();
+        assert!(err.contains("Manually manage music"), "{err}");
+        // Nothing but the greeting was sent.
+        let sent = sent_commands(&sent.lock().unwrap());
+        assert_eq!(
+            sent.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(),
+            ["Ping"]
+        );
     }
 
     #[test]

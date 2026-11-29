@@ -151,8 +151,11 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             unreachable!()
         }
         DeviceCommand::Backup => {
-            let dir = backup(&device, &mut afc, out)?;
+            let (dir, skipped) = backup(&device, &mut afc, out)?;
             writeln!(out, "Backed up to {}", dir.display())?;
+            if skipped > 0 {
+                return Ok(ExitCode::FAILURE);
+            }
         }
         DeviceCommand::EraseMusic {
             yes,
@@ -187,8 +190,13 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             }
             let backed_up = want_backup(always, no_backup)?;
             if backed_up {
-                let dir = backup(&device, &mut afc, out)?;
+                let (dir, skipped) = backup(&device, &mut afc, out)?;
                 writeln!(out, "Backed up to {}", dir.display())?;
+                // Nothing is removed that the backup doesn't have.
+                if skipped > 0 {
+                    writeln!(out, "The backup is incomplete, so nothing was removed.")?;
+                    return Ok(ExitCode::FAILURE);
+                }
             }
             let mut failed = 0;
             for path in doomed.iter().map(String::as_str).chain(MUSIC_DATA) {
@@ -310,7 +318,9 @@ fn want_backup(always: bool, never: bool) -> io::Result<bool> {
 
 /// Copies `/iTunes_Control` into a new timestamped backup folder, checking
 /// every file's size.
-fn backup(device: &Device, afc: &mut Afc, out: &mut impl Write) -> io::Result<PathBuf> {
+/// Copies the device's music, database and artwork here. Returns the
+/// folder and how many files couldn't be copied.
+fn backup(device: &Device, afc: &mut Afc, out: &mut impl Write) -> io::Result<(PathBuf, usize)> {
     let base = profile::data_dir().map_err(io::Error::other)?;
     let dir = base.join("backups").join(&device.udid).join(timestamp());
     let entries = afc.walk("/iTunes_Control").map_err(io::Error::other)?;
@@ -321,23 +331,53 @@ fn backup(device: &Device, afc: &mut Afc, out: &mut impl Write) -> io::Result<Pa
         entries.len(),
         total as f64 / 1e6
     )?;
+    // A file that can't be read (the device dropped the connection, or the
+    // file changed while being read) is tried once more on a new
+    // connection, then skipped: the rest is still worth having.
+    let mut skipped = Vec::new();
     for e in &entries {
         let local = dir.join(e.path.trim_start_matches('/'));
         let Some(size) = e.size else {
             std::fs::create_dir_all(&local)?;
             continue;
         };
-        let data = afc.read_file(&e.path).map_err(io::Error::other)?;
-        if data.len() as u64 != size {
-            return Err(io::Error::other(format!(
-                "{}: read {} bytes, expected {size}",
-                e.path,
-                data.len()
-            )));
-        }
+        let read = |afc: &mut Afc| -> Result<Vec<u8>, String> {
+            let data = afc.read_file(&e.path).map_err(|e| e.to_string())?;
+            if data.len() as u64 == size {
+                Ok(data)
+            } else {
+                Err(format!("read {} bytes, expected {size}", data.len()))
+            }
+        };
+        let entry_path = &e.path;
+        let data = match read(afc) {
+            Ok(data) => data,
+            Err(first) => {
+                let again = device
+                    .start_service(bettertunes_device::afc::SERVICE)
+                    .map_err(|e| e.to_string())
+                    .and_then(|stream| {
+                        *afc = Afc::new(stream);
+                        read(afc)
+                    });
+                match again {
+                    Ok(data) => data,
+                    Err(e) => {
+                        skipped.push(format!("{}: {first}; again: {e}", entry_path));
+                        continue;
+                    }
+                }
+            }
+        };
         write_new(&local, &data)?;
     }
-    Ok(dir)
+    if !skipped.is_empty() {
+        writeln!(out, "Couldn't copy {} files:", skipped.len())?;
+        for s in &skipped {
+            writeln!(out, "    {s}")?;
+        }
+    }
+    Ok((dir, skipped.len()))
 }
 
 fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {

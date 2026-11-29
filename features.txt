@@ -5,6 +5,7 @@ most important:
 - backup App data from device
 - automatically sync photos when plugged
 - wifi sync
+- add subtitles to videos
 
 future:
 - file manager over AFC/AFC2
