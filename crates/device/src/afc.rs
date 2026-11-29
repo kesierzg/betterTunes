@@ -96,14 +96,47 @@ impl Afc {
     /// Everything under `path`, parents before children. Directories have
     /// no size.
     pub fn walk(&mut self, path: &str) -> Result<Vec<Entry>> {
+        self.walk_inner(path, None)
+    }
+
+    /// [`walk`](Self::walk), going past what the device refuses to show
+    /// below `path` (a folder it won't list, a file it won't describe):
+    /// those paths are returned beside the entries.
+    pub fn walk_lenient(&mut self, path: &str) -> Result<(Vec<Entry>, Vec<String>)> {
+        let mut refused = Vec::new();
+        let entries = self.walk_inner(path, Some(&mut refused))?;
+        Ok((entries, refused))
+    }
+
+    fn walk_inner(
+        &mut self,
+        path: &str,
+        mut refused: Option<&mut Vec<String>>,
+    ) -> Result<Vec<Entry>> {
+        let root = path.trim_end_matches('/').to_owned();
         let mut entries = Vec::new();
-        let mut dirs = vec![path.trim_end_matches('/').to_owned()];
+        let mut dirs = vec![root.clone()];
         while let Some(dir) = dirs.pop() {
-            let mut names = self.read_dir(&dir)?;
+            let mut names = match (self.read_dir(&dir), refused.as_deref_mut()) {
+                (Ok(names), _) => names,
+                (Err(Error::Refused(_)), Some(list)) if dir != root => {
+                    list.push(dir);
+                    continue;
+                }
+                (Err(e), _) => return Err(e),
+            };
             names.sort();
             for name in names {
                 let child = format!("{dir}/{name}");
-                let Some(info) = self.file_info(&child)? else {
+                let info = match (self.file_info(&child), refused.as_deref_mut()) {
+                    (Ok(info), _) => info,
+                    (Err(Error::Refused(_)), Some(list)) => {
+                        list.push(child);
+                        continue;
+                    }
+                    (Err(e), _) => return Err(e),
+                };
+                let Some(info) = info else {
                     continue;
                 };
                 let is_dir = info.get("st_ifmt").map(String::as_str) == Some("S_IFDIR");

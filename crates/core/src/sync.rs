@@ -352,7 +352,9 @@ fn decide(
     if format == Format::Protected {
         return Err(Skip::Protected);
     }
-    if check_files && !remap.apply(path).is_file() {
+    // A server's song (Navidrome) is downloaded when a sync needs it, so a
+    // file that isn't here yet isn't missing.
+    if check_files && t.remote_id.is_none() && !remap.apply(path).is_file() {
         return Err(Skip::Missing);
     }
     let action = match (format, conversion) {
@@ -458,6 +460,26 @@ mod tests {
 
     fn ids(plan: &Plan) -> Vec<u64> {
         plan.items.iter().map(|i| i.track.persistent_id).collect()
+    }
+
+    #[test]
+    fn server_songs_not_downloaded_yet_arent_missing() {
+        let local = track(1, "/nowhere/a.m4a", 256);
+        let remote = Track {
+            remote_id: Some("song-1".into()),
+            ..track(2, "/nowhere/b.m4a", 256)
+        };
+        let lib = Library {
+            tracks: vec![local, remote],
+            ..Library::default()
+        };
+        let sel = Selection {
+            everything: true,
+            ..Selection::default()
+        };
+        let plan = plan(&lib, &sel, Conversion::Off, &Remap::default(), true);
+        assert_eq!(ids(&plan), [2]);
+        assert_eq!(plan.skipped, [(&lib.tracks[0], Skip::Missing)]);
     }
 
     #[test]

@@ -265,35 +265,60 @@ fn file_name(a: &App, with_version: bool) -> String {
     }
 }
 
-/// Copies a folder off the device into `dest`, skipping caches. Returns
-/// files and bytes copied.
-fn download_tree(afc: &mut Afc, root: &str, dest: &Path) -> Result<(usize, u64), String> {
-    let (mut files, mut bytes) = (0, 0);
+/// What was copied off the device, and what it wouldn't give out.
+#[derive(Debug, Default)]
+struct Downloaded {
+    files: usize,
+    bytes: u64,
+    /// Paths (below the copied folder) the device refused to read.
+    refused: Vec<String>,
+}
+
+/// Copies a folder off the device into `dest`, skipping caches. Files and
+/// folders the device won't give out are skipped and listed; anything else
+/// going wrong (the connection, the disk here) stops the copy.
+fn download_tree(afc: &mut Afc, root: &str, dest: &Path) -> Result<Downloaded, String> {
+    let mut got = Downloaded::default();
     let skip = |rel: &str| {
         rel.starts_with("tmp")
             || rel.starts_with("Library/Caches")
             || rel.contains("/.com.apple.mobile_container_manager")
     };
-    for e in afc.walk(root).map_err(fail)? {
+    let relative = |path: &str| {
+        path.strip_prefix(root)
+            .unwrap_or(path)
+            .trim_start_matches('/')
+            .to_owned()
+    };
+    let (entries, refused) = afc.walk_lenient(root).map_err(fail)?;
+    got.refused = refused
+        .iter()
+        .map(|p| relative(p))
+        .filter(|rel| !skip(rel))
+        .collect();
+    for e in entries {
         let Some(len) = e.size else { continue };
-        let rel = e
-            .path
-            .strip_prefix(root)
-            .unwrap_or(&e.path)
-            .trim_start_matches('/');
-        if rel.is_empty() || skip(rel) || rel.ends_with(".app") || rel.contains(".app/") {
+        let rel = relative(&e.path);
+        if rel.is_empty() || skip(&rel) || rel.ends_with(".app") || rel.contains(".app/") {
             continue;
         }
-        let target = dest.join(rel);
+        let data = match afc.read_file(&e.path) {
+            Ok(data) => data,
+            Err(bettertunes_device::Error::Refused(_)) => {
+                got.refused.push(rel);
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let target = dest.join(&rel);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(fail)?;
         }
-        let data = afc.read_file(&e.path).map_err(fail)?;
         std::fs::write(&target, &data).map_err(fail)?;
-        files += 1;
-        bytes += len;
+        got.files += 1;
+        got.bytes += len;
     }
-    Ok((files, bytes))
+    Ok(got)
 }
 
 /// The app's data: house arrest's container, its Documents for apps that
@@ -302,23 +327,19 @@ fn backup_data(
     device: &Device,
     a: &App,
     dest: &Path,
-) -> Result<(usize, u64, &'static str), String> {
+) -> Result<(Downloaded, &'static str), String> {
     match apps::container(device, &a.id, false) {
-        Ok(mut afc) => {
-            let (f, b) = download_tree(&mut afc, "/", dest)?;
-            Ok((f, b, "container"))
-        }
+        Ok(mut afc) => Ok((download_tree(&mut afc, "/", dest)?, "container")),
         Err(e) => {
             if a.file_sharing {
                 if let Ok(mut afc) = apps::container(device, &a.id, true) {
-                    let (f, b) = download_tree(&mut afc, "/Documents", &dest.join("Documents"))?;
-                    return Ok((f, b, "Documents only"));
+                    let got = download_tree(&mut afc, "/Documents", &dest.join("Documents"))?;
+                    return Ok((got, "Documents only"));
                 }
             }
             if let (Ok(mut afc), Some(c)) = (apps::root_filesystem(device), a.container.as_deref())
             {
-                let (f, b) = download_tree(&mut afc, c, dest)?;
-                return Ok((f, b, "container, through afc2"));
+                return Ok((download_tree(&mut afc, c, dest)?, "container, through afc2"));
             }
             Err(e.to_string())
         }
@@ -435,8 +456,27 @@ pub(crate) fn backup(
         if data {
             let dest = dir.join(format!("{} data", file_name(a, false)));
             match backup_data(device, a, &dest) {
-                Ok((files, bytes, how)) => {
-                    writeln!(out, "  Data: {files} files, {} ({how})", size(bytes)).map_err(fail)?
+                Ok((got, how)) => {
+                    writeln!(
+                        out,
+                        "  Data: {} files, {} ({how})",
+                        got.files,
+                        size(got.bytes)
+                    )
+                    .map_err(fail)?;
+                    if !got.refused.is_empty() {
+                        writeln!(
+                            out,
+                            "  Not saved, the device wouldn't give them out: {}",
+                            got.refused.join(", ")
+                        )
+                        .map_err(fail)?;
+                        problems.push(format!(
+                            "{} data: {} files or folders not saved",
+                            a.name,
+                            got.refused.len()
+                        ));
+                    }
                 }
                 Err(e) => {
                     writeln!(out, "  Data not saved: {e}").map_err(fail)?;

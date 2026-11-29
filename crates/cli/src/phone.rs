@@ -956,9 +956,13 @@ pub fn run(
             let _ = afc.remove(&path);
         }
     }
-    // Whatever the outcome, the phone has imported the operations and with
-    // them zeroed its recent counters.
-    pending.phone_counters_reset();
+    // Whatever the outcome, the phone has imported the operations. From
+    // iOS 7 on (seen on 10.3.3) that zeroes its recent counters; iOS 5 and 6
+    // keep counting from where they were (seen on 6.1.3), so what was read
+    // before the session stays the base for the next read.
+    if major >= 7 {
+        pending.phone_counters_reset();
+    }
     if let Err(e) = pending.save(&profile.id) {
         report
             .warnings
