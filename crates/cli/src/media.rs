@@ -15,7 +15,7 @@
 //! - Voice memos (`Recordings`) are copied off named by date and label, and
 //!   copied on with an entry in the Voice Memos database.
 
-use bettertunes_core::profile;
+use bettertunes_core::profile::{self, Settings};
 use bettertunes_device::afc::{self, Afc};
 use bettertunes_device::Device;
 use clap::{Args, Subcommand};
@@ -69,6 +69,14 @@ enum PhotosCommand {
     },
     /// List the Camera Roll and the albums.
     List,
+    /// Copy the device's new photos to a folder whenever it's connected,
+    /// while `bt watch` runs. Without a folder, shows the one set.
+    Auto {
+        dir: Option<PathBuf>,
+        /// Stop copying this device's photos automatically.
+        #[arg(long, conflicts_with = "dir")]
+        off: bool,
+    },
 }
 
 #[derive(Args)]
@@ -302,6 +310,7 @@ pub fn photos(args: PhotosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
         PhotosCommand::Export { dir, album } => export_photos(&device, &dir, album.as_deref(), out),
         PhotosCommand::Import { paths, yes } => import_photos(&device, &paths, yes, out),
         PhotosCommand::MoveToCameraRoll { album, yes } => move_album(&device, &album, yes, out),
+        PhotosCommand::Auto { dir, off } => auto_photos(&device, dir, off, out),
     };
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
@@ -310,6 +319,54 @@ pub fn photos(args: PhotosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+fn auto_photos(
+    device: &Device,
+    dir: Option<PathBuf>,
+    off: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let mut settings = Settings::load().map_err(fail)?;
+    if off {
+        settings.photo_folders.remove(&device.udid);
+        settings.save().map_err(fail)?;
+        writeln!(
+            out,
+            "New photos from this device are no longer copied automatically."
+        )
+        .map_err(fail)?;
+        return Ok(());
+    }
+    let Some(dir) = dir else {
+        match settings.photo_folders.get(&device.udid) {
+            Some(d) => writeln!(
+                out,
+                "New photos are copied to {} while `bt watch` runs.",
+                d.display()
+            ),
+            None => writeln!(
+                out,
+                "Photos aren't copied automatically (`bt photos auto FOLDER` sets it up)."
+            ),
+        }
+        .map_err(fail)?;
+        return Ok(());
+    };
+    let dir = std::path::absolute(&dir).map_err(fail)?;
+    std::fs::create_dir_all(&dir).map_err(fail)?;
+    settings
+        .photo_folders
+        .insert(device.udid.clone(), dir.clone());
+    settings.save().map_err(fail)?;
+    writeln!(
+        out,
+        "New photos will be copied to {} whenever the device is connected while `bt watch` runs \
+         (`bt watch --install` starts it at login).",
+        dir.display()
+    )
+    .map_err(fail)?;
+    Ok(())
 }
 
 fn list_photos(device: &Device, out: &mut impl Write) -> Result<(), String> {
@@ -342,7 +399,7 @@ fn dcim_files(afc: &mut Afc) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-fn export_photos(
+pub(crate) fn export_photos(
     device: &Device,
     dir: &Path,
     album: Option<&str>,

@@ -112,6 +112,10 @@ pub struct Settings {
     /// library file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navidrome: Option<crate::subsonic::Server>,
+    /// Where `bt watch` copies each device's new photos when it's plugged
+    /// in, by UDID.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub photo_folders: std::collections::BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

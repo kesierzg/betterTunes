@@ -20,6 +20,7 @@ mod pull;
 mod push;
 mod sync;
 mod tui;
+mod watch;
 
 /// betterTunes: manage your music library and sync it to iPods and iPhones.
 #[derive(Parser)]
@@ -89,6 +90,20 @@ enum Command {
     /// Apps: list, install and remove them, back up apps (IPA) and their
     /// data, put data back.
     Apps(apps::AppsArgs),
+    /// Stay running and act when a device is connected: copy its new photos
+    /// to the folder `bt photos auto` set. Runs until stopped.
+    Watch {
+        /// Seconds between looks for devices.
+        #[arg(long, default_value_t = 5)]
+        interval: u64,
+        /// Start it at login (a launch agent on macOS, a systemd user
+        /// service on Linux), and now.
+        #[arg(long, conflicts_with = "uninstall")]
+        install: bool,
+        /// Stop starting it at login.
+        #[arg(long)]
+        uninstall: bool,
+    },
     /// Show or choose the library to use, e.g. another Mac's mounted over
     /// the network: `bt library /Volumes/macOS/Users/me/Music/iTunes`.
     Library {
@@ -194,6 +209,11 @@ fn main() -> ExitCode {
         Command::Photos(args) => media::photos(args, out),
         Command::Memos(args) => media::memos(args, out),
         Command::Apps(args) => apps::run(args, out),
+        Command::Watch {
+            interval,
+            install,
+            uninstall,
+        } => watch::run(interval, install, uninstall, out),
         Command::Pull {
             device,
             script,
@@ -662,6 +682,7 @@ fn report(
         | Command::Photos(_)
         | Command::Memos(_)
         | Command::Apps(_)
+        | Command::Watch { .. }
         | Command::Library { .. }
         | Command::Pull { .. } => {
             unreachable!("handled separately")

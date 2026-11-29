@@ -22,7 +22,7 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; optional removal of what isn't chosen; play counts back with `bt pull`. The device must have been synced by iTunes once | iPhone OS 3.1.3: the phone takes the databases and covers in; playback not checked yet |
 | **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; optional removal of what isn't chosen; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video | Database copies only, not a real iPod yet |
-| **Photos** (iOS 5+) | Camera Roll off the device; photos into the Camera Roll; synced albums into the Camera Roll | iOS 6.1.3 |
+| **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 6.1.3 |
 | **Voice memos** (iOS 5+) | Copy off, add, delete | iOS 6.1.3 |
 | **Apps** (iOS 5+) | List, install, remove; back up as .ipa and app data; put data back | Install on iOS 6.1.3 |
 | **Wi-Fi** | Everything above, for devices on the same network | iOS 6.1.3 |
@@ -128,6 +128,8 @@ bt clones [--script FILE]          # find "Name 1" playlist copies in the librar
 
 # Photos and voice memos
 bt photos list | export DIR [--album NAME] | import DIR | move-to-camera-roll NAME
+bt photos auto FOLDER              # copy new photos there whenever it's connected
+bt watch [--install]               # act when a device is connected (at login)
 bt memos list | export DIR | import [--label TEXT] FILES | delete NAME
 
 # Apps
@@ -302,6 +304,11 @@ Both go over the device's file service (AFC).
 
 - **Export.** The Camera Roll is copied off as it is, originals with their
   dates. Files already copied are skipped.
+- **Automatically.** `bt photos auto FOLDER` picks a folder for a device,
+  and `bt watch` copies its new photos there each time it's connected (on
+  USB or Wi-Fi). `bt watch --install` starts the watcher at login: a launch
+  agent on macOS, logging to `~/Library/Logs/betterTunes-watch.log`, or a
+  systemd user service on Linux.
 - **Import into the Camera Roll.** iOS has no official way for a computer to
   add to the Camera Roll; iTunes can only add read-only albums.
   1. betterTunes adds the files to `DCIM` under camera-style names.
@@ -371,14 +378,13 @@ USB is used when a device is on both.
 Next:
 
 1. iPhone OS 2.x–4.x: playback and covers checked on a device
-2. Photos synced automatically when a device is plugged in
-3. First runs on iOS 8 and 9 and on a real classic iPod
-4. iPod classic and later nanos (signed databases)
-5. Linux and older macOS, tested
-6. What's on a device compared with the library
-7. Voice memos and podcasts into their own places on the device
-8. Navidrome: play counts and ratings back to the server, covers from it
-9. Faster USB transfers
+2. First runs on iOS 8 and 9 and on a real classic iPod
+3. iPod classic and later nanos (signed databases)
+4. Linux and older macOS, tested
+5. What's on a device compared with the library
+6. Voice memos and podcasts into their own places on the device
+7. Navidrome: play counts and ratings back to the server, covers from it
+8. Faster USB transfers
 
 Later: whole-device backups, a file manager over AFC/AFC2, a desktop app on
 top of `core`, and maybe non-Apple devices (Pocket PC, Nokia and Sony Ericsson
@@ -408,7 +414,8 @@ phones).
   - sync for the iPod touch 1G (`push.rs`), iPhone OS 2.x–4.x (`iphone3.rs`,
     with its SQLite databases in `itlp.rs`), iOS 5+ (`phone.rs`) and classic
     iPods (`classic.rs`)
-  - photos and voice memos (`media.rs`) and apps (`apps.rs`)
+  - photos and voice memos (`media.rs`), apps (`apps.rs`), and `bt watch`
+    (`watch.rs`)
 
 ## Testing
 
