@@ -42,6 +42,14 @@ pub fn fingerprint(data: &[u8]) -> String {
         .collect()
 }
 
+/// Where a server's cover for the song at `song` is kept: next to it, as
+/// `<file>.cover`. An empty file means the server has none.
+pub fn server_cover(song: &Path) -> PathBuf {
+    let mut name = song.as_os_str().to_owned();
+    name.push(".cover");
+    PathBuf::from(name)
+}
+
 /// One image size a device wants.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Format {
@@ -390,11 +398,18 @@ impl Cache {
         let key = format!("{}|{}|{mtime}", path.display(), meta.len());
         let known = self.index.lock().unwrap().get(&key).cloned();
         let from_itunes = || itunes_artwork.and_then(|dir| from_itunes_cache(dir, track));
+        // A server's cover saved next to its song (see [`server_cover`]).
+        let from_server = || {
+            std::fs::read(server_cover(path))
+                .ok()
+                .filter(|b| !b.is_empty())
+        };
         let source = match known.as_deref().map(parse_entry) {
             Some(Some(c)) if self.rendered_path(&c.fingerprint).exists() => return Some(c),
-            // Known to have no embedded cover: only iTunes' may have one now.
-            Some(None) => from_itunes(),
-            _ => extract(path).or_else(from_itunes),
+            // Known to have no embedded cover: only the server's or iTunes'
+            // may have one now.
+            Some(None) => from_server().or_else(from_itunes),
+            _ => extract(path).or_else(from_server).or_else(from_itunes),
         };
         let cover = source.and_then(|bytes| {
             let fingerprint = fingerprint(&bytes);
@@ -999,6 +1014,17 @@ mod tests {
             .prepare(&other, 0x102, Some(&dir.join("Album Artwork")))
             .unwrap();
         assert_eq!(cover.source_size as usize, png.len());
+        // A server's song without one built in has the server's, saved
+        // next to it; an empty file there means the server has none.
+        let served = dir.join("served.m4a");
+        std::fs::write(&served, b"no tags").unwrap();
+        std::fs::write(server_cover(&served), &png).unwrap();
+        let cover = again.prepare(&served, 3, None).unwrap();
+        assert_eq!(cover.source_size as usize, png.len());
+        let bare = dir.join("bare.m4a");
+        std::fs::write(&bare, b"no tags").unwrap();
+        std::fs::write(server_cover(&bare), b"").unwrap();
+        assert_eq!(again.prepare(&bare, 4, None), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

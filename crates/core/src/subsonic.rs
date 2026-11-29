@@ -369,7 +369,91 @@ impl Server {
             todo.len(),
             todo.last().copied().unwrap_or(&Track::default()),
         );
+        self.fetch_covers(&agent, tracks);
         failed
+    }
+
+    /// Saves the server's cover of each track next to its file
+    /// ([`crate::artwork::server_cover`]), for songs whose files have none
+    /// built in. Asked for once: a song without one gets an empty file.
+    /// Problems reaching the server are left for next time.
+    fn fetch_covers(&self, agent: &ureq::Agent, tracks: &[&Track]) {
+        for t in tracks {
+            let (Some(id), Some(song)) = (&t.remote_id, &t.location) else {
+                continue;
+            };
+            let dest = crate::artwork::server_cover(song);
+            if dest.exists() || !song.is_file() {
+                continue;
+            }
+            let url = self.endpoint("getCoverArt", &[("id", id), ("size", "600")]);
+            let bytes = match agent.get(&url).call() {
+                Ok(r) if r.content_type().starts_with("image/") => {
+                    let mut bytes = Vec::new();
+                    if std::io::Read::read_to_end(&mut r.into_reader(), &mut bytes).is_err() {
+                        continue;
+                    }
+                    bytes
+                }
+                // An error in JSON, or "not found": the server has none.
+                Ok(_) | Err(ureq::Error::Status(404, _)) => Vec::new(),
+                Err(_) => continue,
+            };
+            let _ = std::fs::write(&dest, bytes);
+        }
+    }
+
+    /// Counts a play of the song `id` at `unix_ms`, as a player does.
+    pub fn scrobble(&self, id: &str, unix_ms: u64) -> Result<()> {
+        self.call(
+            "scrobble",
+            &[
+                ("id", id),
+                ("time", &unix_ms.to_string()),
+                ("submission", "true"),
+            ],
+        )
+        .map(drop)
+    }
+
+    /// Sets the song's rating: 0 (none) to 5 stars.
+    pub fn set_rating(&self, id: &str, stars: u8) -> Result<()> {
+        self.call(
+            "setRating",
+            &[("id", id), ("rating", &stars.min(5).to_string())],
+        )
+        .map(drop)
+    }
+
+    /// The server's ID of each playlist, by the persistent ID the library
+    /// gives it.
+    pub fn playlist_ids(&self) -> Result<std::collections::HashMap<u64, String>> {
+        let reply = self.call("getPlaylists", &[])?;
+        Ok(reply
+            .pointer("/playlists/playlist")
+            .and_then(Value::as_array)
+            .map(|lists| {
+                lists
+                    .iter()
+                    .filter_map(|p| p.get("id").and_then(Value::as_str))
+                    .map(|id| (self.id_for("playlist", id), id.to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Adds songs (server IDs) to the end of a playlist.
+    pub fn add_to_playlist(&self, playlist: &str, songs: &[&str]) -> Result<()> {
+        let mut params = vec![("playlistId", playlist)];
+        params.extend(songs.iter().map(|s| ("songIdToAdd", *s)));
+        self.call("updatePlaylist", &params).map(drop)
+    }
+
+    /// Makes a playlist of these songs (server IDs).
+    pub fn create_playlist(&self, name: &str, songs: &[&str]) -> Result<()> {
+        let mut params = vec![("name", name)];
+        params.extend(songs.iter().map(|s| ("songId", *s)));
+        self.call("createPlaylist", &params).map(drop)
     }
 }
 

@@ -726,6 +726,13 @@ fn prepare(
     jobs: Option<usize>,
     out: &mut impl Write,
 ) -> io::Result<ExitCode> {
+    // A server's songs (and covers) are downloaded first.
+    if crate::navidrome::is_server_library(lib) {
+        writeln!(out, "Downloading from the server...")?;
+        for e in crate::navidrome::fetch(lib, profile, remap, &|_| {}) {
+            eprintln!("bt: {e}");
+        }
+    }
     let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, true);
     let missing = plan
         .skipped

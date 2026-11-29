@@ -288,7 +288,25 @@ pub fn run(
         return Ok(ExitCode::SUCCESS);
     }
     describe(lib, c, out)?;
-    if itunes_here() && script_path.is_none() && !yes && !confirm()? {
+    // A Navidrome library takes the changes itself.
+    if crate::navidrome::is_server_library(lib) && script_path.is_none() {
+        if !yes && !confirm("Send these changes to the server?")? {
+            writeln!(out, "Not sent. (Play counts stay pending for next time.)")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        return match crate::navidrome::apply(lib, c, profile) {
+            Ok(msg) => {
+                writeln!(out, "{msg}")?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                eprintln!("bt: {e}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
+    if itunes_here() && script_path.is_none() && !yes && !confirm("Apply these changes in iTunes?")?
+    {
         writeln!(
             out,
             "Not applied. (Play counts stay pending for next time.)"
@@ -399,13 +417,13 @@ fn describe(lib: &Library, c: &Changes, out: &mut impl Write) -> io::Result<()> 
     Ok(())
 }
 
-fn confirm() -> io::Result<bool> {
+fn confirm(prompt: &str) -> io::Result<bool> {
     if !io::stdin().is_terminal() {
         eprintln!("bt: no terminal to ask in; pass --yes to apply");
         return Ok(false);
     }
     dialoguer::Confirm::new()
-        .with_prompt("Apply these changes in iTunes?")
+        .with_prompt(prompt)
         .default(true)
         .interact()
         .map_err(|dialoguer::Error::IO(e)| e)

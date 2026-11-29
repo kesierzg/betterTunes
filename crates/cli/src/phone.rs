@@ -335,7 +335,7 @@ pub(crate) fn mac_local(since_2001: f64) -> Option<u32> {
 }
 
 /// This computer's offset from UTC at `unix`, in seconds.
-fn utc_offset(unix: i64) -> i64 {
+pub(crate) fn utc_offset(unix: i64) -> i64 {
     let t = unix as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: both pointers are valid for the call.

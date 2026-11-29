@@ -123,7 +123,7 @@ bt sync remove-others on           # also remove what isn't chosen (off by defau
 bt sync videos add [--as tv] ~/Movies/TV
 bt sync plan [--tracks]            # what would go on, and whether it fits
 bt sync run [--dry-run]
-bt pull [--script FILE]            # device changes back into iTunes
+bt pull [--script FILE]            # device changes back into iTunes (or the server)
 bt clones [--script FILE]          # find "Name 1" playlist copies in the library
 
 # Photos and voice memos
@@ -178,7 +178,13 @@ ssh -f -N -L /tmp/other.sock:/tmp/bt-relay.sock other-mac
   through the Subsonic API. A song is downloaded only when a sync needs it, then
   kept in the cache. The password is asked for once and not stored: only the
   API's salted token is kept, in a file only you can read. `bt library --reset`
-  forgets it. Play counts from devices don't go back to the server yet.
+  forgets it.
+  - Covers come from the server when a song's file has none built in. They're
+    downloaded with the songs and kept next to them.
+  - `bt pull` sends what changed on a device back to the server: each new
+    play as a scrobble (at the time of the last play), ratings, and songs
+    added to playlists or new playlists made on the device. Skips have
+    nowhere to go in the Subsonic API.
 
 Each device has its own profile: what to sync and how to convert it.
 Playlists are remembered by ID, so renaming one doesn't lose it. Formats the
@@ -383,8 +389,7 @@ Next:
 4. Linux and older macOS, tested
 5. What's on a device compared with the library
 6. Voice memos and podcasts into their own places on the device
-7. Navidrome: play counts and ratings back to the server, covers from it
-8. Faster USB transfers
+7. Faster USB transfers
 
 Later: whole-device backups, a file manager over AFC/AFC2, a desktop app on
 top of `core`, and maybe non-Apple devices (Pocket PC, Nokia and Sony Ericsson
