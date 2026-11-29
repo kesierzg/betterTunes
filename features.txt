@@ -4,15 +4,22 @@ most important:
 - add App Manager for jailbroken devices
 - backup App data from device
 - automatically sync photos when plugged
+- wifi sync
 
 future:
 - file manager over AFC/AFC2
 - pull info like 3uTools/iMazing
 - support for non apple hardware like PocketPC, Nokia/SE phones etc
+- device backup /w jb
 
 useful:
 
 - remove unsupported characters for devices that cant display them
+
+ui:
+- device selector
+- move between tabs up/down
+- 
 
 
 found bugs:

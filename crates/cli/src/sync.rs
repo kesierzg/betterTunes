@@ -269,9 +269,6 @@ pub(crate) struct Seen {
 pub(crate) fn connected() -> Vec<Seen> {
     let mut seen = Vec::new();
     for d in find_devices(|_| {}) {
-        if d.connection() == "Network" {
-            continue;
-        }
         let Ok(mut session) = d.session() else {
             continue;
         };

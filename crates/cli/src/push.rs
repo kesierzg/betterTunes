@@ -41,7 +41,7 @@ pub fn find(udid: &str) -> Option<Device> {
         }
         let found = bettertunes_device::find_devices(|_| {})
             .into_iter()
-            .find(|d| d.udid == udid && d.connection() != "Network");
+            .find(|d| d.udid == udid);
         if found.is_some() {
             return found;
         }

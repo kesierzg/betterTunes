@@ -150,6 +150,29 @@ fn install(device: &Device, ipas: &[PathBuf], out: &mut impl Write) -> Result<()
     if ipas.is_empty() {
         return Err("give one or more .ipa files".into());
     }
+    let mut failed = 0;
+    for ipa in ipas {
+        let name = ipa
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        writeln!(out, "{name}").map_err(fail)?;
+        match install_one(device, ipa, out) {
+            Ok(()) => writeln!(out, "\n  Installed.").map_err(fail)?,
+            Err(e) => {
+                failed += 1;
+                writeln!(out, "\n  Not installed: {e}").map_err(fail)?;
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(format!("{failed} of {} weren't installed", ipas.len()));
+    }
+    Ok(())
+}
+
+/// Copies one IPA to the device's staging folder and installs it.
+pub(crate) fn install_one(device: &Device, ipa: &Path, out: &mut impl Write) -> Result<(), String> {
     let mut afc = Afc::new(
         device
             .start_service(bettertunes_device::afc::SERVICE)
@@ -158,45 +181,26 @@ fn install(device: &Device, ipas: &[PathBuf], out: &mut impl Write) -> Result<()
     if afc.file_info(STAGING).map_err(fail)?.is_none() {
         afc.make_dir(STAGING).map_err(fail)?;
     }
-    let mut failed = 0;
-    for ipa in ipas {
-        let name = ipa
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        writeln!(out, "{name}").map_err(fail)?;
-        let staged = format!("{STAGING}/bt-{}.ipa", std::process::id());
-        let result = (|| -> Result<(), String> {
-            let file = std::fs::File::open(ipa).map_err(fail)?;
-            let len = file.metadata().map_err(fail)?.len();
-            write!(out, "  Copying {}...", size(len)).map_err(fail)?;
-            out.flush().map_err(fail)?;
-            let written = afc
-                .write_file(&staged, io::BufReader::new(file))
-                .map_err(fail)?;
-            writeln!(out).map_err(fail)?;
-            if written != len {
-                return Err(format!("copied {written} of {len} bytes"));
-            }
-            Installer::connect(device)
-                .map_err(fail)?
-                .install(&staged, |p, s| progress_line(out, "Installing", p, s))
-                .map_err(fail)
-        })();
-        let _ = afc.remove(&staged);
+    let staged = format!("{STAGING}/bt-{}.ipa", std::process::id());
+    let result = (|| -> Result<(), String> {
+        let file = std::fs::File::open(ipa).map_err(fail)?;
+        let len = file.metadata().map_err(fail)?.len();
+        write!(out, "  Copying {}...", size(len)).map_err(fail)?;
+        out.flush().map_err(fail)?;
+        let written = afc
+            .write_file(&staged, io::BufReader::new(file))
+            .map_err(fail)?;
         writeln!(out).map_err(fail)?;
-        match result {
-            Ok(()) => writeln!(out, "  Installed.").map_err(fail)?,
-            Err(e) => {
-                failed += 1;
-                writeln!(out, "  Not installed: {e}").map_err(fail)?;
-            }
+        if written != len {
+            return Err(format!("copied {written} of {len} bytes"));
         }
-    }
-    if failed > 0 {
-        return Err(format!("{failed} of {} weren't installed", ipas.len()));
-    }
-    Ok(())
+        Installer::connect(device)
+            .map_err(fail)?
+            .install(&staged, |p, s| progress_line(out, "Installing", p, s))
+            .map_err(fail)
+    })();
+    let _ = afc.remove(&staged);
+    result
 }
 
 fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
@@ -400,7 +404,7 @@ fn zip_bundle(afc: &mut Afc, bundle: &str, dest: &Path) -> Result<u64, String> {
     Ok(std::fs::metadata(dest).map_or(0, |m| m.len()))
 }
 
-fn backup(
+pub(crate) fn backup(
     device: &Device,
     dir: &Path,
     wanted: &[String],

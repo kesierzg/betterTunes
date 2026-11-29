@@ -530,13 +530,17 @@ fn list_devices(out: &mut impl Write) -> io::Result<ExitCode> {
         match device_summary(&d) {
             Ok(summary) => writeln!(out, "{summary}")?,
             // Over Wi-Fi, lockdownd only answers inside a TLS session.
-            Err(_) if d.connection() == "Network" => writeln!(
+            Err(_) if d.is_wifi() => writeln!(
                 out,
-                "iOS device on Wi-Fi (connect it with USB to see details)"
+                "iOS device on Wi-Fi (not paired with this computer: connect it with USB once)"
             )?,
             Err(e) => writeln!(out, "iOS device (can't read details: {e})")?,
         }
-        writeln!(out, "    UDID {}, {}", d.udid, d.connection())?;
+        let link = match d.connection() {
+            "Network" => "Wi-Fi",
+            other => other,
+        };
+        writeln!(out, "    UDID {}, {link}", d.udid)?;
     }
     for ipod in ipod::find() {
         found = true;

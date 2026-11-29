@@ -21,6 +21,16 @@ pub struct DeviceArgs {
 
 #[derive(Subcommand)]
 enum DeviceCommand {
+    /// Sync over Wi-Fi: `on` or `off` (with the device on USB), or without
+    /// either, whether it's on. With it on, the device can be synced and
+    /// managed whenever it's on the same network.
+    Wifi {
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
+    /// Show what the device says about itself: model, firmware,
+    /// identifiers (serial, IMEI, ...), storage and battery health.
+    Info,
     /// Rename the device (shown on it, in iTunes, and in betterTunes).
     Rename { name: String },
     /// Set the device's clock and time zone from this computer's (syncing
@@ -54,6 +64,51 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     let Some(device) = pick(args.device.as_deref()) else {
         return Ok(ExitCode::FAILURE);
     };
+    if let DeviceCommand::Wifi { state } = &args.command {
+        let result = match state.as_deref() {
+            None => bettertunes_device::wifi::enabled(&device).map(|on| {
+                if on {
+                    "Wi-Fi sync is on.".to_owned()
+                } else {
+                    "Wi-Fi sync is off (`bt device wifi on` turns it on).".to_owned()
+                }
+            }),
+            Some(s) if device.is_wifi() => Err(bettertunes_device::Error::Refused(format!(
+                "connect the device with USB to turn Wi-Fi sync {s}"
+            ))),
+            Some(s) => bettertunes_device::wifi::set_enabled(&device, s == "on").map(|()| {
+                if s == "on" {
+                    "Wi-Fi sync is on: the device can be synced and managed when it's on the same \
+                     network as this computer (and awake, or charging)."
+                        .to_owned()
+                } else {
+                    "Wi-Fi sync is off.".to_owned()
+                }
+            }),
+        };
+        return match result {
+            Ok(text) => {
+                writeln!(out, "{text}")?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                eprintln!("bt: {e}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
+    if let DeviceCommand::Info = &args.command {
+        return match bettertunes_device::info::info(&device) {
+            Ok(sections) => {
+                print_info(&sections, out)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(e) => {
+                eprintln!("bt: {e}");
+                Ok(ExitCode::FAILURE)
+            }
+        };
+    }
     if let DeviceCommand::SetClock = &args.command {
         let zone = crate::push::local_time_zone();
         return match device.set_clock(crate::push::unix_now(), zone.as_deref()) {
@@ -89,7 +144,12 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             .map_err(io::Error::other)?,
     );
     match args.command {
-        DeviceCommand::Rename { .. } | DeviceCommand::SetClock => unreachable!(),
+        DeviceCommand::Rename { .. }
+        | DeviceCommand::SetClock
+        | DeviceCommand::Info
+        | DeviceCommand::Wifi { .. } => {
+            unreachable!()
+        }
         DeviceCommand::Backup => {
             let dir = backup(&device, &mut afc, out)?;
             writeln!(out, "Backed up to {}", dir.display())?;
@@ -163,16 +223,39 @@ pub fn rename(device: &Device, name: &str) -> Result<(), String> {
 }
 
 /// The one USB-connected iOS device, or the one matching `wanted`.
+/// The sections, labels aligned.
+pub(crate) fn print_info(
+    sections: &[bettertunes_device::info::Section],
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let width = sections
+        .iter()
+        .flat_map(|s| s.rows.iter().map(|(l, _)| l.chars().count()))
+        .max()
+        .unwrap_or(0);
+    for (i, s) in sections.iter().enumerate() {
+        if i > 0 {
+            writeln!(out)?;
+        }
+        writeln!(out, "{}", s.title)?;
+        for (label, value) in &s.rows {
+            writeln!(out, "  {label:<width$}  {value}")?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn pick(wanted: Option<&str>) -> Option<Device> {
     let mut devices: Vec<_> = find_devices(|e| eprintln!("bt: {e}"))
         .into_iter()
-        .filter(|d| d.connection() != "Network")
         .filter(|d| wanted.is_none_or(|w| d.udid.starts_with(w)))
         .collect();
     match devices.len() {
         1 => devices.pop(),
         0 => {
-            eprintln!("bt: no matching iPhone or iPod touch on USB (see `bt devices`)");
+            eprintln!(
+                "bt: no matching iPhone, iPad or iPod touch on USB or Wi-Fi (see `bt devices`)"
+            );
             None
         }
         _ => {

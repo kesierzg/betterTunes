@@ -9,6 +9,7 @@
 pub mod afc;
 pub mod apps;
 pub mod atc;
+pub mod info;
 pub mod ipod;
 pub mod lockdown;
 pub mod notify;
@@ -16,6 +17,7 @@ pub mod pair;
 pub mod relay;
 pub mod usb;
 pub mod usbmux;
+pub mod wifi;
 
 use std::fmt;
 use std::io::{Read, Write};
@@ -90,6 +92,12 @@ pub struct Device {
 enum Link {
     Usbmuxd(usbmux::Device),
     Direct(usb::Mux),
+    /// Reached over Wi-Fi by betterTunes itself, at this address. The flag
+    /// says whether the heartbeat runs (see [`wifi`]).
+    Wifi(
+        std::net::IpAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ),
 }
 
 impl Device {
@@ -98,7 +106,13 @@ impl Device {
         match &self.link {
             Link::Usbmuxd(d) => &d.connection,
             Link::Direct(_) => "USB (direct)",
+            Link::Wifi(..) => "Wi-Fi (direct)",
         }
+    }
+
+    /// Whether the device is reached over Wi-Fi rather than a cable.
+    pub fn is_wifi(&self) -> bool {
+        matches!(self.link, Link::Wifi(..)) || self.connection() == "Network"
     }
 
     /// Opens a connection to `port` on the device.
@@ -106,6 +120,14 @@ impl Device {
         Ok(match &self.link {
             Link::Usbmuxd(d) => Box::new(usbmux::Client::connect()?.connect_to(d, port)?),
             Link::Direct(mux) => Box::new(mux.connect(port)?),
+            Link::Wifi(ip, _) => {
+                let stream = std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::new(*ip, port),
+                    std::time::Duration::from_secs(10),
+                )?;
+                stream.set_nodelay(true)?;
+                Box::new(stream)
+            }
         })
     }
 
@@ -129,7 +151,7 @@ impl Device {
                     .map(|bytes| pair::PairRecord::from_plist(&bytes))
                     .transpose()
             }
-            Link::Direct(_) => pair::Store::open()?.get(&self.udid),
+            Link::Direct(_) | Link::Wifi(..) => pair::Store::open()?.get(&self.udid),
         }
     }
 
@@ -223,6 +245,17 @@ impl Device {
 
     /// Starts a service such as "com.apple.afc" and connects to it.
     pub fn start_service(&self, service: &str) -> Result<Box<dyn Stream>> {
+        // Over Wi-Fi the device drops connections without a heartbeat.
+        if let Link::Wifi(ip, started) = &self.link {
+            if service != "com.apple.mobile.heartbeat"
+                && !started.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                wifi::heartbeat(Device {
+                    udid: self.udid.clone(),
+                    link: Link::Wifi(*ip, started.clone()),
+                });
+            }
+        }
         let record = self.pair_record()?.ok_or(Error::NotPaired)?;
         let mut lockdown = lockdown::Lockdown::connect(self)?;
         lockdown.start_session(&record)?;
@@ -274,6 +307,26 @@ pub fn find_devices(mut warn: impl FnMut(Error)) -> Vec<Device> {
                 link: Link::Direct(mux),
             }),
             Err(e) => warn(Error::Refused(format!("USB device {serial}: {e}"))),
+        }
+    }
+    // Devices on Wi-Fi that no usbmuxd here serves, if betterTunes knows
+    // any it hasn't found yet.
+    let known = wifi::known();
+    let missing = known
+        .values()
+        .any(|udid| !devices.iter().any(|d| plain(&d.udid) == plain(udid)));
+    if missing {
+        let wait = std::env::var("BT_WIFI_WAIT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1500);
+        for (udid, ip) in wifi::discover(std::time::Duration::from_millis(wait)) {
+            if !devices.iter().any(|d| plain(&d.udid) == plain(&udid)) {
+                devices.push(Device {
+                    udid,
+                    link: Link::Wifi(ip, Default::default()),
+                });
+            }
         }
     }
     devices

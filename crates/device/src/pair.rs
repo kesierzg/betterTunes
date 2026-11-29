@@ -208,6 +208,11 @@ impl Store {
         })
     }
 
+    /// Where the records are kept.
+    pub(crate) fn dir(&self) -> &std::path::Path {
+        &self.dir
+    }
+
     pub fn get(&self, udid: &str) -> Result<Option<PairRecord>> {
         match std::fs::read(self.dir.join(format!("{udid}.plist"))) {
             Ok(bytes) => PairRecord::from_plist(&bytes).map(Some),

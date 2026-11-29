@@ -768,6 +768,91 @@ fn memo_name(m: &Memo) -> String {
     format!("{y:04}-{mo:02}-{d:02} {h:02}.{mi:02}.{s:02}{label}.{ext}")
 }
 
+/// A voice memo as the full-screen view lists it.
+pub(crate) struct MemoRow {
+    pub name: String,
+    pub length: String,
+}
+
+/// The device's voice memos, for listing.
+pub(crate) fn list_memos(device: &Device) -> Result<Vec<MemoRow>, String> {
+    let mut afc = afc_of(device)?;
+    Ok(load_memos(&mut afc)?
+        .0
+        .iter()
+        .map(|m| MemoRow {
+            name: memo_name(m).trim_end_matches(".m4a").to_owned(),
+            length: if m.duration > 0.0 {
+                format!("{}:{:02}", m.duration as u64 / 60, m.duration as u64 % 60)
+            } else {
+                String::new()
+            },
+        })
+        .collect())
+}
+
+/// Copies every voice memo into `dir`; returns how many were copied and
+/// how many were there already.
+pub(crate) fn export_all_memos(device: &Device, dir: &Path) -> Result<(usize, usize), String> {
+    let mut afc = afc_of(device)?;
+    let (memos, _) = load_memos(&mut afc)?;
+    export_memos(&mut afc, &memos, dir)
+}
+
+/// The memos Voice Memos lists, plus recordings it lost track of (left
+/// from before the device was erased, say; their names hold dates), by
+/// date. Also returns how many were unlisted.
+fn load_memos(afc: &mut Afc) -> Result<(Vec<Memo>, usize), String> {
+    let db = format!("{RECORDINGS}/Recordings.db");
+    let mut memos = with_db(afc, &db, read_memos)?.unwrap_or_default();
+    let listed: HashSet<String> = memos.iter().map(|m| m.file.clone()).collect();
+    let orphans: Vec<Memo> = afc
+        .read_dir(RECORDINGS)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| {
+            let lower = f.to_ascii_lowercase();
+            (lower.ends_with(".m4a") || lower.ends_with(".caf")) && !listed.contains(f)
+        })
+        .map(|f| Memo {
+            date: date_from_name(&f).unwrap_or(0.0),
+            duration: 0.0,
+            label: None,
+            file: f,
+        })
+        .collect();
+    let unlisted = orphans.len();
+    memos.extend(orphans);
+    memos.sort_by(|a, b| a.date.total_cmp(&b.date));
+    Ok((memos, unlisted))
+}
+
+fn export_memos(afc: &mut Afc, memos: &[Memo], dir: &Path) -> Result<(usize, usize), String> {
+    std::fs::create_dir_all(dir).map_err(fail)?;
+    let (mut copied, mut skipped) = (0, 0);
+    for m in memos {
+        let dest = dir.join(memo_name(m));
+        let src = format!("{RECORDINGS}/{}", m.file);
+        let Some(info) = afc.file_info(&src).map_err(fail)? else {
+            continue;
+        };
+        let size: u64 = info
+            .get("st_size")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if std::fs::metadata(&dest).is_ok_and(|md| md.len() == size) {
+            skipped += 1;
+            continue;
+        }
+        std::fs::write(&dest, afc.read_file(&src).map_err(fail)?).map_err(fail)?;
+        if let Ok(f) = std::fs::File::options().write(true).open(&dest) {
+            let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs_f64(m.date.max(0.0)));
+        }
+        copied += 1;
+    }
+    Ok((copied, skipped))
+}
+
 pub fn memos(args: MemosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     let Some(device) = crate::device::pick(args.device.as_deref()) else {
         return Ok(ExitCode::FAILURE);
@@ -775,28 +860,7 @@ pub fn memos(args: MemosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     let result = (|| -> Result<(), String> {
         let mut afc = afc_of(&device)?;
         let db = format!("{RECORDINGS}/Recordings.db");
-        let mut memos = with_db(&mut afc, &db, read_memos)?.unwrap_or_default();
-        // Recordings the database doesn't list (left from before the
-        // device was erased, say) are still memos; their names hold dates.
-        let listed: HashSet<String> = memos.iter().map(|m| m.file.clone()).collect();
-        let orphans: Vec<Memo> = afc
-            .read_dir(RECORDINGS)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|f| {
-                let lower = f.to_ascii_lowercase();
-                (lower.ends_with(".m4a") || lower.ends_with(".caf")) && !listed.contains(f)
-            })
-            .map(|f| Memo {
-                date: date_from_name(&f).unwrap_or(0.0),
-                duration: 0.0,
-                label: None,
-                file: f,
-            })
-            .collect();
-        let unlisted = orphans.len();
-        memos.extend(orphans);
-        memos.sort_by(|a, b| a.date.total_cmp(&b.date));
+        let (memos, unlisted) = load_memos(&mut afc)?;
         if unlisted > 0 && matches!(args.command, MemosCommand::List) {
             writeln!(out, "({unlisted} recordings aren't in Voice Memos' list; they're shown and exported too)")
                 .map_err(fail)?;
@@ -814,29 +878,7 @@ pub fn memos(args: MemosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                 writeln!(out, "{} voice memos", memos.len()).map_err(fail)?;
             }
             MemosCommand::Export { dir } => {
-                std::fs::create_dir_all(&dir).map_err(fail)?;
-                let (mut copied, mut skipped) = (0, 0);
-                for m in &memos {
-                    let dest = dir.join(memo_name(m));
-                    let src = format!("{RECORDINGS}/{}", m.file);
-                    let Some(info) = afc.file_info(&src).map_err(fail)? else {
-                        continue;
-                    };
-                    let size: u64 = info
-                        .get("st_size")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                    if std::fs::metadata(&dest).is_ok_and(|md| md.len() == size) {
-                        skipped += 1;
-                        continue;
-                    }
-                    std::fs::write(&dest, afc.read_file(&src).map_err(fail)?).map_err(fail)?;
-                    if let Ok(f) = std::fs::File::options().write(true).open(&dest) {
-                        let _ =
-                            f.set_modified(UNIX_EPOCH + Duration::from_secs_f64(m.date.max(0.0)));
-                    }
-                    copied += 1;
-                }
+                let (copied, skipped) = export_memos(&mut afc, &memos, &dir)?;
                 writeln!(
                     out,
                     "Copied {copied} voice memos to {} ({skipped} were there already).",

@@ -21,6 +21,51 @@ use std::thread::Scope;
 use std::time::Duration;
 
 const TAB_NAMES: [&str; 5] = ["Playlists", "Artists", "Albums", "Genres", "Videos"];
+/// The lists of the Music section (the rest of `TAB_NAMES` is Videos).
+const MUSIC_LISTS: usize = 4;
+
+/// What Tab moves between.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Section {
+    Music,
+    Videos,
+    Memos,
+    Apps,
+    Info,
+}
+
+const SECTIONS: [(Section, &str); 5] = [
+    (Section::Music, "Music"),
+    (Section::Videos, "Videos"),
+    (Section::Memos, "Podcasts & Voice Memos"),
+    (Section::Apps, "Apps"),
+    (Section::Info, "Info"),
+];
+
+/// What's read from the device for a section, in the background.
+enum Loaded<T> {
+    No,
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+/// The current device's voice memos, apps and details.
+struct Pane {
+    memos: Loaded<Vec<crate::media::MemoRow>>,
+    apps: Loaded<Vec<bettertunes_device::apps::App>>,
+    info: Loaded<Vec<bettertunes_device::info::Section>>,
+}
+
+impl Pane {
+    fn new() -> Pane {
+        Pane {
+            memos: Loaded::No,
+            apps: Loaded::No,
+            info: Loaded::No,
+        }
+    }
+}
 
 /// Conversion settings in the order `c` steps through them.
 fn conversions() -> Vec<Conversion> {
@@ -72,6 +117,13 @@ enum Msg {
     Bar(String, usize, usize),
     /// A device (by index) got a new name.
     Renamed(usize, String),
+    /// What was read from a device (by index) for a section.
+    Memos(usize, Result<Vec<crate::media::MemoRow>, String>),
+    Apps(usize, Result<Vec<bettertunes_device::apps::App>, String>),
+    Info(
+        usize,
+        Result<Vec<bettertunes_device::info::Section>, String>,
+    ),
     Finished(String),
 }
 
@@ -83,6 +135,17 @@ struct App<'a> {
     cancel: &'a AtomicBool,
     devices: Vec<Device>,
     current: usize,
+    section: Section,
+    /// The list shown in the Music section (index into `TAB_NAMES`).
+    music_tab: usize,
+    /// In Podcasts & Voice Memos: 0 voice memos, 1 podcasts.
+    memo_tab: usize,
+    pane: Pane,
+    pane_table: TableState,
+    /// The IPA path being typed in, on the Apps section.
+    installing: Option<String>,
+    /// An app waiting for a second `x` to be removed.
+    confirm_uninstall: Option<String>,
     tab: usize,
     items: [Vec<Item>; 5],
     /// Rows shown in the current tab, as indices into its items.
@@ -277,6 +340,13 @@ impl<'a> App<'a> {
             cancel,
             devices,
             current: 0,
+            section: Section::Music,
+            music_tab: 0,
+            memo_tab: 0,
+            pane: Pane::new(),
+            pane_table: TableState::default().with_selected(0),
+            installing: None,
+            confirm_uninstall: None,
             tab: 0,
             items: build_items(lib),
             visible: Vec::new(),
@@ -358,15 +428,60 @@ impl<'a> App<'a> {
                 self.devices[i].profile.name = name.clone();
                 self.message = format!("Renamed to \"{name}\".");
             }
+            Msg::Memos(i, r) if i == self.current => {
+                self.pane.memos = match r {
+                    Ok(v) => Loaded::Ready(v),
+                    Err(e) => Loaded::Failed(e),
+                }
+            }
+            Msg::Apps(i, r) if i == self.current => {
+                self.pane.apps = match r {
+                    Ok(v) => Loaded::Ready(v),
+                    Err(e) => Loaded::Failed(e),
+                }
+            }
+            Msg::Info(i, r) if i == self.current => {
+                self.pane.info = match r {
+                    Ok(v) => Loaded::Ready(v),
+                    Err(e) => Loaded::Failed(e),
+                }
+            }
+            // For a device no longer shown.
+            Msg::Memos(..) | Msg::Apps(..) | Msg::Info(..) => {}
             Msg::Finished(text) => {
                 self.busy = false;
                 self.progress = None;
                 self.message = text;
+                if self.section == Section::Apps {
+                    self.load(true);
+                }
             }
         }
     }
 
     fn key<'s>(&mut self, key: KeyEvent, scope: &'s Scope<'s, 'a>) {
+        if let Some(path) = &mut self.installing {
+            match key.code {
+                KeyCode::Esc => self.installing = None,
+                KeyCode::Enter => {
+                    let path = self.installing.take().unwrap_or_default();
+                    self.start_install(&path);
+                }
+                KeyCode::Backspace => {
+                    path.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => path.push(c),
+                _ => {}
+            }
+            return;
+        }
+        if !matches!(self.section, Section::Music | Section::Videos)
+            && self.renaming.is_none()
+            && self.adding_video.is_none()
+        {
+            self.pane_key(key);
+            return;
+        }
         if let Some(path) = &mut self.adding_video {
             match key.code {
                 KeyCode::Esc => self.adding_video = None,
@@ -437,8 +552,14 @@ impl<'a> App<'a> {
             KeyCode::End | KeyCode::Char('G') => move_to(&mut self.table, rows),
             KeyCode::Char(' ') => self.toggle(),
             KeyCode::Enter | KeyCode::Char('S') => self.start_sync(scope),
-            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => self.switch_tab(1),
-            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => self.switch_tab(3),
+            KeyCode::Tab => self.switch_section(1),
+            KeyCode::BackTab => self.switch_section(SECTIONS.len() - 1),
+            KeyCode::Right | KeyCode::Char('l') if self.section == Section::Music => {
+                self.switch_tab(1)
+            }
+            KeyCode::Left | KeyCode::Char('h') if self.section == Section::Music => {
+                self.switch_tab(MUSIC_LISTS - 1)
+            }
             KeyCode::Char('/') => {
                 self.searching = true;
                 self.filter.clear();
@@ -472,11 +593,279 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Moves between the Music section's lists.
     fn switch_tab(&mut self, by: usize) {
-        self.tab = (self.tab + by) % TAB_NAMES.len();
+        self.music_tab = (self.music_tab + by) % MUSIC_LISTS;
+        self.tab = self.music_tab;
         self.filter.clear();
         self.table.select(Some(0));
         self.refilter();
+    }
+
+    fn switch_section(&mut self, by: usize) {
+        let at = SECTIONS
+            .iter()
+            .position(|(s, _)| *s == self.section)
+            .unwrap_or(0);
+        self.section = SECTIONS[(at + by) % SECTIONS.len()].0;
+        self.confirm_uninstall = None;
+        self.pane_table.select(Some(0));
+        match self.section {
+            Section::Music => self.tab = self.music_tab,
+            Section::Videos => self.tab = MUSIC_LISTS,
+            _ => self.load(false),
+        }
+        if matches!(self.section, Section::Music | Section::Videos) {
+            self.filter.clear();
+            self.table.select(Some(0));
+            self.refilter();
+        }
+    }
+
+    /// Reads what the current section shows from the device, in the
+    /// background, unless it's there already (or `again`).
+    fn load(&mut self, again: bool) {
+        let index = self.current;
+        if !self.devices[index].connected {
+            return;
+        }
+        let id = self.profile().id.clone();
+        let tx = self.tx.clone();
+        let device =
+            move || crate::push::find(&id).ok_or_else(|| "the device isn't connected".to_string());
+        match self.section {
+            Section::Memos if again || matches!(self.pane.memos, Loaded::No) => {
+                self.pane.memos = Loaded::Loading;
+                std::thread::spawn(move || {
+                    let r = device().and_then(|d| crate::media::list_memos(&d));
+                    let _ = tx.send(Msg::Memos(index, r));
+                });
+            }
+            Section::Apps if again || matches!(self.pane.apps, Loaded::No) => {
+                self.pane.apps = Loaded::Loading;
+                std::thread::spawn(move || {
+                    let r = device().and_then(|d| {
+                        bettertunes_device::apps::Installer::connect(&d)
+                            .and_then(|mut i| i.list(false))
+                            .map_err(|e| e.to_string())
+                    });
+                    let _ = tx.send(Msg::Apps(index, r));
+                });
+            }
+            Section::Info if again || matches!(self.pane.info, Loaded::No) => {
+                self.pane.info = Loaded::Loading;
+                std::thread::spawn(move || {
+                    let r = device().and_then(|d| {
+                        bettertunes_device::info::info(&d).map_err(|e| e.to_string())
+                    });
+                    let _ = tx.send(Msg::Info(index, r));
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Rows in the current device section's table.
+    fn pane_rows(&self) -> usize {
+        match (self.section, &self.pane.memos, &self.pane.apps) {
+            (Section::Memos, Loaded::Ready(m), _) if self.memo_tab == 0 => m.len(),
+            (Section::Apps, _, Loaded::Ready(a)) => a.len(),
+            (Section::Info, _, _) => match &self.pane.info {
+                Loaded::Ready(sections) => sections.iter().map(|s| s.rows.len() + 1).sum(),
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    /// The folder the full-screen view saves into for the current device:
+    /// ~/Documents/betterTunes/<device>/<what>.
+    fn save_dir(&self, what: &str) -> PathBuf {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let name = self.profile().name.replace(['/', ':'], "-");
+        home.join("Documents")
+            .join("betterTunes")
+            .join(name)
+            .join(what)
+    }
+
+    fn selected_app(&self) -> Option<&bettertunes_device::apps::App> {
+        match &self.pane.apps {
+            Loaded::Ready(apps) => apps.get(self.pane_table.selected()?),
+            _ => None,
+        }
+    }
+
+    fn pane_key(&mut self, key: KeyEvent) {
+        let rows = self.pane_rows();
+        let at = self.pane_table.selected().unwrap_or(0);
+        let mut move_to = |i: usize| self.pane_table.select(Some(i.min(rows.saturating_sub(1))));
+        match key.code {
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => self.quit = true,
+            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Tab => self.switch_section(1),
+            KeyCode::BackTab => self.switch_section(SECTIONS.len() - 1),
+            KeyCode::Down | KeyCode::Char('j') => move_to(at + 1),
+            KeyCode::Up | KeyCode::Char('k') => move_to(at.saturating_sub(1)),
+            KeyCode::PageDown => move_to(at + 15),
+            KeyCode::PageUp => move_to(at.saturating_sub(15)),
+            KeyCode::Home | KeyCode::Char('g') => move_to(0),
+            KeyCode::End | KeyCode::Char('G') => move_to(rows),
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h') | KeyCode::Char('l')
+                if self.section == Section::Memos =>
+            {
+                self.memo_tab = 1 - self.memo_tab;
+                self.pane_table.select(Some(0));
+            }
+            KeyCode::Char('d') => self.switch_device(),
+            KeyCode::Char('R') => self.load(true),
+            KeyCode::Char('e') if self.section == Section::Memos && self.memo_tab == 0 => {
+                self.start_device_job(
+                    "Copying the voice memos",
+                    |d, dir| {
+                        crate::media::export_all_memos(d, dir).map(|(copied, skipped)| {
+                            format!(
+                                "Copied {copied} voice memos to {} ({skipped} were there already).",
+                                dir.display()
+                            )
+                        })
+                    },
+                    self.save_dir("Voice Memos"),
+                );
+            }
+            KeyCode::Char('b') if self.section == Section::Apps => {
+                if let Some(app) = self.selected_app().cloned() {
+                    let dir = self.save_dir("Apps");
+                    self.start_device_job(
+                        &format!("Backing up {}", app.name),
+                        move |d, dir| {
+                            let mut log = Vec::new();
+                            let r = crate::apps::backup(
+                                d,
+                                dir,
+                                std::slice::from_ref(&app.id),
+                                true,
+                                true,
+                                &mut log,
+                            );
+                            let text = String::from_utf8_lossy(&log);
+                            let saved: Vec<&str> = text
+                                .lines()
+                                .filter(|l| {
+                                    l.trim_start().starts_with("App")
+                                        || l.trim_start().starts_with("Data")
+                                })
+                                .map(str::trim)
+                                .collect();
+                            match r {
+                                Ok(()) => Ok(format!(
+                                    "Backed up {} to {}: {}",
+                                    app.name,
+                                    dir.display(),
+                                    saved.join("; ")
+                                )),
+                                Err(_) => Err(format!("{}: {}", app.name, saved.join("; "))),
+                            }
+                        },
+                        dir,
+                    );
+                }
+            }
+            KeyCode::Char('i') if self.section == Section::Apps => {
+                self.installing = Some("~/".into());
+            }
+            KeyCode::Char('x') if self.section == Section::Apps => {
+                let Some(app) = self.selected_app().cloned() else {
+                    return;
+                };
+                if self.confirm_uninstall.as_deref() != Some(&app.id) {
+                    self.message = format!(
+                        "Press x again to remove {} and its data from the device.",
+                        app.name
+                    );
+                    self.confirm_uninstall = Some(app.id);
+                    return;
+                }
+                self.confirm_uninstall = None;
+                let id = app.id.clone();
+                self.start_device_job(
+                    &format!("Removing {}", app.name),
+                    move |d, _| {
+                        bettertunes_device::apps::Installer::connect(d)
+                            .and_then(|mut i| i.uninstall(&id, |_, _| {}))
+                            .map(|()| format!("Removed {}.", app.name))
+                            .map_err(|e| e.to_string())
+                    },
+                    PathBuf::new(),
+                );
+            }
+            KeyCode::Char('n') if self.devices[self.current].connected => {
+                self.renaming = Some(self.profile().name.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs `job` on the current device in the background; its message is
+    /// shown when done, and the section reloaded.
+    fn start_device_job(
+        &mut self,
+        what: &str,
+        job: impl FnOnce(&bettertunes_device::Device, &std::path::Path) -> Result<String, String>
+            + Send
+            + 'static,
+        dir: PathBuf,
+    ) {
+        if self.busy {
+            self.message = "Wait for the current job to finish.".into();
+            return;
+        }
+        if !self.devices[self.current].connected {
+            self.message = format!("{} isn't connected.", self.profile().name);
+            return;
+        }
+        self.busy = true;
+        self.message = format!("{what}...");
+        let id = self.profile().id.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = crate::push::find(&id)
+                .ok_or_else(|| "the device isn't connected".to_string())
+                .and_then(|d| job(&d, &dir));
+            let _ = tx.send(Msg::Finished(match r {
+                Ok(m) => m,
+                Err(e) => format!("Failed: {e}"),
+            }));
+        });
+    }
+
+    /// Installs a typed-in IPA on the current device.
+    fn start_install(&mut self, typed: &str) {
+        let path = match typed.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join(rest),
+            None => PathBuf::from(typed),
+        };
+        if !path.is_file() {
+            self.message = format!("{} isn't a file.", path.display());
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.start_device_job(
+            &format!("Installing {name}"),
+            move |d, _| {
+                let mut log = Vec::new();
+                crate::apps::install_one(d, &path, &mut log).map(|()| format!("Installed {name}."))
+            },
+            PathBuf::new(),
+        );
     }
 
     fn switch_device(&mut self) {
@@ -490,7 +879,10 @@ impl<'a> App<'a> {
         }
         self.save_all();
         self.current = (self.current + 1) % self.devices.len();
+        self.pane = Pane::new();
+        self.pane_table.select(Some(0));
         self.conversion_changed();
+        self.load(false);
         self.message = format!("Now choosing for {}.", self.profile().name);
     }
 
@@ -886,18 +1278,29 @@ impl<'a> App<'a> {
         ])
         .areas(f.area());
         self.draw_header(f, header);
-        let titles = TAB_NAMES
+        let titles = SECTIONS.iter().map(|(section, name)| match section {
+            Section::Videos => format!(" {name} ({}) ", self.items[MUSIC_LISTS].len()),
+            Section::Apps => match &self.pane.apps {
+                Loaded::Ready(a) => format!(" {name} ({}) ", a.len()),
+                _ => format!(" {name} "),
+            },
+            _ => format!(" {name} "),
+        });
+        let selected = SECTIONS
             .iter()
-            .zip(&self.items)
-            .map(|(name, items)| format!(" {name} ({}) ", items.len()));
+            .position(|(s, _)| *s == self.section)
+            .unwrap_or(0);
         f.render_widget(
             Tabs::new(titles)
-                .select(self.tab)
+                .select(selected)
                 .highlight_style(Style::new().fg(Color::Black).bg(Color::Cyan))
                 .divider(""),
             tabs,
         );
-        self.draw_list(f, list);
+        match self.section {
+            Section::Music | Section::Videos => self.draw_list(f, list),
+            _ => self.draw_pane(f, list),
+        }
         self.draw_footer(f, footer);
     }
 
@@ -986,6 +1389,21 @@ impl<'a> App<'a> {
                 self.filter,
                 self.visible.len()
             )
+        } else if self.section == Section::Music {
+            // The Music lists, the current one marked.
+            TAB_NAMES[..MUSIC_LISTS]
+                .iter()
+                .enumerate()
+                .zip(&self.items)
+                .map(|((i, name), items)| {
+                    if i == self.tab {
+                        format!("[{name} ({})]", items.len())
+                    } else {
+                        format!(" {name} ({}) ", items.len())
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
         } else {
             format!(" {} ", TAB_NAMES[self.tab])
         };
@@ -1021,6 +1439,220 @@ impl<'a> App<'a> {
         )
         .column_spacing(1);
         f.render_stateful_widget(table, area, &mut self.table);
+    }
+
+    /// Voice memos, apps or the device's details.
+    fn draw_pane(&mut self, f: &mut Frame, area: Rect) {
+        let dim = Style::new().fg(Color::DarkGray);
+        let block = |title: String| {
+            Block::new()
+                .borders(Borders::TOP | Borders::BOTTOM)
+                .title(title)
+        };
+        let not_yet = |what: &str| -> Option<String> {
+            (!self.devices[self.current].connected).then(|| {
+                format!(
+                    "{} isn't connected; its {what} show when it is.",
+                    self.profile().name
+                )
+            })
+        };
+        let note = |f: &mut Frame, title: String, text: String| {
+            f.render_widget(
+                Paragraph::new(format!(" {text}"))
+                    .style(Style::new().fg(Color::Yellow))
+                    .block(block(title)),
+                area,
+            );
+        };
+        let state = |f: &mut Frame,
+                     title: String,
+                     failed: Option<&String>,
+                     loading: bool,
+                     what: &str|
+         -> bool {
+            if let Some(text) = not_yet(what) {
+                note(f, title, text);
+                return true;
+            }
+            if loading {
+                note(f, title, format!("Reading the {what} from the device..."));
+                return true;
+            }
+            if let Some(e) = failed {
+                note(
+                    f,
+                    title,
+                    format!("Couldn't read the {what}: {e} (R tries again)"),
+                );
+                return true;
+            }
+            false
+        };
+        let highlight = Style::new()
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD);
+        match self.section {
+            Section::Memos => {
+                let title = if self.memo_tab == 0 {
+                    "[Voice Memos]  Podcasts ".to_owned()
+                } else {
+                    " Voice Memos  [Podcasts]".to_owned()
+                };
+                if self.memo_tab == 1 {
+                    note(
+                        f,
+                        title,
+                        "Podcasts aren't synced yet: the library's podcasts aren't read, and devices get them as songs at most. Planned.".into(),
+                    );
+                    return;
+                }
+                let (failed, loading) = match &self.pane.memos {
+                    Loaded::Failed(e) => (Some(e), false),
+                    Loaded::Loading | Loaded::No => (None, true),
+                    Loaded::Ready(_) => (None, false),
+                };
+                if state(f, title.clone(), failed, loading, "voice memos") {
+                    return;
+                }
+                let Loaded::Ready(memos) = &self.pane.memos else {
+                    return;
+                };
+                let rows: Vec<Row> = memos
+                    .iter()
+                    .map(|m| {
+                        Row::new(vec![
+                            Cell::from(m.name.clone()),
+                            Cell::from(Line::from(m.length.clone()).right_aligned()),
+                        ])
+                    })
+                    .collect();
+                let table = Table::new(rows, [Constraint::Fill(1), Constraint::Length(8)])
+                    .header(
+                        Row::new([
+                            Cell::from("Recorded, label"),
+                            Cell::from(Line::from("Length").right_aligned()),
+                        ])
+                        .style(dim),
+                    )
+                    .block(block(format!("{title}  ({} memos)", memos.len())))
+                    .row_highlight_style(highlight);
+                f.render_stateful_widget(table, area, &mut self.pane_table);
+            }
+            Section::Apps => {
+                let title = " Apps ".to_owned();
+                let (failed, loading) = match &self.pane.apps {
+                    Loaded::Failed(e) => (Some(e), false),
+                    Loaded::Loading | Loaded::No => (None, true),
+                    Loaded::Ready(_) => (None, false),
+                };
+                if state(f, title.clone(), failed, loading, "apps") {
+                    return;
+                }
+                let Loaded::Ready(apps) = &self.pane.apps else {
+                    return;
+                };
+                let rows: Vec<Row> = apps
+                    .iter()
+                    .map(|a| {
+                        Row::new(vec![
+                            Cell::from(a.name.clone()),
+                            Cell::from(a.version.clone()),
+                            Cell::from(Span::styled(a.id.clone(), dim)),
+                            Cell::from(if a.file_sharing { "files" } else { "" }),
+                            Cell::from(
+                                Line::from(a.size.map(cli::size).unwrap_or_default())
+                                    .right_aligned(),
+                            ),
+                        ])
+                    })
+                    .collect();
+                let table = Table::new(
+                    rows,
+                    [
+                        Constraint::Fill(2),
+                        Constraint::Length(10),
+                        Constraint::Fill(2),
+                        Constraint::Length(5),
+                        Constraint::Length(9),
+                    ],
+                )
+                .header(
+                    Row::new([
+                        Cell::from("Name"),
+                        Cell::from("Version"),
+                        Cell::from("Bundle ID"),
+                        Cell::from("Share"),
+                        Cell::from(Line::from("Size").right_aligned()),
+                    ])
+                    .style(dim),
+                )
+                .block(block(title))
+                .row_highlight_style(highlight)
+                .column_spacing(1);
+                f.render_stateful_widget(table, area, &mut self.pane_table);
+            }
+            _ => {
+                let title = " Device details ".to_owned();
+                let (failed, loading) = match &self.pane.info {
+                    Loaded::Failed(e) => (Some(e), false),
+                    Loaded::Loading | Loaded::No => (None, true),
+                    Loaded::Ready(_) => (None, false),
+                };
+                if state(f, title.clone(), failed, loading, "details") {
+                    return;
+                }
+                let Loaded::Ready(sections) = &self.pane.info else {
+                    return;
+                };
+                let width = sections
+                    .iter()
+                    .flat_map(|s| s.rows.iter().map(|(l, _)| l.chars().count()))
+                    .max()
+                    .unwrap_or(0);
+                // Two columns when there's room.
+                let mut lines: Vec<Line> = Vec::new();
+                for s in sections {
+                    lines.push(Line::styled(
+                        format!(" {}", s.title),
+                        Style::new().add_modifier(Modifier::BOLD),
+                    ));
+                    for (label, value) in &s.rows {
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("   {label:<width$}  "), dim),
+                            Span::raw(value.clone()),
+                        ]));
+                    }
+                }
+                let half = lines.len().div_ceil(2);
+                if area.width >= 110 && lines.len() > area.height as usize - 2 {
+                    let inner = block(title.clone()).inner(area);
+                    f.render_widget(block(title), area);
+                    let [left, right] =
+                        Layout::horizontal([Constraint::Fill(1), Constraint::Fill(1)]).areas(inner);
+                    // Split at a section boundary near the middle.
+                    let split = (half..lines.len())
+                        .find(|&i| {
+                            !lines[i]
+                                .spans
+                                .first()
+                                .is_some_and(|s| s.content.starts_with("   "))
+                        })
+                        .unwrap_or(half);
+                    let rest = lines.split_off(split);
+                    f.render_widget(Paragraph::new(lines), left);
+                    f.render_widget(Paragraph::new(rest), right);
+                } else {
+                    let scroll = self.pane_table.selected().unwrap_or(0) as u16;
+                    f.render_widget(
+                        Paragraph::new(lines)
+                            .block(block(title))
+                            .scroll((scroll, 0)),
+                        area,
+                    );
+                }
+            }
+        }
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
@@ -1074,7 +1706,9 @@ impl<'a> App<'a> {
             Span::styled("   Not chosen: ", Style::new().fg(Color::DarkGray)),
             Span::raw(if p.remove_others { "removed" } else { "kept" }),
         ])];
-        let status = if let Some(name) = &self.renaming {
+        let status = if let Some(path) = &self.installing {
+            format!("Install IPA: {path}_")
+        } else if let Some(name) = &self.renaming {
             format!("New name: {name}_")
         } else if let Some(path) = &self.adding_video {
             format!("Add video file or folder: {path}_")
@@ -1093,14 +1727,22 @@ impl<'a> App<'a> {
             Style::new().fg(Color::Yellow),
         ));
         f.render_widget(Paragraph::new(lines), info);
-        let help = if self.adding_video.is_some() {
+        let help = if self.installing.is_some() {
+            " type the .ipa's path (~ is your home)   enter install   esc cancel"
+        } else if self.section == Section::Memos {
+            " ←/→ voice memos, podcasts  e copy all to ~/Documents/betterTunes  R reload  tab next section  d device  q quit"
+        } else if self.section == Section::Apps {
+            " b back up app and data  i install IPA  x remove  R reload  tab next section  d device  q quit"
+        } else if self.section == Section::Info {
+            " ↑/↓ scroll  R reload  tab next section  d device  n rename  q quit"
+        } else if self.adding_video.is_some() {
             " type a path (~ is your home)   enter add   esc cancel"
         } else if self.renaming.is_some() {
             " type the device's new name   enter rename   esc cancel"
         } else if self.searching {
             " type to search   enter done   esc clear"
         } else {
-            " space choose  enter sync  P pull  v add video  t video kind  n rename  ←/→ lists  / search  c/C conversion  r remove others  d device  p convert  q quit"
+            " space choose  enter sync  tab section  ←/→ lists  / search  c/C conversion  r remove others  v add video  t video kind  P pull  p convert  n rename  d device  q quit"
         };
         f.render_widget(
             Paragraph::new(help).style(Style::new().fg(Color::Black).bg(Color::Gray)),
@@ -1283,7 +1925,7 @@ mod tests {
         assert!(s.contains("Test iPod"), "{s}");
         assert!(s.contains("Playlists (2)"), "{s}");
         // Built-in playlists are hidden.
-        assert!(!s.contains("Music "), "{s}");
+        assert!(!s.contains("[ ] Music"), "{s}");
         assert!(s.contains("0 songs, 0 MB"), "{s}");
 
         // Choose the playlist: two lossless songs, too big for the room.
@@ -1300,7 +1942,7 @@ mod tests {
         assert!(s.contains("fits"), "{s}");
 
         // Artists already covered by the playlist are marked as partly in.
-        press(&mut app, &[KeyCode::Tab]);
+        press(&mut app, &[KeyCode::Right]);
         let s = screen(&mut app, 90, 16);
         assert!(s.contains("[~] Alpha Band"), "{s}");
 
@@ -1350,6 +1992,62 @@ mod tests {
     }
 
     #[test]
+    fn moves_between_sections() {
+        let lib = library();
+        let remap = Remap::default();
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let mut offline = device(None);
+        // Not connected: nothing is read from a device in this test.
+        offline.connected = false;
+        let mut app = App::new(&lib, &remap, &cancel, vec![offline], tx, rx);
+        let s = screen(&mut app, 120, 16);
+        assert!(
+            s.contains("[Playlists (") && s.contains("Podcasts & Voice Memos"),
+            "{s}"
+        );
+        press(&mut app, &[KeyCode::Tab, KeyCode::Tab]);
+        assert_eq!(app.section, Section::Memos);
+        let s = screen(&mut app, 120, 16);
+        assert!(s.contains("isn't connected"), "{s}");
+        press(&mut app, &[KeyCode::Right]);
+        assert!(screen(&mut app, 120, 16).contains("Podcasts aren't synced yet"));
+        // Apps and details, as if read from the device.
+        press(&mut app, &[KeyCode::Tab]);
+        app.devices[0].connected = true;
+        app.pane.apps = Loaded::Ready(vec![bettertunes_device::apps::App {
+            id: "com.example.notes".into(),
+            name: "Notes Plus".into(),
+            version: "2.1".into(),
+            kind: "User".into(),
+            path: None,
+            container: None,
+            file_sharing: true,
+            size: Some(12_000_000),
+        }]);
+        let s = screen(&mut app, 120, 16);
+        assert!(
+            s.contains("Notes Plus") && s.contains("com.example.notes") && s.contains("Apps (1)"),
+            "{s}"
+        );
+        // Removing asks for a second x.
+        press(&mut app, &[KeyCode::Char('x')]);
+        assert!(app.message.contains("Press x again"), "{}", app.message);
+        press(&mut app, &[KeyCode::Tab]);
+        assert_eq!(app.section, Section::Info);
+        assert!(app.confirm_uninstall.is_none());
+        app.pane.info = Loaded::Ready(vec![bettertunes_device::info::Section {
+            title: "Battery",
+            rows: vec![("Health", "91% (1569 of 1715 mAh)".into())],
+        }]);
+        let s = screen(&mut app, 120, 16);
+        assert!(s.contains("Battery") && s.contains("91%"), "{s}");
+        // Back round to Music.
+        press(&mut app, &[KeyCode::Tab]);
+        assert_eq!(app.section, Section::Music);
+    }
+
+    #[test]
     fn adds_and_removes_video_folders() {
         let dir = std::env::temp_dir().join(format!("bt-tui-videos-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1378,9 +2076,10 @@ mod tests {
         press(&mut app, &[KeyCode::Enter]);
         assert_eq!(app.profile().selection.videos, std::slice::from_ref(&dir));
         assert!(app.planned.contains(&0xB7B7_0000_0000_0009));
-        app.tab = 4;
-        app.refilter();
-        let s = screen(&mut app, 90, 16);
+        // Tab moves to the Videos section.
+        press(&mut app, &[KeyCode::Tab]);
+        assert_eq!(app.section, Section::Videos);
+        let s = screen(&mut app, 120, 16);
         assert!(s.contains("Videos (1)") && s.contains("folder"), "{s}");
         // Space takes it off again.
         press(&mut app, &[KeyCode::Char(' ')]);
@@ -1428,7 +2127,7 @@ mod tests {
         press(
             &mut app,
             &[
-                KeyCode::Tab,
+                KeyCode::Right,
                 KeyCode::Char('/'),
                 KeyCode::Char('b'),
                 KeyCode::Char('l'),

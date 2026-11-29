@@ -218,7 +218,10 @@ fn utc_offset(unix: i64) -> i64 {
 
 /// Reads the phone's library from a copy of `MediaLibrary.sqlitedb`. Older
 /// iOS versions lay it out a little differently: the sync ID sits in `item`
-/// before `item_store` existed, and some tables are missing.
+/// before `item_store` existed, and some tables are missing. On iOS 5 and 6
+/// there is no sync ID at all: items and playlists carry the library's
+/// persistent IDs as their own, and a playlist's members are a packed list
+/// in `container_items`.
 pub fn read_library(db: &Path) -> rusqlite::Result<PhoneLibrary> {
     let conn = rusqlite::Connection::open(db)?;
     let (db_pid, primary_container_pid) = conn.query_row(
@@ -235,11 +238,14 @@ pub fn read_library(db: &Path) -> rusqlite::Result<PhoneLibrary> {
         )
         .unwrap_or_default();
     // Where each item's sync ID is kept.
-    let (sync_table, sync_join) = if has(&conn, "item_store", Some("sync_id")) {
-        ("item_store", "item_pid")
+    let (sync_table, sync_join, sync_id) = if has(&conn, "item_store", Some("sync_id")) {
+        ("item_store", "item_pid", "sync_id")
+    } else if has(&conn, "item", Some("sync_id")) {
+        ("item", "item_pid", "sync_id")
     } else {
-        ("item", "item_pid")
+        ("item", "item_pid", "item_pid")
     };
+    let pids_as_sync_ids = sync_id == "item_pid";
     let ids = |sql: &str, param: Option<i64>| -> rusqlite::Result<Vec<u64>> {
         let mut q = conn.prepare(sql)?;
         let rows = match param {
@@ -251,7 +257,7 @@ pub fn read_library(db: &Path) -> rusqlite::Result<PhoneLibrary> {
         Ok(rows.into_iter().map(|id| id as u64).collect())
     };
     let tracks = ids(
-        &format!("SELECT sync_id FROM {sync_table} WHERE sync_id != 0"),
+        &format!("SELECT {sync_id} FROM {sync_table} WHERE {sync_id} != 0"),
         None,
     )?
     .into_iter()
@@ -265,9 +271,21 @@ pub fn read_library(db: &Path) -> rusqlite::Result<PhoneLibrary> {
     } else {
         ""
     };
+    // Without sync IDs, the playlists a computer put there are marked
+    // `is_src_remote` (Genius and on-phone ones aren't).
+    let container_sync = if pids_as_sync_ids {
+        "container_pid"
+    } else {
+        "sync_id"
+    };
+    let remote = if pids_as_sync_ids && has(&conn, "container", Some("is_src_remote")) {
+        " AND is_src_remote = 1"
+    } else {
+        ""
+    };
     let mut q = conn.prepare(&format!(
-        "SELECT container_pid, sync_id, name FROM container
-         WHERE sync_id != 0 AND container_pid != ?1{builtin}"
+        "SELECT container_pid, {container_sync}, name FROM container
+         WHERE {container_sync} != 0 AND container_pid != ?1{builtin}{remote}"
     ))?;
     let rows: Vec<(i64, i64, String)> = q
         .query_map([primary_container_pid], |r| {
@@ -275,6 +293,24 @@ pub fn read_library(db: &Path) -> rusqlite::Result<PhoneLibrary> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     for (pid, sync_id, name) in rows {
+        if pids_as_sync_ids {
+            let blob: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT item_pid_data FROM container_items WHERE container_pid = ?1",
+                    [pid],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            let members = blob
+                .unwrap_or_default()
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c) as u64)
+                .collect();
+            playlists.insert(sync_id as u64, (name, members));
+            continue;
+        }
         let members = ids(
             &format!(
                 "SELECT s.sync_id FROM container_item ci JOIN {sync_table} s ON s.{sync_join} = ci.item_pid
@@ -307,8 +343,8 @@ pub fn read_library(db: &Path) -> rusqlite::Result<PhoneLibrary> {
     let mut stats = HashMap::new();
     if has(&conn, "item_stats", Some("play_count_recent")) {
         let mut q = conn.prepare(&format!(
-            "SELECT s.sync_id, st.play_count_recent, st.skip_count_recent, st.user_rating, st.date_played
-             FROM item_stats st JOIN {sync_table} s ON s.{sync_join} = st.item_pid WHERE s.sync_id != 0"
+            "SELECT s.{sync_id}, st.play_count_recent, st.skip_count_recent, st.user_rating, st.date_played
+             FROM item_stats st JOIN {sync_table} s ON s.{sync_join} = st.item_pid WHERE s.{sync_id} != 0"
         ))?;
         let rows = q.query_map([], |r| {
             Ok((
@@ -339,9 +375,9 @@ pub fn read_library(db: &Path) -> rusqlite::Result<PhoneLibrary> {
     let incomplete = if has(&conn, "item_extra", Some("location")) {
         ids(
             &format!(
-                "SELECT s.sync_id FROM {sync_table} s JOIN item i ON i.item_pid = s.{sync_join}
+                "SELECT s.{sync_id} FROM {sync_table} s JOIN item i ON i.item_pid = s.{sync_join}
                  JOIN item_extra e ON e.item_pid = i.item_pid
-                 WHERE s.sync_id != 0 AND e.location = ''"
+                 WHERE s.{sync_id} != 0 AND e.location = ''"
             ),
             None,
         )?
@@ -388,6 +424,14 @@ pub(crate) fn with_database<T>(
             if afc.file_info(&path).map_err(|e| e.to_string())?.is_some() {
                 let data = afc.read_file(&path).map_err(|e| e.to_string())?;
                 std::fs::write(dir.join(name), data).map_err(|e| e.to_string())?;
+            }
+        }
+        // For looking into a device's database: BT_KEEP_PHONE_DB=folder.
+        if let Some(keep) = std::env::var_os("BT_KEEP_PHONE_DB") {
+            let keep = Path::new(&keep);
+            std::fs::create_dir_all(keep).map_err(|e| e.to_string())?;
+            for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
+                std::fs::copy(entry.path(), keep.join(entry.file_name())).map_err(|e| e.to_string())?;
             }
         }
         read(&dir.join("MediaLibrary.sqlitedb"))
@@ -1174,7 +1218,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("MediaLibrary.sqlitedb");
         let conn = rusqlite::Connection::open(&path).unwrap();
-        // Like iOS 6: the sync ID in `item`, no anchor yet, no file tables.
+        // An older layout: the sync ID in `item`, no anchor yet, no file tables.
         conn.execute_batch(
             "CREATE TABLE db_info (db_pid INTEGER, primary_container_pid INTEGER);
              INSERT INTO db_info VALUES (5, 6);
@@ -1199,6 +1243,41 @@ mod tests {
         let mac = s.last_played.unwrap();
         assert!((3_877_380_000..3_877_490_000).contains(&mac), "{mac}");
         assert_eq!(phone.stats.len(), 1);
+    }
+
+    #[test]
+    fn reads_the_ios_6_layout() {
+        let dir = std::env::temp_dir().join(format!("bt-phone-ios6-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("MediaLibrary.sqlitedb");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        // No sync IDs: the library's persistent IDs are the pids, and
+        // members are packed little-endian in `container_items`.
+        conn.execute_batch(
+            "CREATE TABLE db_info (db_pid INTEGER, primary_container_pid INTEGER);
+             INSERT INTO db_info VALUES (5, 6);
+             CREATE TABLE _MLDatabaseProperties (key TEXT, value TEXT);
+             INSERT INTO _MLDatabaseProperties VALUES ('MLSyncClientSyncAnchor', '36');
+             CREATE TABLE item (item_pid INTEGER, base_location_id INTEGER);
+             INSERT INTO item VALUES (-2, 1), (7, 1);
+             CREATE TABLE container (container_pid INTEGER, distinguished_kind INTEGER, name TEXT,
+               is_src_remote INTEGER);
+             INSERT INTO container VALUES (6, 0, 'Device', 1), (40, 0, 'Mix', 1),
+               (41, 0, 'Genius', 0), (42, 17, 'Voice Memos', 1);
+             CREATE TABLE container_items (container_pid INTEGER, item_pid_data BLOB);
+             INSERT INTO container_items VALUES
+               (40, X'0700000000000000FEFFFFFFFFFFFFFF'), (6, X'0700000000000000');",
+        )
+        .unwrap();
+        drop(conn);
+        let phone = read_library(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(phone.anchor, 36);
+        assert_eq!(phone.tracks, HashSet::from([7, (-2i64) as u64]));
+        assert_eq!(
+            phone.playlists,
+            HashMap::from([(40, ("Mix".to_owned(), vec![7, (-2i64) as u64]))])
+        );
     }
 
     /// Reads a real copy of a phone's database:

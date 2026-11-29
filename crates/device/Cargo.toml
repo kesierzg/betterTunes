@@ -7,6 +7,7 @@ edition.workspace = true
 
 [dependencies]
 libc = "0.2"
+mdns-sd = "0.13"
 nusb = "0.2"
 openssl = { version = "0.10.82", features = ["vendored"] }
 plist = "1"
