@@ -549,6 +549,12 @@ fn fill(
         // Play counts the device kept stay with songs that stay.
         match prev.stats.get(&pid) {
             Some(row) => {
+                // The "since last sync" counters start afresh: they were
+                // read for `bt pull` before the databases were made.
+                let mut row = row.clone();
+                for i in [4, 7] {
+                    row[i] = rusqlite::types::Value::Integer(0);
+                }
                 tx.execute(
                     &format!(
                         "INSERT INTO dyn.item_stats ({}) VALUES ({})",
@@ -558,7 +564,7 @@ fn fill(
                             .collect::<Vec<_>>()
                             .join(", ")
                     ),
-                    rusqlite::params_from_iter(row),
+                    rusqlite::params_from_iter(&row),
                 )?;
             }
             None => {

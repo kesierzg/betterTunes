@@ -103,7 +103,7 @@ impl SongKey {
         }
     }
 
-    fn of(t: &Track) -> SongKey {
+    pub(crate) fn of(t: &Track) -> SongKey {
         SongKey::new(
             t.title.as_deref(),
             t.artist.as_deref(),
@@ -114,7 +114,7 @@ impl SongKey {
 
     /// The same song: same names, and lengths within two seconds when both
     /// are known. A song without a title matches nothing.
-    fn matches(&self, other: &SongKey) -> bool {
+    pub(crate) fn matches(&self, other: &SongKey) -> bool {
         !self.title.is_empty()
             && (
                 self.title.as_str(),
@@ -325,7 +325,7 @@ fn has(conn: &rusqlite::Connection, table: &str, column: Option<&str>) -> bool {
 }
 
 /// Seconds since 1904 in local time, from seconds since 2001 (UTC).
-fn mac_local(since_2001: f64) -> Option<u32> {
+pub(crate) fn mac_local(since_2001: f64) -> Option<u32> {
     if since_2001 <= 0.0 {
         return None;
     }

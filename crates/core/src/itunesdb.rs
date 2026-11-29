@@ -510,7 +510,8 @@ fn view_settings_mhod(b: &mut Buf) {
 /// Changes to make to a database already on an iPod.
 #[derive(Debug, Default)]
 pub struct Update {
-    /// New tracks, with IDs not used in the database.
+    /// New tracks. One with the ID of a track already there replaces it
+    /// (and stays in its playlists).
     pub add: Vec<DbTrack>,
     /// IDs of tracks to drop (from playlists too).
     pub remove: HashSet<u32>,
@@ -561,6 +562,7 @@ pub fn update_signed(data: &[u8], u: &Update) -> Result<Vec<u8>> {
 
 fn update_any(data: &[u8], u: &Update) -> Result<Vec<u8>> {
     let old = parse(data)?;
+    let replacing: HashSet<u32> = u.add.iter().map(|t| t.id).collect();
     let u32_at = |at: usize| -> Result<usize> {
         data.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
@@ -569,7 +571,7 @@ fn update_any(data: &[u8], u: &Update) -> Result<Vec<u8>> {
     let all: Vec<DbTrack> = old
         .tracks
         .iter()
-        .filter(|t| !u.remove.contains(&t.id))
+        .filter(|t| !u.remove.contains(&t.id) && !replacing.contains(&t.id))
         .chain(&u.add)
         .cloned()
         .collect();
@@ -612,7 +614,7 @@ fn update_any(data: &[u8], u: &Update) -> Result<Vec<u8>> {
                 b.put_u32(list + 8 - at + start, db.tracks.len() as u32);
                 for rec in items {
                     let id = u32::from_le_bytes(rec[0x10..0x14].try_into().unwrap());
-                    if u.remove.contains(&id) {
+                    if u.remove.contains(&id) || replacing.contains(&id) {
                         continue;
                     }
                     let mut rec = rec.to_vec();
@@ -1171,6 +1173,44 @@ mod tests {
         assert_eq!(jump_letter("2 Steps"), u16::from(b'0'));
         assert_eq!(jump_letter("...ćpaj"), 'Ć' as u16);
         assert_eq!(jump_letter("☆ ✮"), u16::from(b'0'));
+    }
+
+    #[test]
+    fn a_track_added_with_its_id_replaces_it() {
+        let song = |id: u32, title: &str| DbTrack {
+            id,
+            dbid: u64::from(id),
+            title: Some(title.into()),
+            location: format!(":iTunes_Control:Music:F00:{id}.m4a"),
+            ..Default::default()
+        };
+        let db = Database {
+            id: 9,
+            name: "Device".into(),
+            tracks: vec![song(100, "Old"), song(101, "Other")],
+            playlists: vec![DbPlaylist {
+                id: 7,
+                name: "Kept".into(),
+                tracks: vec![101, 100],
+            }],
+        };
+        let u = Update {
+            add: vec![DbTrack {
+                artwork: Some((5, 1000)),
+                ..song(100, "New")
+            }],
+            ..Default::default()
+        };
+        let back = parse(&update(&db.to_bytes(), &u).unwrap()).unwrap();
+        let titles: Vec<_> = back
+            .tracks
+            .iter()
+            .map(|t| t.title.clone().unwrap())
+            .collect();
+        assert_eq!(titles, ["Other", "New"]);
+        // The playlist nobody touched still lists it.
+        let kept = back.playlists.iter().find(|p| p.name == "Kept").unwrap();
+        assert_eq!(kept.tracks, [101, 100]);
     }
 
     #[test]

@@ -193,34 +193,7 @@ pub fn run(
 
     // Covers are prepared before the device is touched: this can take a
     // while the first time, and the device drops connections left idle.
-    let art_cache = (!art_formats.is_empty())
-        .then(|| artwork::Cache::open(&cache.join("artwork"), &art_formats));
-    let mut covers: HashMap<u64, artwork::Cover> = HashMap::new();
-    let itunes_art = itunes_artwork_dir();
-    if let Some(art_cache) = &art_cache {
-        progress(Event::Step("Preparing cover art"));
-        let done = AtomicUsize::new(0);
-        let found = par_map(&copies, |c| {
-            let cover = c.track.location.as_ref().and_then(|l| {
-                art_cache.prepare(
-                    &remap.apply(l),
-                    c.track.persistent_id,
-                    itunes_art.as_deref(),
-                )
-            });
-            progress(Event::PreparingArt {
-                done: done.fetch_add(1, Ordering::Relaxed) + 1,
-                total: copies.len(),
-            });
-            cover
-        });
-        art_cache.save();
-        for (c, cover) in copies.iter().zip(found) {
-            if let Some(cover) = cover {
-                covers.insert(c.track.persistent_id, cover);
-            }
-        }
-    }
+    let (art_cache, covers) = prepare_covers(&copies, &art_formats, &cache, remap, progress);
 
     let mut afc = Afc::new(device.start_service(afc::SERVICE).map_err(fail)?);
     let info = afc.device_info().map_err(fail)?;
@@ -473,11 +446,51 @@ pub(crate) fn prepare_copies<'a>(
     Ok(copies)
 }
 
+/// Finds and renders the cover of each song to copy, in the device's
+/// formats (none if it has none). Covers by persistent ID.
+pub(crate) fn prepare_covers(
+    copies: &[Copy],
+    formats: &[Format],
+    cache: &std::path::Path,
+    remap: &Remap,
+    progress: &(dyn Fn(Event) + Sync),
+) -> (Option<artwork::Cache>, HashMap<u64, artwork::Cover>) {
+    let mut covers: HashMap<u64, artwork::Cover> = HashMap::new();
+    if formats.is_empty() {
+        return (None, covers);
+    }
+    let art_cache = artwork::Cache::open(&cache.join("artwork"), formats);
+    let itunes_art = itunes_artwork_dir();
+    progress(Event::Step("Preparing cover art"));
+    let done = AtomicUsize::new(0);
+    let found = par_map(copies, |c| {
+        let cover = c.track.location.as_ref().and_then(|l| {
+            art_cache.prepare(
+                &remap.apply(l),
+                c.track.persistent_id,
+                itunes_art.as_deref(),
+            )
+        });
+        progress(Event::PreparingArt {
+            done: done.fetch_add(1, Ordering::Relaxed) + 1,
+            total: copies.len(),
+        });
+        cover
+    });
+    art_cache.save();
+    for (c, cover) in copies.iter().zip(found) {
+        if let Some(cover) = cover {
+            covers.insert(c.track.persistent_id, cover);
+        }
+    }
+    (Some(art_cache), covers)
+}
+
 /// The cover art formats a device lists under "AlbumArt": format IDs, each
 /// followed by its description. Only 16-bit RGB555 ("L555") is supported,
 /// and formats tied to another one (video, chapters) are left out, as iTunes
 /// does.
-fn art_formats(value: &plist::Value) -> Vec<Format> {
+pub(crate) fn art_formats(value: &plist::Value) -> Vec<Format> {
     let Some(list) = value.as_array() else {
         return Vec::new();
     };
@@ -534,7 +547,7 @@ pub fn prepare_videos(
 
 /// Builds the ArtworkDB and ithmb files from prepared covers, one image
 /// per distinct cover, and links the tracks to them.
-fn cover_art(
+pub(crate) fn cover_art(
     formats: &[Format],
     cache: &artwork::Cache,
     tracks: &mut [DbTrack],
@@ -577,7 +590,7 @@ fn cover_art(
 
 /// Uploads the artwork files, skipping those the device already has: same
 /// fingerprint as last sent (remembered per device) and same size there.
-fn write_artwork(
+pub(crate) fn write_artwork(
     afc: &mut Afc,
     udid: &str,
     db: &[u8],

@@ -18,10 +18,13 @@
 //! otherwise nothing is.
 
 use crate::itlp;
+use crate::phone::SongKey;
 use crate::push::{self, Event, Report};
+use bettertunes_core::artwork;
 use bettertunes_core::hash72::{self, HashInfo};
 use bettertunes_core::itunesdb::{self, DbPlaylist, Update};
-use bettertunes_core::profile::Profile;
+use bettertunes_core::profile::{self, Profile};
+use bettertunes_core::pull::{Pending, PhoneStats};
 use bettertunes_core::sync::{self, Remap, Skip};
 use bettertunes_core::{text, transcode, Library};
 use bettertunes_device::afc::{self, Afc};
@@ -79,9 +82,22 @@ pub fn run(
         &mut report,
         progress,
     )?;
-    report
-        .warnings
-        .push(format!("cover art isn't synced to iPhone OS {version} yet"));
+    // Covers, in the formats the device lists, prepared before the device is
+    // touched (it drops connections left idle).
+    let formats = device
+        .session()
+        .ok()
+        .and_then(|mut s| {
+            s.get_domain_value(Some("com.apple.mobile.iTunes"), Some("AlbumArt"))
+                .ok()
+                .flatten()
+        })
+        .map(|v| push::art_formats(&v))
+        .unwrap_or_default();
+    let cache = profile::cache_dir().map_err(|e| e.to_string())?;
+    let (art_cache, covers) = push::prepare_covers(&copies, &formats, &cache, remap, progress);
+    let art = art_cache.as_ref().map(|c| (formats.as_slice(), c, &covers));
+    let _ = version;
 
     // The SQL the device wants run over its databases after writing them.
     let post_process = post_process_commands(device);
@@ -122,9 +138,11 @@ pub fn run(
         sync_with(
             device,
             &mut afc,
+            lib,
             profile,
             &plan,
             &copies,
+            art,
             &cdb,
             &info,
             has_sqlite.then_some(&*work),
@@ -138,13 +156,93 @@ pub fn run(
     Ok(report)
 }
 
+/// Covers to put on the device: its formats, the rendered covers' cache,
+/// and the covers by persistent ID.
+type Art<'a> = (
+    &'a [artwork::Format],
+    &'a artwork::Cache,
+    &'a HashMap<u64, artwork::Cover>,
+);
+
+/// The play counters in the device's Dynamic.itdb (3.x), by item pid: what
+/// was played since iTunes or betterTunes last read them.
+fn device_stats(itlp_dir: &Path) -> HashMap<u64, PhoneStats> {
+    let read = || -> rusqlite::Result<HashMap<u64, PhoneStats>> {
+        let conn = rusqlite::Connection::open_with_flags(
+            itlp_dir.join("Dynamic.itdb"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut q = conn.prepare(
+            "SELECT item_pid, play_count_recent, skip_count_recent, user_rating, date_played FROM item_stats",
+        )?;
+        let rows = q.query_map([], |r| {
+            let n = |i| r.get::<_, Option<i64>>(i).map(|v| v.unwrap_or(0));
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                PhoneStats {
+                    plays_recent: n(1)?.clamp(0, i64::from(u32::MAX)) as u32,
+                    skips_recent: n(2)?.clamp(0, i64::from(u32::MAX)) as u32,
+                    rating: n(3)?.clamp(0, 100) as u8,
+                    last_played: crate::phone::mac_local(n(4)? as f64),
+                },
+            ))
+        })?;
+        rows.collect()
+    };
+    read().unwrap_or_default()
+}
+
+/// Each chosen song's track on the device: the one with its persistent ID,
+/// or else a copy another library put there (same title, artist, album and
+/// length), each copy standing in for one song. Also the device's tracks
+/// that stand for no chosen song.
+fn match_tracks<'d>(
+    chosen: &[&bettertunes_core::Track],
+    old: &'d itunesdb::Database,
+) -> (
+    HashMap<u64, &'d itunesdb::DbTrack>,
+    Vec<&'d itunesdb::DbTrack>,
+) {
+    let by_dbid: HashMap<u64, &itunesdb::DbTrack> =
+        old.tracks.iter().map(|t| (t.dbid, t)).collect();
+    let ids: HashSet<u64> = chosen.iter().map(|t| t.persistent_id).collect();
+    let mut spare: Vec<&itunesdb::DbTrack> = old
+        .tracks
+        .iter()
+        .filter(|t| !ids.contains(&t.dbid))
+        .collect();
+    let mut on_device = HashMap::new();
+    for t in chosen {
+        if let Some(d) = by_dbid.get(&t.persistent_id) {
+            on_device.insert(t.persistent_id, *d);
+        } else {
+            let key = SongKey::of(t);
+            if let Some(pos) = spare.iter().position(|d| key_of(d).matches(&key)) {
+                on_device.insert(t.persistent_id, spare.remove(pos));
+            }
+        }
+    }
+    (on_device, spare)
+}
+
+fn key_of(t: &itunesdb::DbTrack) -> SongKey {
+    SongKey::new(
+        t.title.as_deref(),
+        t.artist.as_deref(),
+        t.album.as_deref(),
+        (t.length_ms > 0).then_some(t.length_ms),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_with(
     device: &Device,
     afc: &mut Afc,
+    lib: &Library,
     profile: &Profile,
     plan: &sync::Plan,
     copies: &[push::Copy],
+    art: Option<Art>,
     cdb: &[u8],
     info: &HashInfo,
     itlp_dir: Option<&Path>,
@@ -157,19 +255,51 @@ fn sync_with(
     let old =
         itunesdb::parse(&plain).map_err(|e| format!("reading the device's music database: {e}"))?;
 
-    // Tracks already there, by persistent ID.
-    let on_device: HashMap<u64, &itunesdb::DbTrack> =
-        old.tracks.iter().map(|t| (t.dbid, t)).collect();
-    let chosen: HashSet<u64> = copies.iter().map(|c| c.track.persistent_id).collect();
-    let mut remove: HashSet<u32> = HashSet::new();
-    let mut remove_files = Vec::new();
-    if profile.remove_others {
-        for t in &old.tracks {
-            if !chosen.contains(&t.dbid) {
-                remove.insert(t.id);
-                remove_files.push(afc_path(&t.location));
+    let chosen_tracks: Vec<&bettertunes_core::Track> = copies.iter().map(|c| c.track).collect();
+    let (on_device, spare) = match_tracks(&chosen_tracks, &old);
+    let matched = on_device.iter().filter(|(id, t)| **id != t.dbid).count();
+    if matched > 0 {
+        report.warnings.push(format!(
+            "{matched} chosen songs were on the device already, put there by another library; those copies were used"
+        ));
+    }
+    // The songs nobody chose: removed with remove-others.
+    let others: Vec<&itunesdb::DbTrack> = spare;
+    let (remove, remove_files): (HashSet<u32>, Vec<String>) = if profile.remove_others {
+        (
+            others.iter().map(|t| t.id).collect(),
+            others.iter().map(|t| afc_path(&t.location)).collect(),
+        )
+    } else {
+        (HashSet::new(), Vec::new())
+    };
+    // When every song on the device is chosen, its track list is written
+    // afresh, covers and all; otherwise it's updated in place, as covers
+    // would mean rewriting the other library's ArtworkDB.
+    let rebuild = art.is_some() && (others.is_empty() || profile.remove_others);
+    if art.is_some() && !rebuild {
+        report.warnings.push(
+            "covers weren't synced: the device has songs another library put there, whose covers \
+             would be lost (`bt sync remove-others on` makes the device match the selection)"
+                .into(),
+        );
+    }
+
+    // What the device counted since its counters were last read, before
+    // they're reset below; plays of another library's copy count for the
+    // library's song.
+    let mut pending = Pending::load(&profile.id).map_err(|e| e.to_string())?;
+    if let Some(dir) = itlp_dir {
+        let mut stats = device_stats(dir);
+        for (&library, t) in &on_device {
+            if library != t.dbid {
+                if let Some(s) = stats.remove(&t.dbid) {
+                    stats.insert(library, s);
+                }
             }
         }
+        pending.record_phone(lib, &stats);
+        pending.save(&profile.id).map_err(|e| e.to_string())?;
     }
 
     let free: u64 = afc
@@ -230,8 +360,24 @@ fn sync_with(
                 track: c.track,
             });
             if let Some(t) = on_device.get(&c.track.persistent_id) {
-                ids.insert(t.dbid, t.id);
                 report.kept += 1;
+                ids.insert(c.track.persistent_id, t.id);
+                if rebuild {
+                    // Written afresh where it is, keeping its IDs (it
+                    // replaces its old record).
+                    let mut fresh = push::db_track(
+                        c.track,
+                        t.id,
+                        &afc_path(&t.location),
+                        u64::from(t.size),
+                        c.kbps,
+                        now,
+                    );
+                    fresh.dbid = t.dbid;
+                    fresh.added = t.added;
+                    fresh.rating = t.rating;
+                    add.push(fresh);
+                }
                 continue;
             }
             let f = std::fs::File::open(&c.source).map_err(|e| e.to_string())?;
@@ -255,6 +401,28 @@ fn sync_with(
             ids.insert(c.track.persistent_id, next_id);
             next_id += 1;
             add.push(t);
+        }
+
+        if rebuild {
+            if let Some((formats, cache, covers)) = art {
+                progress(Event::Step("Copying cover art"));
+                // Covers by the ID each track has on the device.
+                let by_dbid: HashMap<u64, artwork::Cover> = copies
+                    .iter()
+                    .filter_map(|c| {
+                        let cover = covers.get(&c.track.persistent_id)?.clone();
+                        let dbid = on_device
+                            .get(&c.track.persistent_id)
+                            .map_or(c.track.persistent_id, |t| t.dbid);
+                        Some((dbid, cover))
+                    })
+                    .collect();
+                for t in &mut add {
+                    t.artwork = by_dbid.get(&t.dbid).map(|c| (0, c.source_size));
+                }
+                let (db, files) = push::cover_art(formats, cache, &mut add, &by_dbid);
+                push::write_artwork(afc, &device.udid, &db, &files).map_err(fail)?;
+            }
         }
 
         progress(Event::Step("Writing the music database"));
@@ -284,7 +452,7 @@ fn sync_with(
         };
         let update = Update {
             add,
-            remove,
+            remove: remove.clone(),
             playlists,
             remove_playlists,
             plays: HashMap::new(),
@@ -321,6 +489,14 @@ fn sync_with(
                 let data = std::fs::read(made.join(f)).map_err(|e| e.to_string())?;
                 write_atomically(afc, &format!("{ITLP}/{f}"), &data)?;
             }
+            // The new databases start the counters afresh, as iTunes'
+            // do; what they showed is in the pending list.
+            pending.phone_counters_reset();
+            if let Err(e) = pending.save(&profile.id) {
+                report
+                    .warnings
+                    .push(format!("couldn't save the play counts: {e}"));
+            }
         }
         Ok(())
     })();
@@ -350,9 +526,20 @@ fn post_process_commands(device: &Device) -> Option<plist::Value> {
         .ok()
         .flatten()
     })?;
-    // For looking into it: BT_KEEP_PHONE_DB=folder.
+    // For looking into it: BT_KEEP_PHONE_DB=folder (with the device's
+    // iTunes settings: cover formats and so on).
     if let Some(keep) = std::env::var_os("BT_KEEP_PHONE_DB") {
         let _ = std::fs::create_dir_all(&keep);
+        if let Some(itunes) = device.session().ok().and_then(|mut s| {
+            s.get_domain_value(Some("com.apple.mobile.iTunes"), None)
+                .ok()
+                .flatten()
+        }) {
+            let _ = plist::to_file_xml(
+                Path::new(&keep).join("com.apple.mobile.iTunes.plist"),
+                &itunes,
+            );
+        }
         let _ = plist::to_file_xml(
             Path::new(&keep).join("SQLMusicLibraryPostProcessCommands.plist"),
             &value,
@@ -392,13 +579,13 @@ pub fn preview(
     let old = itunesdb::parse(&itunesdb::cdb_decompress(&cdb).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, false);
-    let on_device: HashSet<u64> = old.tracks.iter().map(|t| t.dbid).collect();
-    let chosen: HashSet<u64> = plan.items.iter().map(|i| i.track.persistent_id).collect();
+    let chosen_tracks: Vec<&bettertunes_core::Track> = plan.items.iter().map(|i| i.track).collect();
+    let (on_device, extra) = match_tracks(&chosen_tracks, &old);
     let mut lines = Vec::new();
     let adds: Vec<_> = plan
         .items
         .iter()
-        .filter(|i| !on_device.contains(&i.track.persistent_id))
+        .filter(|i| !on_device.contains_key(&i.track.persistent_id))
         .collect();
     if adds.is_empty() {
         lines.push("Nothing to add: the device has every chosen song.".to_owned());
@@ -408,11 +595,12 @@ pub fn preview(
             lines.push(format!("    + {}", crate::sync::track_name(i.track)));
         }
     }
-    let extra: Vec<_> = old
-        .tracks
-        .iter()
-        .filter(|t| !chosen.contains(&t.dbid))
-        .collect();
+    let matched = on_device.iter().filter(|(id, t)| **id != t.dbid).count();
+    if matched > 0 {
+        lines.push(format!(
+            "{matched} chosen songs are on the device already, put there by another library; those copies are used"
+        ));
+    }
     if !extra.is_empty() {
         if profile.remove_others {
             lines.push(format!("Remove {} songs that aren't chosen", extra.len()));
@@ -435,7 +623,22 @@ pub fn preview(
             members.len()
         ));
     }
-    lines.push("Cover art isn't synced to iPhone OS 2.x–4.x yet.".to_owned());
+    let has_formats = device
+        .session()
+        .ok()
+        .and_then(|mut s| {
+            s.get_domain_value(Some("com.apple.mobile.iTunes"), Some("AlbumArt"))
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|v| !push::art_formats(&v).is_empty());
+    lines.push(if !has_formats {
+        "Covers: the device lists no cover formats betterTunes can make.".to_owned()
+    } else if extra.is_empty() || profile.remove_others {
+        "Covers are synced.".to_owned()
+    } else {
+        "Covers aren't synced: the device has songs another library put there, whose covers would be lost.".to_owned()
+    });
     Ok(lines)
 }
 

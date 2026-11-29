@@ -19,7 +19,7 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | | Works | Tested on |
 |---|---|---|
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes | iPhone OS 1.1.2 |
-| **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos and playlists; optional removal of what isn't chosen. No covers yet. The device must have been synced by iTunes once | iPhone OS 3.1.3: the phone takes the database in; playback not checked yet |
+| **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; optional removal of what isn't chosen; play counts back with `bt pull`. The device must have been synced by iTunes once | iPhone OS 3.1.3: the phone takes the databases and covers in; playback not checked yet |
 | **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; optional removal of what isn't chosen; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video | Database copies only, not a real iPod yet |
 | **Photos** (iOS 5+) | Camera Roll off the device; photos into the Camera Roll; synced albums into the Camera Roll | iOS 6.1.3 |
@@ -29,7 +29,6 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | **Device info** | Model, firmware, serial, IMEI, storage, battery health and cycles, jailbreak | |
 
 Not done yet:
-- Covers, and play counts back to the library, for iPhone OS 2.x–4.x.
 - Books, podcasts and whole-device backups.
 - iPod classic and later nanos (signed databases).
 - Voice memos in the library go onto a device as songs, not into Voice Memos.
@@ -211,6 +210,11 @@ the device's own sync service (`com.apple.atc`), as iTunes and Finder do:
 
 Some details:
 
+- **Songs another library put there.** A chosen song the phone already has
+  as iTunes' copy (same title, artist and album, length within 2 seconds)
+  isn't sent again: that copy is used, and its plays count for the
+  library's song. iTunes' playlist of the same name is updated rather than
+  duplicated. The same goes for iPhone OS 2.x–4.x.
 - **What a sync changes.** Chosen songs and playlists are added or updated.
   With `remove-others on`, synced items that aren't chosen are removed.
   Songs bought or made on the device, its main list and built-in playlists
@@ -254,6 +258,12 @@ hash72 is AES over the file's SHA-1, with a key and IV that differ per
 device. The IV can't be worked out from the device's identifiers, but it can
 be recovered from any file iTunes signed for it. So a device has to be synced
 by iTunes once (an empty sync will do) before betterTunes can sync it.
+
+- **Covers** go into the device's ArtworkDB. That's only rewritten when
+  every song on the device is chosen (or `remove-others` is on), since songs
+  another library put there would lose theirs.
+- **Play counts** since the last sync are read from `Dynamic.itdb` for
+  `bt pull`, then start afresh, as after an iTunes sync.
 
 ### Classic iPods
 
@@ -360,7 +370,7 @@ USB is used when a device is on both.
 
 Next:
 
-1. iPhone OS 2.x–4.x: playback checked on a device, covers, play counts back
+1. iPhone OS 2.x–4.x: playback and covers checked on a device
 2. Photos synced automatically when a device is plugged in
 3. First runs on iOS 8 and 9 and on a real classic iPod
 4. iPod classic and later nanos (signed databases)
