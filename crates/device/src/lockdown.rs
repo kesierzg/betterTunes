@@ -19,7 +19,7 @@ pub const PORT: u16 = 62078;
 
 pub struct Lockdown {
     stream: Box<dyn Stream>,
-    /// Firmware before iOS 7, whose TLS hangs up on a TLS 1.2 greeting.
+    /// Firmware before iOS 10, whose TLS hangs up on a TLS 1.2 greeting.
     legacy_tls: bool,
 }
 
@@ -99,8 +99,10 @@ impl Lockdown {
             .ok()
             .flatten()
             .and_then(|v| v.as_string()?.split('.').next()?.parse::<u32>().ok());
-        if major.is_none_or(|m| m < 7) {
+        if major.is_none_or(|m| m < 10) {
             self.legacy_tls = true;
+        }
+        if major.is_none_or(|m| m < 7) {
             self.request("ValidatePair", pair_args(record))?;
         }
         let mut args = Dictionary::new();
@@ -170,8 +172,9 @@ pub(crate) fn tls(
         let mut ctx = SslContext::builder(SslMethod::tls_client())?;
         ctx.set_security_level(0);
         ctx.set_min_proto_version(None)?;
-        // iOS 6 and older close the connection on a TLS 1.2 ClientHello
-        // (seen on an iPhone 4S, 6.1.3); TLS 1.0 they all speak.
+        // Firmware before iOS 10 closes the connection on a TLS 1.2
+        // ClientHello (seen on iPhone 4S, 6.1.3 and 7.1.2); TLS 1.0 they all
+        // speak.
         if legacy {
             ctx.set_max_proto_version(Some(openssl::ssl::SslVersion::TLS1))?;
         }

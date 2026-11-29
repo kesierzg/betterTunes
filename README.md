@@ -22,7 +22,7 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | | Works | Tested on |
 |---|---|---|
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes | iPhone OS 1.1.2 |
-| **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; optional removal of what isn't chosen; play counts, ratings and playlist edits back | iOS 6.1.3, 10.3.3 |
+| **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; optional removal of what isn't chosen; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video | Database copies only, not a real iPod yet |
 | **Photos** (iOS 5+) | Camera Roll off the device; photos into the Camera Roll; synced albums into the Camera Roll | iOS 6.1.3 |
 | **Voice memos** (iOS 5+) | Copy off, add, delete | iOS 6.1.3 |
@@ -30,9 +30,14 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | **Wi-Fi** | Everything above, for devices on the same network | iOS 6.1.3 |
 | **Device info** | Model, firmware, serial, IMEI, storage, battery health and cycles, jailbreak | |
 
-Not done yet: books, podcasts, whole-device backups, iPod classic and later
-nanos (signed databases). Voice memos in the library go onto a device as
-songs, not into Voice Memos.
+Not done yet:
+- Music sync for iPhone OS 2.x–4.x (iPhone 3G, iPod touch 2G and 3G on their
+  later firmware). These versions are recognised, and device info works, but
+  they use a database format and signature (hash72) of their own. Support is
+  being worked on.
+- Books, podcasts and whole-device backups.
+- iPod classic and later nanos (signed databases).
+- Voice memos in the library go onto a device as songs, not into Voice Memos.
 
 ## Install
 
@@ -226,9 +231,11 @@ Some details:
   moved on and sends its whole library again.
 - **Play counts.** The device's "played since last sync" counters are saved
   for `bt pull` before the session starts.
-- **Database layouts.** iOS 5 and 6 store the music database differently:
-  items are keyed by the library's own IDs, with no sync IDs. betterTunes
-  reads both layouts.
+- **Database layouts.** Older iOS versions store the music database
+  differently. On iOS 5 and 6, songs and playlists are keyed by the
+  library's own IDs, with no sync IDs. Up to iOS 7, playlists have no sync
+  IDs and keep their members as a packed list. betterTunes reads all of
+  these.
 
 The protocol and its signature come from the
 [rustunes](https://github.com/fbiba/rustunes) project. Before a first sync on
@@ -330,8 +337,8 @@ USB is used when a device is on both.
 
 ### Old firmware
 
-- iOS 6 and older hang up on a TLS 1.2 greeting, so betterTunes speaks TLS
-  1.0 to them, and SSL 3 to iPhone OS 1.x.
+- Firmware before iOS 10 hangs up on a TLS 1.2 greeting (seen on iOS 6 and
+  7), so betterTunes speaks TLS 1.0 to it, and SSL 3 to iPhone OS 1.x.
 - An erased device no longer trusts its old pairing. `bt pair` pairs it again
   (unlock it first).
 
@@ -339,14 +346,15 @@ USB is used when a device is on both.
 
 Next:
 
-1. Photos synced automatically when a device is plugged in
-2. First runs on iOS 7–9 and on a real classic iPod
-3. iPod classic and later nanos (signed databases)
-4. Linux and older macOS, tested
-5. What's on a device compared with the library
-6. Voice memos and podcasts into their own places on the device
-7. Navidrome: play counts and ratings back to the server, covers from it
-8. Faster USB transfers
+1. Music sync for iPhone OS 2.x–4.x
+2. Photos synced automatically when a device is plugged in
+3. First runs on iOS 8 and 9 and on a real classic iPod
+4. iPod classic and later nanos (signed databases)
+5. Linux and older macOS, tested
+6. What's on a device compared with the library
+7. Voice memos and podcasts into their own places on the device
+8. Navidrome: play counts and ratings back to the server, covers from it
+9. Faster USB transfers
 
 Later: whole-device backups, a file manager over AFC/AFC2, a desktop app on
 top of `core`, and maybe non-Apple devices (Pocket PC, Nokia and Sony Ericsson
