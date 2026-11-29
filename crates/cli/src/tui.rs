@@ -10,7 +10,9 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table, TableState, Tabs};
+use ratatui::widgets::{
+    Block, Borders, Cell, Clear, Gauge, Paragraph, Row, Table, TableState, Tabs,
+};
 use ratatui::{DefaultTerminal, Frame};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
@@ -159,6 +161,8 @@ struct App<'a> {
     renaming: Option<String>,
     /// The video file or folder being typed in.
     adding_video: Option<String>,
+    /// The device list being picked from (`d`), and the highlighted one.
+    picking: Option<usize>,
     /// Size of each planned track at the current conversion.
     sizes: HashMap<u64, u64>,
     planned: HashSet<u64>,
@@ -356,6 +360,7 @@ impl<'a> App<'a> {
             progress: None,
             renaming: None,
             adding_video: None,
+            picking: None,
             sizes: HashMap::new(),
             planned: HashSet::new(),
             plan_size: 0,
@@ -460,6 +465,20 @@ impl<'a> App<'a> {
     }
 
     fn key<'s>(&mut self, key: KeyEvent, scope: &'s Scope<'s, 'a>) {
+        if let Some(at) = self.picking {
+            let last = self.devices.len().saturating_sub(1);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('d') => self.picking = None,
+                KeyCode::Down | KeyCode::Char('j') => self.picking = Some((at + 1).min(last)),
+                KeyCode::Up | KeyCode::Char('k') => self.picking = Some(at.saturating_sub(1)),
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.picking = None;
+                    self.switch_device(at);
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(path) = &mut self.installing {
             match key.code {
                 KeyCode::Esc => self.installing = None,
@@ -567,7 +586,7 @@ impl<'a> App<'a> {
             }
             KeyCode::Char('c') => self.step_conversion(1),
             KeyCode::Char('C') => self.step_conversion(conversions().len() - 1),
-            KeyCode::Char('d') => self.switch_device(),
+            KeyCode::Char('d') => self.pick_device(),
             KeyCode::Char('r') => {
                 let d = &mut self.devices[self.current];
                 d.profile.remove_others = !d.profile.remove_others;
@@ -719,7 +738,7 @@ impl<'a> App<'a> {
                 self.memo_tab = 1 - self.memo_tab;
                 self.pane_table.select(Some(0));
             }
-            KeyCode::Char('d') => self.switch_device(),
+            KeyCode::Char('d') => self.pick_device(),
             KeyCode::Char('R') => self.load(true),
             KeyCode::Char('e') if self.section == Section::Memos && self.memo_tab == 0 => {
                 self.start_device_job(
@@ -868,7 +887,8 @@ impl<'a> App<'a> {
         );
     }
 
-    fn switch_device(&mut self) {
+    /// Opens the list of devices to choose from.
+    fn pick_device(&mut self) {
         if self.devices.len() < 2 {
             self.message = "Only one device is set up.".into();
             return;
@@ -877,8 +897,15 @@ impl<'a> App<'a> {
             self.message = "Wait for the conversion to finish first.".into();
             return;
         }
+        self.picking = Some(self.current);
+    }
+
+    fn switch_device(&mut self, to: usize) {
+        if to == self.current || to >= self.devices.len() {
+            return;
+        }
         self.save_all();
-        self.current = (self.current + 1) % self.devices.len();
+        self.current = to;
         self.pane = Pane::new();
         self.pane_table.select(Some(0));
         self.conversion_changed();
@@ -1302,6 +1329,53 @@ impl<'a> App<'a> {
             _ => self.draw_pane(f, list),
         }
         self.draw_footer(f, footer);
+        if let Some(at) = self.picking {
+            self.draw_picker(f, at);
+        }
+    }
+
+    /// The device list `d` opens, over the middle of the screen.
+    fn draw_picker(&self, f: &mut Frame, at: usize) {
+        let area = f.area();
+        let width = area.width.min(64);
+        let height = (self.devices.len() as u16 + 2).min(area.height);
+        let rect = Rect {
+            x: area.x + (area.width - width) / 2,
+            y: area.y + (area.height - height) / 2,
+            width,
+            height,
+        };
+        let rows = self.devices.iter().enumerate().map(|(i, d)| {
+            let state = if d.connected {
+                "connected"
+            } else {
+                "not connected"
+            };
+            let mark = if i == self.current { "•" } else { " " };
+            let row = Row::new(vec![
+                Cell::from(format!("{mark} {}", d.profile.name)),
+                Cell::from(d.profile.model.clone()),
+                Cell::from(state),
+            ]);
+            if i == at {
+                row.style(Style::new().fg(Color::Black).bg(Color::Cyan))
+            } else if d.connected {
+                row
+            } else {
+                row.style(Style::new().fg(Color::DarkGray))
+            }
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Fill(3),
+                Constraint::Fill(2),
+                Constraint::Length(13),
+            ],
+        )
+        .block(Block::default().borders(Borders::ALL).title(" Device "));
+        f.render_widget(Clear, rect);
+        f.render_widget(table, rect);
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect) {
@@ -1727,7 +1801,9 @@ impl<'a> App<'a> {
             Style::new().fg(Color::Yellow),
         ));
         f.render_widget(Paragraph::new(lines), info);
-        let help = if self.installing.is_some() {
+        let help = if self.picking.is_some() {
+            " ↑/↓ choose   enter switch to it   esc cancel"
+        } else if self.installing.is_some() {
             " type the .ipa's path (~ is your home)   enter install   esc cancel"
         } else if self.section == Section::Memos {
             " ←/→ voice memos, podcasts  e copy all to ~/Documents/betterTunes  R reload  tab next section  d device  q quit"
@@ -1989,6 +2065,41 @@ mod tests {
         press(&mut app, &[KeyCode::Esc]);
         assert_eq!(app.renaming, None);
         assert_eq!(app.profile().name, "Test iPod");
+    }
+
+    #[test]
+    fn picks_a_device_from_a_list() {
+        let lib = library();
+        let remap = Remap::default();
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        let mut second = device(None);
+        second.profile.id = "def".into();
+        second.profile.name = "Other Phone".into();
+        second.connected = false;
+        let mut app = App::new(&lib, &remap, &cancel, vec![device(None), second], tx, rx);
+        press(&mut app, &[KeyCode::Char('d')]);
+        assert_eq!(app.picking, Some(0));
+        let s = screen(&mut app, 90, 16);
+        assert!(s.contains("Test iPod") && s.contains("Other Phone"), "{s}");
+        assert!(
+            s.contains("not connected") && s.contains("enter switch to it"),
+            "{s}"
+        );
+        // Escape keeps the device.
+        press(&mut app, &[KeyCode::Down, KeyCode::Esc]);
+        assert_eq!((app.picking, app.current), (None, 0));
+        press(
+            &mut app,
+            &[
+                KeyCode::Char('d'),
+                KeyCode::Down,
+                KeyCode::Down,
+                KeyCode::Enter,
+            ],
+        );
+        assert_eq!((app.picking, app.current), (None, 1));
+        assert_eq!(app.profile().name, "Other Phone");
     }
 
     #[test]

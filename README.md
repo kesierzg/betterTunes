@@ -95,7 +95,7 @@ Anything saved from the view goes into `~/Documents/betterTunes/<device>/`.
 | `e` | copy all voice memos off |
 | `b` / `i` / `x` | back up app and data / install an .ipa / remove (press twice) |
 | `R` | read the device again |
-| `n` / `d` | rename the device / switch device |
+| `n` / `d` | rename the device / choose another device from a list |
 | `q` | quit (choices are saved) |
 
 The bar at the bottom shows the selection's size and whether it fits. A row
