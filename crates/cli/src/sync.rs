@@ -803,6 +803,9 @@ fn run_sync(
         let preview = match crate::classic::find(&profile.id) {
             Some(pod) => crate::classic::preview(&pod, lib, profile, remap),
             None => match crate::push::find(&profile.id) {
+                Some(device) if crate::iphone3::handles(&device) => {
+                    crate::iphone3::preview(&device, lib, profile, remap)
+                }
                 Some(device) => crate::phone::preview(&device, lib, profile, remap),
                 None => Err(format!("{} isn't connected", profile.name)),
             },
@@ -815,7 +818,7 @@ fn run_sync(
                 Ok(ExitCode::SUCCESS)
             }
             Err(e) => {
-                eprintln!("bt: {e} (a dry run needs a classic iPod or a device on iOS 5 or later; see `bt sync plan` otherwise)");
+                eprintln!("bt: {e} (a dry run needs a classic iPod or an iPhone or iPod touch on iPhone OS 2 or later; see `bt sync plan` otherwise)");
                 Ok(ExitCode::FAILURE)
             }
         };

@@ -9,6 +9,7 @@ pub mod clones;
 mod error;
 pub mod grappa;
 pub mod hash58;
+pub mod hash72;
 pub mod itl;
 pub mod itunesdb;
 mod model;

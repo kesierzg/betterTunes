@@ -545,12 +545,22 @@ pub fn is_signed(data: &[u8]) -> bool {
 /// Applies `u` to the database `data`, keeping every record that stays as
 /// it was. The master playlists are rebuilt over the new track list.
 pub fn update(data: &[u8], u: &Update) -> Result<Vec<u8>> {
-    let old = parse(data)?;
     if is_signed(data) {
         return Err(Error::format(
             "this iPod's database is signed, which isn't supported",
         ));
     }
+    update_any(data, u)
+}
+
+/// [`update`] for a database the caller signs afterwards (the hash72 of
+/// iPhone OS 2.x–4.x); the old signature is left for it to replace.
+pub fn update_signed(data: &[u8], u: &Update) -> Result<Vec<u8>> {
+    update_any(data, u)
+}
+
+fn update_any(data: &[u8], u: &Update) -> Result<Vec<u8>> {
+    let old = parse(data)?;
     let u32_at = |at: usize| -> Result<usize> {
         data.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
@@ -654,6 +664,48 @@ pub fn update(data: &[u8], u: &Update) -> Result<Vec<u8>> {
     }
     b.close(0);
     Ok(b.0)
+}
+
+/// Where the iTunesCDB header says its body is compressed.
+const CDB_COMPRESSED: usize = 0xa8;
+
+/// The iTunesDB inside an iTunesCDB (iPhone OS 2.x–4.x): the header as it
+/// is, then the body zlib-compressed. Lengths and the flag are set back for
+/// the uncompressed form.
+pub fn cdb_decompress(cdb: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let header = cdb
+        .get(4..8)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+        .filter(|&h| h > CDB_COMPRESSED && h <= cdb.len() && &cdb[..4] == b"mhbd")
+        .ok_or_else(|| Error::format("not an iTunesCDB"))?;
+    let mut out = cdb[..header].to_vec();
+    flate2::read::ZlibDecoder::new(&cdb[header..])
+        .read_to_end(&mut out)
+        .map_err(|e| Error::format(format!("iTunesCDB doesn't decompress: {e}")))?;
+    out[CDB_COMPRESSED] = 0;
+    let len = out.len() as u32;
+    out[8..12].copy_from_slice(&len.to_le_bytes());
+    Ok(out)
+}
+
+/// The reverse of [`cdb_decompress`]; sign the result afterwards
+/// ([`crate::hash72::sign_db`]), as the signature is over the compressed file.
+pub fn cdb_compress(db: &[u8]) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let header = db
+        .get(4..8)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+        .filter(|&h| h > CDB_COMPRESSED && h <= db.len())
+        .ok_or_else(|| Error::format("iTunesDB header too short to compress"))?;
+    let mut out = db[..header].to_vec();
+    out[CDB_COMPRESSED] = 1;
+    let mut z = flate2::write::ZlibEncoder::new(out, flate2::Compression::default());
+    z.write_all(&db[header..])?;
+    let mut out = z.finish()?;
+    let len = out.len() as u32;
+    out[8..12].copy_from_slice(&len.to_le_bytes());
+    Ok(out)
 }
 
 /// Adds plays, skips, the last played date and a new rating to an mhit, as
@@ -787,6 +839,8 @@ pub fn parse(data: &[u8]) -> Result<Database> {
         id: u64::from_le_bytes(data[0x18..0x20].try_into().unwrap()),
         ..Database::default()
     };
+    let mut podcast_lists = Vec::new();
+    let mut has_type2 = false;
     let mut at = u32_at(4)? as usize;
     while at < data.len() {
         let (header, total, kind) = (
@@ -805,18 +859,29 @@ pub fn parse(data: &[u8]) -> Result<Database> {
             let item_total = u32_at(item + 8)? as usize;
             match (kind, &data[item..item + 4]) {
                 (1, b"mhit") => db.tracks.push(parse_mhit(&data[item..item + item_total])?),
-                (2, b"mhyp") => {
+                (2 | 3, b"mhyp") => {
                     let p = parse_mhyp(&data[item..item + item_total])?;
                     if data[item + 20] == 1 {
                         db.name = p.name.clone();
                     }
-                    db.playlists.push(p);
+                    if kind == 2 {
+                        db.playlists.push(p);
+                    } else {
+                        podcast_lists.push(p);
+                    }
+                    has_type2 |= kind == 2;
                 }
                 _ => {}
             }
             item += item_total;
         }
+        has_type2 |= kind == 2;
         at += total;
+    }
+    // iTunes writes no ordinary list (type 2) for iPhone OS 3: its
+    // playlists are only in the "podcast" one (type 3).
+    if !has_type2 {
+        db.playlists = podcast_lists;
     }
     Ok(db)
 }
@@ -1106,5 +1171,74 @@ mod tests {
         assert_eq!(jump_letter("2 Steps"), u16::from(b'0'));
         assert_eq!(jump_letter("...ćpaj"), 'Ć' as u16);
         assert_eq!(jump_letter("☆ ✮"), u16::from(b'0'));
+    }
+
+    #[test]
+    fn compresses_like_an_itunescdb() {
+        let db = Database {
+            id: 9,
+            name: "Device".into(),
+            tracks: vec![DbTrack {
+                id: 100,
+                title: Some("Song".into()),
+                location: ":iTunes_Control:Music:F00:A.m4a".into(),
+                ..Default::default()
+            }],
+            playlists: Vec::new(),
+        };
+        let plain = db.to_bytes();
+        let cdb = cdb_compress(&plain).unwrap();
+        assert_eq!(cdb[0xa8], 1);
+        assert_eq!(
+            u32::from_le_bytes(cdb[8..12].try_into().unwrap()) as usize,
+            cdb.len()
+        );
+        assert!(cdb.len() < plain.len());
+        assert_eq!(cdb_decompress(&cdb).unwrap(), plain);
+    }
+
+    /// Adds a track and a playlist to an iTunesCDB iTunes wrote, as the
+    /// iPhone OS 3 sync does:
+    /// `BT_HASH72_DIR=.../iTunes_Control/iTunes cargo test -p bettertunes-core cdb_from_itunes -- --ignored`.
+    #[test]
+    #[ignore = "needs BT_HASH72_DIR"]
+    fn updates_an_itunes_cdb_from_itunes() {
+        let dir = std::path::PathBuf::from(std::env::var("BT_HASH72_DIR").unwrap());
+        let cdb = std::fs::read(dir.join("iTunesCDB")).unwrap();
+        let info = crate::hash72::extract_from_db(&cdb).unwrap();
+        let plain = cdb_decompress(&cdb).unwrap();
+        // Unchanged, it compresses back to a file the same signature covers.
+        let track = DbTrack {
+            id: next_track_id(&parse(&plain).unwrap()),
+            dbid: 0x1234_5678_9abc_def0,
+            title: Some("Song".into()),
+            location: ":iTunes_Control:Music:F00:ABCD.m4a".into(),
+            media_type: media::AUDIO,
+            ..Default::default()
+        };
+        let u = Update {
+            add: vec![track.clone()],
+            playlists: vec![DbPlaylist {
+                id: 77,
+                name: "Mix".into(),
+                tracks: vec![track.id],
+            }],
+            ..Default::default()
+        };
+        let updated = update_signed(&plain, &u).unwrap();
+        let mut out = cdb_compress(&updated).unwrap();
+        crate::hash72::sign_db(&mut out, &info).unwrap();
+        assert!(crate::hash72::extract_from_db(&out).is_some());
+        let back = parse(&cdb_decompress(&out).unwrap()).unwrap();
+        assert_eq!(back.tracks.len(), 1);
+        assert_eq!(back.tracks[0].title.as_deref(), Some("Song"));
+        assert!(back
+            .playlists
+            .iter()
+            .any(|p| p.name == "Mix" && p.tracks == [track.id]));
+        // The built-in smart playlists (mhsd 5) and the rest stay.
+        let count = |d: &[u8], tag: &[u8]| d.windows(4).filter(|w| *w == tag).count();
+        assert_eq!(count(&updated, b"mhsd"), count(&plain, b"mhsd"));
+        assert!(count(&updated, b"mhyp") > count(&plain, b"mhyp"));
     }
 }

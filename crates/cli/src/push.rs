@@ -159,10 +159,12 @@ pub fn run(
         // iOS 5 and later keep their library behind the sync service.
         return crate::phone::run(device, &version, lib, profile, remap, progress);
     }
+    if (2..=4).contains(&major) {
+        // The database is written to the device, compressed and signed.
+        return crate::iphone3::run(device, &version, lib, profile, remap, progress);
+    }
     if major != 1 {
-        return Err(format!(
-            "syncing iOS {version} isn't supported: betterTunes syncs iPhone OS 1.x and iOS 5 or later"
-        ));
+        return Err(format!("syncing iOS {version} isn't supported"));
     }
     let guid = firewire_guid(&device.udid).ok_or("device UDID isn't 40 hex digits")?;
 
@@ -184,86 +186,10 @@ pub fn run(
         }
     }
 
-    // Convert first, so the copy can't stall on the encoder.
-    let cache = profile::cache_dir().map_err(|e| e.to_string())?;
-    let (todo, _) = transcode::jobs(&plan, &cache, remap);
-    let mut not_converted = HashSet::new();
-    if !todo.is_empty() {
-        let encoders = Encoder::available();
-        if encoders.is_empty() {
-            return Err("no AAC encoder found; install ffmpeg".into());
-        }
-        let failures = Mutex::new(Vec::new());
-        transcode::run(
-            &todo,
-            &encoders,
-            transcode::default_threads(),
-            |done, job, result| {
-                if let Err(e) = result {
-                    failures.lock().unwrap().push((job.track.persistent_id, e));
-                }
-                progress(Event::Converting {
-                    done,
-                    total: todo.len(),
-                });
-                true
-            },
-        );
-        for (id, e) in failures.into_inner().unwrap() {
-            not_converted.insert(id);
-            report.failed.push(e);
-        }
-    }
     // iPhone OS 1.x devices all play 640x480 Baseline.
     let target = transcode::VideoTarget::SD;
-    for (id, e) in prepare_videos(&plan, &cache, remap, target, |done, total| {
-        progress(Event::PreparingVideo { done, total })
-    }) {
-        not_converted.insert(id);
-        report.failed.push(e);
-    }
-
-    // What goes where.
-    struct Copy<'a> {
-        track: &'a Track,
-        source: PathBuf,
-        dest: String,
-        size: u64,
-        kbps: Option<u32>,
-    }
-    let mut copies = Vec::new();
-    for item in &plan.items {
-        let t = item.track;
-        if not_converted.contains(&t.persistent_id) {
-            continue;
-        }
-        let (source, kbps) = match item.action {
-            Action::Convert { kbps } => (transcode::cached_path(&cache, t, kbps), Some(kbps)),
-            Action::Copy => (remap.apply(t.location.as_ref().unwrap()), None),
-            Action::Video => (transcode::video_path(&cache, t, target), None),
-        };
-        let Ok(meta) = std::fs::metadata(&source) else {
-            report.failed.push(format!("{}: file not found", name(t)));
-            continue;
-        };
-        let ext = source
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("m4a")
-            .to_ascii_lowercase();
-        let dest = format!(
-            "{MUSIC}/F{:02}/{:016X}.{ext}",
-            t.persistent_id % FOLDERS,
-            t.persistent_id
-        );
-        copies.push(Copy {
-            track: t,
-            source,
-            dest,
-            size: meta.len(),
-            kbps,
-        });
-    }
+    let copies = prepare_copies(&plan, remap, target, &mut report, progress)?;
+    let cache = profile::cache_dir().map_err(|e| e.to_string())?;
 
     // Covers are prepared before the device is touched: this can take a
     // while the first time, and the device drops connections left idle.
@@ -454,6 +380,99 @@ pub fn run(
     Ok(report)
 }
 
+/// A song or video to put on the device: its file here (converted if it
+/// had to be) and its path there.
+pub(crate) struct Copy<'a> {
+    pub track: &'a Track,
+    pub source: PathBuf,
+    pub dest: String,
+    pub size: u64,
+    pub kbps: Option<u32>,
+}
+
+/// Converts what the plan needs converted (songs to AAC, videos to
+/// `target`) and works out where each file goes on the device. Failures go
+/// into the report; those songs are left out.
+pub(crate) fn prepare_copies<'a>(
+    plan: &sync::Plan<'a>,
+    remap: &Remap,
+    target: transcode::VideoTarget,
+    report: &mut Report,
+    progress: &(dyn Fn(Event) + Sync),
+) -> Result<Vec<Copy<'a>>, String> {
+    // Convert first, so the copy can't stall on the encoder.
+    let cache = profile::cache_dir().map_err(|e| e.to_string())?;
+    let (todo, _) = transcode::jobs(plan, &cache, remap);
+    let mut not_converted = HashSet::new();
+    if !todo.is_empty() {
+        let encoders = Encoder::available();
+        if encoders.is_empty() {
+            return Err("no AAC encoder found; install ffmpeg".into());
+        }
+        let failures = Mutex::new(Vec::new());
+        transcode::run(
+            &todo,
+            &encoders,
+            transcode::default_threads(),
+            |done, job, result| {
+                if let Err(e) = result {
+                    failures.lock().unwrap().push((job.track.persistent_id, e));
+                }
+                progress(Event::Converting {
+                    done,
+                    total: todo.len(),
+                });
+                true
+            },
+        );
+        for (id, e) in failures.into_inner().unwrap() {
+            not_converted.insert(id);
+            report.failed.push(e);
+        }
+    }
+    for (id, e) in prepare_videos(plan, &cache, remap, target, |done, total| {
+        progress(Event::PreparingVideo { done, total })
+    }) {
+        not_converted.insert(id);
+        report.failed.push(e);
+    }
+
+    let mut copies = Vec::new();
+    for item in &plan.items {
+        let t = item.track;
+        if not_converted.contains(&t.persistent_id) {
+            continue;
+        }
+        let (source, kbps) = match item.action {
+            Action::Convert { kbps } => (transcode::cached_path(&cache, t, kbps), Some(kbps)),
+            Action::Copy => (remap.apply(t.location.as_ref().unwrap()), None),
+            Action::Video => (transcode::video_path(&cache, t, target), None),
+        };
+        let Ok(meta) = std::fs::metadata(&source) else {
+            report.failed.push(format!("{}: file not found", name(t)));
+            continue;
+        };
+        let ext = source
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("m4a")
+            .to_ascii_lowercase();
+        let dest = format!(
+            "{MUSIC}/F{:02}/{:016X}.{ext}",
+            t.persistent_id % FOLDERS,
+            t.persistent_id
+        );
+        copies.push(Copy {
+            track: t,
+            source,
+            dest,
+            size: meta.len(),
+            kbps,
+        });
+    }
+    Ok(copies)
+}
+
 /// The cover art formats a device lists under "AlbumArt": format IDs, each
 /// followed by its description. Only 16-bit RGB555 ("L555") is supported,
 /// and formats tied to another one (video, chapters) are left out, as iTunes
@@ -611,7 +630,7 @@ fn write_artwork(
 /// until the device restarts; after 5 seconds the sync goes ahead without
 /// it (returning `None`), and the device then needs a restart to show the
 /// new music.
-fn begin(device: &Device, afc: &mut Afc) -> bettertunes_device::Result<Option<u64>> {
+pub(crate) fn begin(device: &Device, afc: &mut Afc) -> bettertunes_device::Result<Option<u64>> {
     notify::post(device, notify::SYNC_WILL_START)?;
     let handle = afc.open_rw(LOCK_FILE)?;
     notify::post(device, notify::SYNC_LOCK_REQUEST)?;
@@ -632,7 +651,11 @@ fn begin(device: &Device, afc: &mut Afc) -> bettertunes_device::Result<Option<u6
     }
 }
 
-fn end(device: &Device, afc: &mut Afc, lock: Option<u64>) -> bettertunes_device::Result<()> {
+pub(crate) fn end(
+    device: &Device,
+    afc: &mut Afc,
+    lock: Option<u64>,
+) -> bettertunes_device::Result<()> {
     if let Some(lock) = lock {
         afc.lock(lock, false)?;
         afc.close(lock)?;

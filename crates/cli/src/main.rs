@@ -10,6 +10,8 @@ use std::process::ExitCode;
 mod apps;
 mod classic;
 mod device;
+mod iphone3;
+mod itlp;
 mod media;
 mod navidrome;
 mod phone;

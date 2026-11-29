@@ -22,6 +22,7 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | | Works | Tested on |
 |---|---|---|
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes | iPhone OS 1.1.2 |
+| **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos and playlists; optional removal of what isn't chosen. No covers yet. The device must have been synced by iTunes once | iPhone OS 3.1.3: the phone takes the database in; playback not checked yet |
 | **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; optional removal of what isn't chosen; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video | Database copies only, not a real iPod yet |
 | **Photos** (iOS 5+) | Camera Roll off the device; photos into the Camera Roll; synced albums into the Camera Roll | iOS 6.1.3 |
@@ -31,10 +32,7 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | **Device info** | Model, firmware, serial, IMEI, storage, battery health and cycles, jailbreak | |
 
 Not done yet:
-- Music sync for iPhone OS 2.x–4.x (iPhone 3G, iPod touch 2G and 3G on their
-  later firmware). These versions are recognised, and device info works, but
-  they use a database format and signature (hash72) of their own. Support is
-  being worked on.
+- Covers, and play counts back to the library, for iPhone OS 2.x–4.x.
 - Books, podcasts and whole-device backups.
 - iPod classic and later nanos (signed databases).
 - Voice memos in the library go onto a device as songs, not into Voice Memos.
@@ -241,6 +239,25 @@ The protocol and its signature come from the
 [rustunes](https://github.com/fbiba/rustunes) project. Before a first sync on
 a new iOS version, try `bt sync run --dry-run`, then a small playlist.
 
+### iPhones and iPod touches on iPhone OS 2.x–4.x
+
+These have no sync service: like the first iPod touch, the computer writes
+the music database to the device. But the database is in a newer form:
+
+- **`iTunesCDB`:** an iTunesDB whose body is zlib-compressed, signed with
+  "hash72". betterTunes updates the device's own copy in place, so its
+  header and built-in smart playlists stay.
+- **`iTunes Library.itlp`** (3.x and later): SQLite databases, which the
+  music player reads. They're made the way iTunes makes them: in iTunes'
+  layout, then put through SQL the device hands out
+  (`SQLMusicLibraryPostProcessCommands`). On first opening them, the device
+  upgrades them to its own layout.
+
+hash72 is AES over the file's SHA-1, with a key and IV that differ per
+device. The IV can't be worked out from the device's identifiers, but it can
+be recovered from any file iTunes signed for it. So a device has to be synced
+by iTunes once (an empty sync will do) before betterTunes can sync it.
+
 ### Classic iPods
 
 A classic iPod is a disk. Mount it (turn on disk use in iTunes once) and
@@ -346,7 +363,7 @@ USB is used when a device is on both.
 
 Next:
 
-1. Music sync for iPhone OS 2.x–4.x
+1. iPhone OS 2.x–4.x: playback checked on a device, covers, play counts back
 2. Photos synced automatically when a device is plugged in
 3. First runs on iOS 8 and 9 and on a real classic iPod
 4. iPod classic and later nanos (signed databases)
@@ -365,7 +382,8 @@ phones).
 - `crates/core` holds the library and sync logic:
   - library readers: `itl.rs`, `musicdb.rs`, `chunks.rs`, `subsonic.rs`
   - selection and planning: `sync.rs`
-  - the iPod database and its signature: `itunesdb.rs`, `hash58.rs`
+  - the iPod database and its signatures: `itunesdb.rs`, `hash58.rs`,
+    `hash72.rs`
   - cover art: `artwork.rs`
   - iPhone sync operations and their signature: `atc.rs`, `grappa.rs`
   - conversion, device profiles, and play counts: `pull.rs`
@@ -380,7 +398,8 @@ phones).
   - the relay: `relay.rs`
 - `crates/cli` is the `bt` command:
   - the full-screen view: `tui.rs`
-  - sync for the iPod touch 1G (`push.rs`), iOS 5+ (`phone.rs`) and classic
+  - sync for the iPod touch 1G (`push.rs`), iPhone OS 2.x–4.x (`iphone3.rs`,
+    with its SQLite databases in `itlp.rs`), iOS 5+ (`phone.rs`) and classic
     iPods (`classic.rs`)
   - photos and voice memos (`media.rs`) and apps (`apps.rs`)
 
@@ -403,7 +422,8 @@ reads it.
 
 ## Credits
 
-The iPod database layout, the hash58 signature and the sync handshake follow
+The iPod database layout, the hash58 and hash72 signatures, the iPhone OS 3
+SQLite layout and the sync handshake follow
 [libgpod](https://github.com/gtkpod/libgpod). The iOS 5+ sync protocol and its
 signature follow [rustunes](https://github.com/fbiba/rustunes).
 
@@ -415,5 +435,6 @@ copies, as long as what you distribute (changed or not) stays under the same
 licence, with its source code available.
 
 `crates/core/src/hash58.rs` contains tables and an algorithm from libgpod
-under its BSD licence, and the iPhone sync code follows rustunes (MIT). See
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+under its BSD licence; hash72 and the iPhone OS 3 database layout come from
+libgpod too (WTFPL and LGPL 2.1); and the iPhone sync code follows rustunes
+(MIT). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
