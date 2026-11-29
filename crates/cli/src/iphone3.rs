@@ -225,6 +225,65 @@ fn match_tracks<'d>(
     (on_device, spare)
 }
 
+/// The device's play counters, by the library's persistent ID: songs the
+/// device has as another library's copy count for the matching library
+/// song. For `bt pull`; needs the SQLite databases of iPhone OS 3 and later.
+pub fn play_stats(afc: &mut Afc, lib: &Library) -> Result<HashMap<u64, PhoneStats>, String> {
+    let fail = |e: bettertunes_device::Error| e.to_string();
+    let dynamic = format!("{ITLP}/Dynamic.itdb");
+    if afc.file_info(&dynamic).map_err(fail)?.is_none() {
+        return Err(
+            "this device keeps no play counts betterTunes can read yet (iPhone OS 2.x)".into(),
+        );
+    }
+    let work = std::env::temp_dir().join(format!("bettertunes-stats-{}", std::process::id()));
+    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+    let result = (|| -> Result<HashMap<u64, PhoneStats>, String> {
+        std::fs::write(
+            work.join("Dynamic.itdb"),
+            afc.read_file(&dynamic).map_err(fail)?,
+        )
+        .map_err(|e| e.to_string())?;
+        let stats = device_stats(&work);
+        // What each device track is, to recognise other libraries' copies.
+        let old = match afc.file_info(CDB).map_err(fail)? {
+            Some(_) => itunesdb::cdb_decompress(&afc.read_file(CDB).map_err(fail)?)
+                .and_then(|plain| itunesdb::parse(&plain))
+                .map_err(|e| e.to_string())?,
+            None => itunesdb::Database::default(),
+        };
+        let mut by_key: HashMap<(String, String, String), Vec<&bettertunes_core::Track>> =
+            HashMap::new();
+        for t in &lib.tracks {
+            let k = SongKey::of(t);
+            by_key
+                .entry((k.title, k.artist, k.album))
+                .or_default()
+                .push(t);
+        }
+        let mut out = HashMap::new();
+        for (dbid, s) in stats {
+            if lib.track(dbid).is_some() {
+                out.insert(dbid, s);
+                continue;
+            }
+            let Some(d) = old.tracks.iter().find(|t| t.dbid == dbid) else {
+                continue;
+            };
+            let key = key_of(d);
+            let found = by_key
+                .get(&(key.title.clone(), key.artist.clone(), key.album.clone()))
+                .and_then(|ts| ts.iter().find(|t| key.matches(&SongKey::of(t))));
+            if let Some(t) = found {
+                out.entry(t.persistent_id).or_insert(s);
+            }
+        }
+        Ok(out)
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
 fn key_of(t: &itunesdb::DbTrack) -> SongKey {
     SongKey::new(
         t.title.as_deref(),

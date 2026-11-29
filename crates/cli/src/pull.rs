@@ -55,9 +55,22 @@ pub fn gather(device: &Device, profile: &Profile, lib: &Library) -> Result<Pulle
     let mut pending = Pending::load(&profile.id).map_err(|e| e.to_string())?;
     let mut device_playlists = Vec::new();
     let plays_recorded;
+    let major: u32 = version
+        .split('.')
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     if version.starts_with("1.") {
         plays_recorded = save_device_changes(&mut afc, &profile.id, lib)?;
         pending = Pending::load(&profile.id).map_err(|e| e.to_string())?;
+    } else if (2..=4).contains(&major) {
+        // iPhone OS 2.x–4.x: the counters in the SQLite databases. They
+        // start afresh at the next sync; until then betterTunes remembers
+        // what it read, so pulling again doesn't count plays twice.
+        let stats = crate::iphone3::play_stats(&mut afc, lib)?;
+        let before = pending.stats.clone();
+        pending.record_phone(lib, &stats);
+        plays_recorded = pending.stats.iter().filter(|s| !before.contains(s)).count();
     } else {
         let (playlists, phone) = crate::phone::with_database(&mut afc, |db| {
             let playlists = read_playlists(db).map_err(|e| e.to_string())?;
