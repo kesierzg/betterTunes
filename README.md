@@ -232,6 +232,14 @@ Some details:
 - **Long uploads.** Files are staged before the session starts, because the
   device gives up on a quiet session. Files that an interrupted sync missed
   are sent next time.
+- **Devices iTunes manages itself.** If "Manually manage music" is off for
+  the device in iTunes (it reports `ManualSync = false`), betterTunes refuses
+  to sync it, before changing anything. Syncing such an iPod touch on iOS
+  8.4.1 made it erase all its music. Turn on "Manually manage music" in
+  iTunes (or Finder) and sync there once first.
+- **A copy of the database first.** Before each sync, the device's music
+  database is copied into betterTunes' backups (the last ten are kept), so
+  what was on it can be seen whatever happens.
 - **Library identity.** betterTunes keeps the identity of the library that
   last synced the device, so the songs already there stay. Turn off syncing
   for the device in iTunes afterwards. Otherwise iTunes sees the device has
