@@ -309,23 +309,43 @@ pub fn find_devices(mut warn: impl FnMut(Error)) -> Vec<Device> {
             Err(e) => warn(Error::Refused(format!("USB device {serial}: {e}"))),
         }
     }
-    // Devices on Wi-Fi that no usbmuxd here serves, if betterTunes knows
-    // any it hasn't found yet.
+    // Devices on Wi-Fi that betterTunes set up, reached directly: those no
+    // usbmuxd here serves, and those the system's usbmuxd only has over the
+    // network. Through usbmuxd's network link an iPhone 4S on iOS 6.1.3
+    // drops every service connection during TLS, while the direct link
+    // works.
     let known = wifi::known();
-    let missing = known
-        .values()
-        .any(|udid| !devices.iter().any(|d| plain(&d.udid) == plain(udid)));
+    let wants_direct = |d: &Device| d.connection() == "Network";
+    let missing = known.values().any(|udid| {
+        devices
+            .iter()
+            .find(|d| plain(&d.udid) == plain(udid))
+            .is_none_or(wants_direct)
+    });
     if missing {
         let wait = std::env::var("BT_WIFI_WAIT_MS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1500);
         for (udid, ip) in wifi::discover(std::time::Duration::from_millis(wait)) {
-            if !devices.iter().any(|d| plain(&d.udid) == plain(&udid)) {
-                devices.push(Device {
-                    udid,
-                    link: Link::Wifi(ip, Default::default()),
-                });
+            let direct = Device {
+                udid: udid.clone(),
+                link: Link::Wifi(ip, Default::default()),
+            };
+            match devices.iter().position(|d| plain(&d.udid) == plain(&udid)) {
+                None => devices.push(direct),
+                Some(i)
+                    if wants_direct(&devices[i])
+                        && pair::Store::open()
+                            .and_then(|s| s.get(&udid))
+                            .is_ok_and(|r| r.is_some()) =>
+                {
+                    devices[i] = Device {
+                        udid: devices[i].udid.clone(),
+                        ..direct
+                    };
+                }
+                Some(_) => {}
             }
         }
     }

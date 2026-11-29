@@ -65,12 +65,81 @@ pub struct PhoneLibrary {
     /// Synced tracks whose file never arrived (an interrupted sync): sent
     /// again.
     pub incomplete: HashSet<u64>,
+    /// What each synced track is, for recognising songs another library put
+    /// there: title, artist, album, length.
+    pub songs: HashMap<u64, SongKey>,
+}
+
+/// What a song is, to tell copies of it apart from other songs: its name,
+/// artist and album as compared (case and spacing don't count), and its
+/// length.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SongKey {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub length_ms: Option<u32>,
+}
+
+impl SongKey {
+    pub fn new(
+        title: Option<&str>,
+        artist: Option<&str>,
+        album: Option<&str>,
+        length_ms: Option<u32>,
+    ) -> SongKey {
+        let norm = |s: Option<&str>| {
+            s.unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        SongKey {
+            title: norm(title),
+            artist: norm(artist),
+            album: norm(album),
+            length_ms,
+        }
+    }
+
+    fn of(t: &Track) -> SongKey {
+        SongKey::new(
+            t.title.as_deref(),
+            t.artist.as_deref(),
+            t.album.as_deref(),
+            t.duration_ms,
+        )
+    }
+
+    /// The same song: same names, and lengths within two seconds when both
+    /// are known. A song without a title matches nothing.
+    fn matches(&self, other: &SongKey) -> bool {
+        !self.title.is_empty()
+            && (
+                self.title.as_str(),
+                self.artist.as_str(),
+                self.album.as_str(),
+            ) == (
+                other.title.as_str(),
+                other.artist.as_str(),
+                other.album.as_str(),
+            )
+            && match (self.length_ms, other.length_ms) {
+                (Some(a), Some(b)) => a.abs_diff(b) <= 2000,
+                _ => true,
+            }
+    }
 }
 
 /// The changes a sync will make.
 #[derive(Debug, Default)]
 pub struct Changes<'a> {
     pub inserts: Vec<&'a Track>,
+    /// Chosen songs the phone already has as a copy another library (iTunes)
+    /// put there: library persistent ID → the phone's sync ID. That copy is
+    /// used instead of sending the song again.
+    pub matched: HashMap<u64, u64>,
     /// Playlist ID, name, members, and whether it exists already.
     pub playlists: Vec<(u64, String, Vec<u64>, bool)>,
     /// Synced songs on the phone that aren't in the selection: removed with
@@ -93,15 +162,49 @@ impl Changes<'_> {
 /// Compares the plan with the phone. With `remove`, synced songs and
 /// playlists outside the plan are to be removed.
 pub fn changes<'a>(plan: &sync::Plan<'a>, phone: &PhoneLibrary, remove: bool) -> Changes<'a> {
+    let missing = |t: &Track| {
+        !phone.tracks.contains(&t.persistent_id) || phone.incomplete.contains(&t.persistent_id)
+    };
+    // Songs another library put on the phone stand in for chosen songs
+    // they're copies of; each copy stands in for one song at most, and never
+    // for one that's chosen itself.
+    let chosen_ids: HashSet<u64> = plan.items.iter().map(|i| i.track.persistent_id).collect();
+    let mut by_key: HashMap<(String, String, String), Vec<u64>> = HashMap::new();
+    for (&id, key) in &phone.songs {
+        if !chosen_ids.contains(&id) && !phone.incomplete.contains(&id) {
+            by_key
+                .entry((key.title.clone(), key.artist.clone(), key.album.clone()))
+                .or_default()
+                .push(id);
+        }
+    }
+    for ids in by_key.values_mut() {
+        ids.sort_unstable();
+    }
+    let mut matched: HashMap<u64, u64> = HashMap::new();
+    for t in plan.items.iter().map(|i| i.track).filter(|t| missing(t)) {
+        let key = SongKey::of(t);
+        let Some(ids) = by_key.get_mut(&(key.title.clone(), key.artist.clone(), key.album.clone()))
+        else {
+            continue;
+        };
+        if let Some(pos) = ids.iter().position(|id| phone.songs[id].matches(&key)) {
+            matched.insert(t.persistent_id, ids.remove(pos));
+        }
+    }
     let inserts: Vec<&Track> = plan
         .items
         .iter()
         .map(|i| i.track)
-        .filter(|t| {
-            !phone.tracks.contains(&t.persistent_id) || phone.incomplete.contains(&t.persistent_id)
-        })
+        .filter(|t| missing(t) && !matched.contains_key(&t.persistent_id))
         .collect();
-    let planned: HashSet<u64> = plan.items.iter().map(|i| i.track.persistent_id).collect();
+    // What's chosen, by the ID it has on the phone.
+    let on_phone = |id: u64| matched.get(&id).copied().unwrap_or(id);
+    let planned: HashSet<u64> = plan
+        .items
+        .iter()
+        .map(|i| on_phone(i.track.persistent_id))
+        .collect();
     let removals: Vec<u64> = if remove {
         let mut r: Vec<u64> = phone
             .tracks
@@ -122,11 +225,29 @@ pub fn changes<'a>(plan: &sync::Plan<'a>, phone: &PhoneLibrary, remove: bool) ->
         .chain(inserts.iter().map(|t| t.persistent_id))
         .collect();
     let mut playlists = Vec::new();
+    let mut chosen: HashSet<u64> = HashSet::new();
     for (p, ids) in &plan.playlists {
-        let Some(id) = p.persistent_id else { continue };
+        let Some(mut id) = p.persistent_id else {
+            continue;
+        };
+        // Another library's playlist of the same name stands in for it, as
+        // its songs do.
+        if !phone.playlists.contains_key(&id) {
+            let mut same: Vec<u64> = phone
+                .playlists
+                .iter()
+                .filter(|(other, (name, _))| *name == p.name && !chosen.contains(*other))
+                .map(|(other, _)| *other)
+                .collect();
+            same.sort_unstable();
+            if let Some(&other) = same.first() {
+                id = other;
+            }
+        }
+        chosen.insert(id);
         let members: Vec<u64> = ids
             .iter()
-            .copied()
+            .map(|&t| on_phone(t))
             .filter(|t| present.contains(t))
             .collect();
         match phone.playlists.get(&id) {
@@ -142,11 +263,6 @@ pub fn changes<'a>(plan: &sync::Plan<'a>, phone: &PhoneLibrary, remove: bool) ->
             existing => playlists.push((id, p.name.clone(), members, existing.is_some())),
         }
     }
-    let chosen: HashSet<u64> = plan
-        .playlists
-        .iter()
-        .filter_map(|(p, _)| p.persistent_id)
-        .collect();
     let mut playlist_removals: Vec<(u64, String)> = if remove {
         phone
             .playlists
@@ -160,11 +276,24 @@ pub fn changes<'a>(plan: &sync::Plan<'a>, phone: &PhoneLibrary, remove: bool) ->
     playlist_removals.sort();
     Changes {
         inserts,
+        matched,
         playlists,
         extra_on_phone: phone.tracks.iter().filter(|t| !planned.contains(t)).count(),
         removals,
         playlist_removals,
     }
+}
+
+/// The phone's play statistics by library persistent ID: songs it has as
+/// another library's copy are filed under the library's song.
+fn library_stats(phone: &PhoneLibrary, matched: &HashMap<u64, u64>) -> HashMap<u64, PhoneStats> {
+    let mut stats = phone.stats.clone();
+    for (&library, &copy) in matched {
+        if let Some(s) = stats.remove(&copy) {
+            stats.insert(library, s);
+        }
+    }
+    stats
 }
 
 /// The identity of the library that last synced the phone, from its
@@ -415,8 +544,43 @@ pub fn read_library(db: &Path) -> rusqlite::Result<PhoneLibrary> {
     } else {
         HashSet::new()
     };
+    // Each synced song's title, artist, album and length (iOS 5 to 10 keep
+    // them in the same tables); without them nothing is matched.
+    let songs = if has(&conn, "item_extra", Some("total_time_ms"))
+        && has(&conn, "item_artist", Some("item_artist"))
+        && has(&conn, "album", Some("album"))
+    {
+        let sql = format!(
+            "SELECT s.{sync_id}, e.title, ia.item_artist, al.album, e.total_time_ms
+             FROM {sync_table} s JOIN item i ON i.item_pid = s.{sync_join}
+             JOIN item_extra e ON e.item_pid = i.item_pid
+             LEFT JOIN item_artist ia ON ia.item_artist_pid = i.item_artist_pid
+             LEFT JOIN album al ON al.album_pid = i.album_pid
+             WHERE s.{sync_id} != 0"
+        );
+        let read = || -> rusqlite::Result<HashMap<u64, SongKey>> {
+            let mut q = conn.prepare(&sql)?;
+            let rows = q.query_map([], |r| {
+                let ms: Option<f64> = r.get(4)?;
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    SongKey::new(
+                        r.get::<_, Option<String>>(1)?.as_deref(),
+                        r.get::<_, Option<String>>(2)?.as_deref(),
+                        r.get::<_, Option<String>>(3)?.as_deref(),
+                        ms.filter(|ms| *ms > 0.0).map(|ms| ms as u32),
+                    ),
+                ))
+            })?;
+            rows.collect()
+        };
+        read().unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
     Ok(PhoneLibrary {
         incomplete,
+        songs,
         db_pid,
         primary_container_pid,
         anchor: anchor.trim().parse().unwrap_or(0),
@@ -494,6 +658,13 @@ pub fn describe(c: &Changes) -> Vec<String> {
         for t in &videos {
             lines.push(format!("    + {}", crate::sync::video_name(t)));
         }
+    }
+    if !c.matched.is_empty() {
+        lines.push(format!(
+            "{} chosen songs are on the device already, put there by another library; \
+             those copies are used",
+            c.matched.len()
+        ));
     }
     for (_, name, members, exists) in &c.playlists {
         let verb = if *exists { "Update" } else { "Create" };
@@ -604,10 +775,6 @@ pub fn run(
     };
     let library_id = identity(&prefs)?;
     let phone = phone_library(&mut afc)?;
-    // Keep what the phone counted before the session resets it.
-    let mut pending = Pending::load(&profile.id).map_err(|e| e.to_string())?;
-    pending.record_phone(lib, &phone.stats);
-    pending.save(&profile.id).map_err(|e| e.to_string())?;
 
     progress(Event::Step("Checking song files"));
     let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, true);
@@ -619,6 +786,11 @@ pub fn run(
         }
     }
     let changes = changes(&plan, &phone, profile.remove_others);
+    // Keep what the phone counted before the session resets it; plays of a
+    // copy another library put there count for the library's song.
+    let mut pending = Pending::load(&profile.id).map_err(|e| e.to_string())?;
+    pending.record_phone(lib, &library_stats(&phone, &changes.matched));
+    pending.save(&profile.id).map_err(|e| e.to_string())?;
     report.kept = plan.items.len() - changes.inserts.len();
     if changes.extra_on_phone > 0 && !profile.remove_others {
         report.warnings.push(format!(
@@ -1165,6 +1337,73 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn uses_copies_another_library_put_on_the_phone() {
+        // The phone has two songs and a playlist iTunes put there, under
+        // iTunes' IDs (900, 901, 950).
+        let key = |t: &str, ms| SongKey::new(Some(t), Some("The  Band"), Some("Album"), Some(ms));
+        let phone = PhoneLibrary {
+            tracks: HashSet::from([900, 901]),
+            songs: HashMap::from([
+                (900, key("Song One", 200_000)),
+                (901, key("Song Two", 100_000)),
+            ]),
+            playlists: HashMap::from([(950, ("mix".to_string(), vec![900]))]),
+            stats: HashMap::from([(
+                900,
+                PhoneStats {
+                    plays_recent: 4,
+                    ..PhoneStats::default()
+                },
+            )]),
+            ..PhoneLibrary::default()
+        };
+        let track = |id: u64, title: &str, ms: u32| Track {
+            persistent_id: id,
+            title: Some(title.into()),
+            artist: Some("the band".into()),
+            album: Some("ALBUM".into()),
+            location: Some(PathBuf::from(format!("/m/{id}.m4a"))),
+            duration_ms: Some(ms),
+            ..Track::default()
+        };
+        let lib = Library {
+            // 1 is iTunes' "Song One" (a second off); 2 has the name of
+            // "Song Two" but is another length; 3 is new.
+            tracks: vec![
+                track(1, "Song One", 201_000),
+                track(2, "Song Two", 180_000),
+                track(3, "Three", 1000),
+            ],
+            playlists: vec![Playlist {
+                persistent_id: Some(5),
+                name: "mix".into(),
+                track_ids: vec![1, 3],
+                ..Playlist::default()
+            }],
+        };
+        let selection = Selection {
+            everything: true,
+            playlists: vec![PlaylistRef::new(&lib.playlists[0])],
+            ..Selection::default()
+        };
+        let plan = sync::plan(&lib, &selection, Conversion::Off, &Remap::default(), false);
+        let c = changes(&plan, &phone, true);
+        assert_eq!(c.matched, HashMap::from([(1, 900)]));
+        let mut sent: Vec<u64> = c.inserts.iter().map(|t| t.persistent_id).collect();
+        sent.sort_unstable();
+        assert_eq!(sent, [2, 3]);
+        // iTunes' playlist of the same name is updated, with its copy of
+        // song 1; its "Song Two" isn't chosen (2 isn't it) and goes.
+        assert_eq!(c.playlists, [(950, "mix".to_string(), vec![900, 3], true)]);
+        assert_eq!(c.removals, [901]);
+        assert!(c.playlist_removals.is_empty());
+        // Plays of the copy count for the library's song.
+        let stats = library_stats(&phone, &c.matched);
+        assert_eq!(stats[&1].plays_recent, 4);
+        assert!(!stats.contains_key(&900));
     }
 
     #[test]
