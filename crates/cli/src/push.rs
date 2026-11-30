@@ -588,6 +588,77 @@ pub(crate) fn cover_art(
     artwork::build(formats, &images, &pixels)
 }
 
+/// An ArtworkDB and its ithmb files (name, contents).
+pub(crate) type ArtworkFiles = (Vec<u8>, Vec<(String, Vec<u8>)>);
+
+/// Covers for `tracks` added to the ArtworkDB `old` (or a new one), in
+/// ithmb files numbered after the highest of `names` (the Artwork folder's
+/// files), so what's there stays. Links the tracks to their images; returns
+/// the new ArtworkDB and the files to write, or `None` with no covers.
+/// `flag`: 1 on iPhone OS devices, 2 on iPods.
+pub(crate) fn added_covers(
+    formats: &[Format],
+    cache: &artwork::Cache,
+    tracks: &mut [DbTrack],
+    covers: &HashMap<u64, artwork::Cover>,
+    old: Option<&[u8]>,
+    names: &[String],
+    flag: u8,
+) -> Result<Option<ArtworkFiles>, String> {
+    let first_id = old.and_then(artwork::next_image_id).unwrap_or(100).max(100);
+    let file_index = names
+        .iter()
+        .filter_map(|n| {
+            n.strip_suffix(".ithmb")?
+                .rsplit('_')
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .max()
+        .map_or(1, |n| n + 1);
+    let mut distinct: Vec<(&artwork::Cover, u64)> = Vec::new();
+    let mut index_of: HashMap<&str, usize> = HashMap::new();
+    let mut image_of = vec![None; tracks.len()];
+    for (i, t) in tracks.iter().enumerate() {
+        if let Some(cover) = covers.get(&t.dbid) {
+            let index = *index_of.entry(&cover.fingerprint).or_insert_with(|| {
+                distinct.push((cover, t.dbid));
+                distinct.len() - 1
+            });
+            image_of[i] = Some(index);
+        }
+    }
+    let rendered = par_map(&distinct, |(cover, _)| cache.rendered(&cover.fingerprint));
+    let mut images = Vec::new();
+    let mut pixels = Vec::new();
+    let mut id_of = vec![None; distinct.len()];
+    for (index, (r, (cover, song))) in rendered.into_iter().zip(&distinct).enumerate() {
+        if let Some(r) = r {
+            let id = first_id + images.len() as u32;
+            id_of[index] = Some((id, cover.source_size));
+            images.push(artwork::Image {
+                id,
+                song: *song,
+                source_size: cover.source_size,
+            });
+            pixels.push(r);
+        }
+    }
+    for (t, image) in tracks.iter_mut().zip(image_of) {
+        t.artwork = image.and_then(|i| id_of[i]);
+    }
+    if images.is_empty() {
+        return Ok(None);
+    }
+    let (new_db, files) = artwork::build_with(formats, &images, &pixels, file_index, flag);
+    let db = match old {
+        Some(old) => artwork::append(old, &new_db).map_err(|e| e.to_string())?,
+        None => new_db,
+    };
+    Ok(Some((db, files)))
+}
+
 /// Uploads the artwork files, skipping those the device already has: same
 /// fingerprint as last sent (remembered per device) and same size there.
 pub(crate) fn write_artwork(

@@ -19,8 +19,8 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | | Works | Tested on |
 |---|---|---|
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes | iPhone OS 1.1.2 |
-| **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; optional removal of what isn't chosen; play counts back with `bt pull`. The device must have been synced by iTunes once | iPhone OS 3.1.3: the phone takes the databases and covers in; playback not checked yet |
-| **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; optional removal of what isn't chosen; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 10.3.3 |
+| **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; unticked songs and playlists removed; play counts back with `bt pull`. The device must have been synced by iTunes once | iPhone OS 3.1.3: songs play with their covers |
+| **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; unticked songs and playlists removed; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video | Database copies only, not a real iPod yet |
 | **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 6.1.3 |
 | **Voice memos** (iOS 5+) | Copy off, add, delete | iOS 6.1.3 |
@@ -89,7 +89,7 @@ Anything saved from the view goes into `~/Documents/betterTunes/<device>/`.
 | enter | sync |
 | `/` | search |
 | `c` / `C` | conversion: off, or AAC 128 to 320 kbps |
-| `r` | remove what isn't chosen when syncing (on/off) |
+| `r` | also remove what other libraries put on the device (on/off) |
 | `p` / `P` | convert now / bring device changes back |
 | `v` / `t` | add a video file or folder / set what a folder's videos are |
 | `e` | copy all voice memos off |
@@ -119,7 +119,7 @@ bt pair                            # pair a device only betterTunes can reach
 bt sync select                     # choose, interactively
 bt sync select -p "Road trip" --artist "Some Artist" --genre Trance
 bt sync convert 256                # off, 128, 160, 192, 224, 256 or 320
-bt sync remove-others on           # also remove what isn't chosen (off by default)
+bt sync remove-others on           # also remove other libraries' songs (off by default)
 bt sync videos add [--as tv] ~/Movies/TV
 bt sync plan [--tracks]            # what would go on, and whether it fits
 bt sync run [--dry-run]
@@ -224,7 +224,9 @@ Some details:
   library's song. iTunes' playlist of the same name is updated rather than
   duplicated. The same goes for iPhone OS 2.x–4.x.
 - **What a sync changes.** Chosen songs and playlists are added or updated.
-  With `remove-others on`, synced items that aren't chosen are removed.
+  This library's songs and playlists that aren't chosen (unticked) are
+  removed, as iTunes does. Those another library put there stay, unless
+  `remove-others` is on.
   Songs bought or made on the device, its main list and built-in playlists
   are never touched.
 - **Videos.** They're described with the keys iTunes 12.8 uses, so TV
@@ -275,9 +277,9 @@ device. The IV can't be worked out from the device's identifiers, but it can
 be recovered from any file iTunes signed for it. So a device has to be synced
 by iTunes once (an empty sync will do) before betterTunes can sync it.
 
-- **Covers** go into the device's ArtworkDB. That's only rewritten when
-  every song on the device is chosen (or `remove-others` is on), since songs
-  another library put there would lose theirs.
+- **Covers** go into the device's ArtworkDB. When every song on the device
+  is chosen it's written afresh; otherwise the new songs' covers are added
+  to it, and the covers of songs another library put there stay.
 - **Play counts** since the last sync are read from `Dynamic.itdb` for
   `bt pull`, then start afresh, as after an iTunes sync.
 

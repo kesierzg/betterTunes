@@ -159,9 +159,15 @@ impl Changes<'_> {
     }
 }
 
-/// Compares the plan with the phone. With `remove`, synced songs and
-/// playlists outside the plan are to be removed.
-pub fn changes<'a>(plan: &sync::Plan<'a>, phone: &PhoneLibrary, remove: bool) -> Changes<'a> {
+/// Compares the plan with the phone. Songs and playlists of `lib` that
+/// aren't chosen are to be removed (unticked); with `remove_all`, also
+/// those another library put there.
+pub fn changes<'a>(
+    plan: &sync::Plan<'a>,
+    phone: &PhoneLibrary,
+    lib: &Library,
+    remove_all: bool,
+) -> Changes<'a> {
     let missing = |t: &Track| {
         !phone.tracks.contains(&t.persistent_id) || phone.incomplete.contains(&t.persistent_id)
     };
@@ -205,18 +211,13 @@ pub fn changes<'a>(plan: &sync::Plan<'a>, phone: &PhoneLibrary, remove: bool) ->
         .iter()
         .map(|i| on_phone(i.track.persistent_id))
         .collect();
-    let removals: Vec<u64> = if remove {
-        let mut r: Vec<u64> = phone
-            .tracks
-            .iter()
-            .copied()
-            .filter(|t| !planned.contains(t))
-            .collect();
-        r.sort_unstable();
-        r
-    } else {
-        Vec::new()
-    };
+    let mut removals: Vec<u64> = phone
+        .tracks
+        .iter()
+        .copied()
+        .filter(|&t| !planned.contains(&t) && (remove_all || lib.track(t).is_some()))
+        .collect();
+    removals.sort_unstable();
     let present: HashSet<u64> = phone
         .tracks
         .iter()
@@ -263,22 +264,23 @@ pub fn changes<'a>(plan: &sync::Plan<'a>, phone: &PhoneLibrary, remove: bool) ->
             existing => playlists.push((id, p.name.clone(), members, existing.is_some())),
         }
     }
-    let mut playlist_removals: Vec<(u64, String)> = if remove {
-        phone
-            .playlists
-            .iter()
-            .filter(|(id, _)| !chosen.contains(id))
-            .map(|(id, (name, _))| (*id, name.clone()))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let of_library: HashSet<u64> = lib.playlists.iter().filter_map(|p| p.persistent_id).collect();
+    let mut playlist_removals: Vec<(u64, String)> = phone
+        .playlists
+        .iter()
+        .filter(|(id, _)| !chosen.contains(id) && (remove_all || of_library.contains(id)))
+        .map(|(id, (name, _))| (*id, name.clone()))
+        .collect();
     playlist_removals.sort();
     Changes {
         inserts,
         matched,
         playlists,
-        extra_on_phone: phone.tracks.iter().filter(|t| !planned.contains(t)).count(),
+        extra_on_phone: phone
+            .tracks
+            .iter()
+            .filter(|t| !planned.contains(t) && !removals.contains(t))
+            .count(),
         removals,
         playlist_removals,
     }
@@ -711,9 +713,10 @@ pub fn describe(c: &Changes) -> Vec<String> {
             "Remove {} songs that aren't chosen",
             c.removals.len()
         ));
-    } else if c.extra_on_phone > 0 {
+    }
+    if c.extra_on_phone > 0 {
         lines.push(format!(
-            "{} songs on the device aren't in the selection; they stay \
+            "{} songs another library put on the device stay \
              (turn on `bt sync remove-others on` to remove them).",
             c.extra_on_phone
         ));
@@ -739,7 +742,7 @@ pub fn preview(
     let mut afc = Afc::new(device.start_service(afc::SERVICE).map_err(fail)?);
     let phone = phone_library(&mut afc)?;
     let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, false);
-    let mut lines = describe(&changes(&plan, &phone, profile.remove_others));
+    let mut lines = describe(&changes(&plan, &phone, lib, profile.remove_others));
     let played = phone.stats.values().filter(|s| s.plays_recent > 0).count();
     if played > 0 {
         lines.push(format!(
@@ -823,7 +826,7 @@ pub fn run(
                 .push(format!("{}: file not found", track_name(t)));
         }
     }
-    let changes = changes(&plan, &phone, profile.remove_others);
+    let changes = changes(&plan, &phone, lib, profile.remove_others);
     // Keep what the phone counted before the session resets it; plays of a
     // copy another library put there count for the library's song.
     let mut pending = Pending::load(&profile.id).map_err(|e| e.to_string())?;
@@ -832,7 +835,7 @@ pub fn run(
     report.kept = plan.items.len() - changes.inserts.len();
     if changes.extra_on_phone > 0 && !profile.remove_others {
         report.warnings.push(format!(
-            "{} songs on the device aren't in the selection; they were left alone \
+            "{} songs another library put on the device were left alone \
              (`bt sync remove-others on` removes them)",
             changes.extra_on_phone
         ));
@@ -1443,7 +1446,7 @@ mod tests {
             ..Selection::default()
         };
         let plan = sync::plan(&lib, &selection, Conversion::Off, &Remap::default(), false);
-        let c = changes(&plan, &phone, true);
+        let c = changes(&plan, &phone, &lib, true);
         assert_eq!(c.matched, HashMap::from([(1, 900)]));
         let mut sent: Vec<u64> = c.inserts.iter().map(|t| t.persistent_id).collect();
         sent.sort_unstable();
@@ -1505,7 +1508,7 @@ mod tests {
             ..Selection::default()
         };
         let plan = sync::plan(&lib, &selection, Conversion::Off, &Remap::default(), false);
-        let c = changes(&plan, &phone, false);
+        let c = changes(&plan, &phone, &lib, false);
         // 101 is on the phone already; -2 is there but not chosen.
         assert_eq!(
             c.inserts
@@ -1531,7 +1534,7 @@ mod tests {
             ..Selection::default()
         };
         let plan = sync::plan(&lib, &only_new, Conversion::Off, &Remap::default(), false);
-        let c = changes(&plan, &phone, true);
+        let c = changes(&plan, &phone, &lib, true);
         let mut gone = c.removals.clone();
         gone.sort();
         assert_eq!(gone, [101, (-2i64) as u64]);
@@ -1539,6 +1542,13 @@ mod tests {
         assert!(describe(&c)
             .iter()
             .any(|l| l == "Remove 2 songs that aren't chosen"));
+
+        // Unticked, without remove-others: the library's song 101 and its
+        // playlist go; -2, which the library doesn't have, stays.
+        let c = changes(&plan, &phone, &lib, false);
+        assert_eq!(c.removals, [101]);
+        assert_eq!(c.playlist_removals, [(500, "mix".to_string())]);
+        assert_eq!(c.extra_on_phone, 1);
     }
 
     #[test]
@@ -1674,7 +1684,7 @@ mod tests {
                 ..Selection::default()
             };
             let plan = sync::plan(&lib, &selection, Conversion::Off, &Remap::default(), false);
-            for line in describe(&changes(&plan, &phone, false)) {
+            for line in describe(&changes(&plan, &phone, &lib, false)) {
                 println!("{line}");
             }
         }

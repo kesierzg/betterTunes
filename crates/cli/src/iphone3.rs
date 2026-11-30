@@ -35,6 +35,7 @@ use std::path::Path;
 const CDB: &str = "/iTunes_Control/iTunes/iTunesCDB";
 const ITLP: &str = "/iTunes_Control/iTunes/iTunes Library.itlp";
 const MUSIC: &str = "/iTunes_Control/Music";
+const ARTWORK: &str = "/iTunes_Control/Artwork";
 const FOLDERS: u64 = 50;
 
 /// The device path of a database location (":iTunes_Control:Music:F00:A.m4a").
@@ -284,6 +285,40 @@ pub fn play_stats(afc: &mut Afc, lib: &Library) -> Result<HashMap<u64, PhoneStat
     result
 }
 
+/// Splits the device's songs that stand for no chosen song into those to
+/// remove and those that stay: the library's own (its persistent IDs) are
+/// removed, being unticked; another library's only with `remove_all`.
+fn unchosen<'d>(
+    lib: &Library,
+    spare: Vec<&'d itunesdb::DbTrack>,
+    remove_all: bool,
+) -> (Vec<&'d itunesdb::DbTrack>, Vec<&'d itunesdb::DbTrack>) {
+    spare
+        .into_iter()
+        .partition(|t| remove_all || lib.track(t.dbid).is_some())
+}
+
+/// The device's playlists to remove: the library's that aren't chosen any
+/// more, and with `remove_all` any other that isn't chosen. The main list
+/// always stays.
+fn unchosen_playlists(
+    lib: &Library,
+    old: &itunesdb::Database,
+    chosen: &[DbPlaylist],
+    remove_all: bool,
+) -> HashSet<u64> {
+    let of_library: HashSet<u64> = lib.playlists.iter().filter_map(|p| p.persistent_id).collect();
+    old.playlists
+        .iter()
+        .filter(|p| {
+            p.name != old.name
+                && !chosen.iter().any(|n| n.id == p.id || n.name == p.name)
+                && (remove_all || of_library.contains(&p.id))
+        })
+        .map(|p| p.id)
+        .collect()
+}
+
 fn key_of(t: &itunesdb::DbTrack) -> SongKey {
     SongKey::new(
         t.title.as_deref(),
@@ -322,27 +357,15 @@ fn sync_with(
             "{matched} chosen songs were on the device already, put there by another library; those copies were used"
         ));
     }
-    // The songs nobody chose: removed with remove-others.
-    let others: Vec<&itunesdb::DbTrack> = spare;
-    let (remove, remove_files): (HashSet<u32>, Vec<String>) = if profile.remove_others {
-        (
-            others.iter().map(|t| t.id).collect(),
-            others.iter().map(|t| afc_path(&t.location)).collect(),
-        )
-    } else {
-        (HashSet::new(), Vec::new())
-    };
-    // When every song on the device is chosen, its track list is written
-    // afresh, covers and all; otherwise it's updated in place, as covers
-    // would mean rewriting the other library's ArtworkDB.
-    let rebuild = art.is_some() && (others.is_empty() || profile.remove_others);
-    if art.is_some() && !rebuild {
-        report.warnings.push(
-            "covers weren't synced: the device has songs another library put there, whose covers \
-             would be lost (`bt sync remove-others on` makes the device match the selection)"
-                .into(),
-        );
-    }
+    // The songs nobody chose: this library's go (unticked), and with
+    // remove-others so do those another library put there.
+    let (gone, others) = unchosen(lib, spare, profile.remove_others);
+    let remove: HashSet<u32> = gone.iter().map(|t| t.id).collect();
+    let remove_files: Vec<String> = gone.iter().map(|t| afc_path(&t.location)).collect();
+    // When every song left on the device is chosen, its track list is
+    // written afresh, covers and all; otherwise it's updated in place, and
+    // the new songs' covers are added to the ArtworkDB next to what's there.
+    let rebuild = art.is_some() && others.is_empty();
 
     // What the device counted since its counters were last read, before
     // they're reset below; plays of another library's copy count for the
@@ -421,7 +444,11 @@ fn sync_with(
             if let Some(t) = on_device.get(&c.track.persistent_id) {
                 report.kept += 1;
                 ids.insert(c.track.persistent_id, t.id);
-                if rebuild {
+                // Without a cover on the device but with one here: its
+                // record is written afresh too, so the cover goes on.
+                let needs_cover = t.artwork.is_none()
+                    && art.is_some_and(|(_, _, covers)| covers.contains_key(&c.track.persistent_id));
+                if rebuild || needs_cover {
                     // Written afresh where it is, keeping its IDs (it
                     // replaces its old record).
                     let mut fresh = push::db_track(
@@ -462,25 +489,28 @@ fn sync_with(
             add.push(t);
         }
 
-        if rebuild {
-            if let Some((formats, cache, covers)) = art {
-                progress(Event::Step("Copying cover art"));
-                // Covers by the ID each track has on the device.
-                let by_dbid: HashMap<u64, artwork::Cover> = copies
-                    .iter()
-                    .filter_map(|c| {
-                        let cover = covers.get(&c.track.persistent_id)?.clone();
-                        let dbid = on_device
-                            .get(&c.track.persistent_id)
-                            .map_or(c.track.persistent_id, |t| t.dbid);
-                        Some((dbid, cover))
-                    })
-                    .collect();
+        if let Some((formats, cache, covers)) = art {
+            progress(Event::Step("Copying cover art"));
+            // Covers by the ID each track has on the device.
+            let by_dbid: HashMap<u64, artwork::Cover> = copies
+                .iter()
+                .filter_map(|c| {
+                    let cover = covers.get(&c.track.persistent_id)?.clone();
+                    let dbid = on_device
+                        .get(&c.track.persistent_id)
+                        .map_or(c.track.persistent_id, |t| t.dbid);
+                    Some((dbid, cover))
+                })
+                .collect();
+            if rebuild {
                 for t in &mut add {
                     t.artwork = by_dbid.get(&t.dbid).map(|c| (0, c.source_size));
                 }
                 let (db, files) = push::cover_art(formats, cache, &mut add, &by_dbid);
                 push::write_artwork(afc, &device.udid, &db, &files).map_err(fail)?;
+            } else {
+                // `add` holds the new songs and those without a cover.
+                add_covers(afc, formats, cache, &mut add, &by_dbid)?;
             }
         }
 
@@ -497,18 +527,7 @@ fn sync_with(
                     .collect(),
             })
             .collect();
-        let remove_playlists: HashSet<u64> = if profile.remove_others {
-            old.playlists
-                .iter()
-                .filter(|p| {
-                    p.name != old.name
-                        && !playlists.iter().any(|n| n.id == p.id || n.name == p.name)
-                })
-                .map(|p| p.id)
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let remove_playlists = unchosen_playlists(lib, &old, &playlists, profile.remove_others);
         let update = Update {
             add,
             remove: remove.clone(),
@@ -660,15 +679,15 @@ pub fn preview(
             "{matched} chosen songs are on the device already, put there by another library; those copies are used"
         ));
     }
-    if !extra.is_empty() {
-        if profile.remove_others {
-            lines.push(format!("Remove {} songs that aren't chosen", extra.len()));
-        } else {
-            lines.push(format!(
-                "{} songs on the device aren't in the selection; they stay (turn on `bt sync remove-others on` to remove them).",
-                extra.len()
-            ));
-        }
+    let (gone, stay) = unchosen(lib, extra, profile.remove_others);
+    if !gone.is_empty() {
+        lines.push(format!("Remove {} songs that aren't chosen", gone.len()));
+    }
+    if !stay.is_empty() {
+        lines.push(format!(
+            "{} songs another library put on the device stay (turn on `bt sync remove-others on` to remove them).",
+            stay.len()
+        ));
     }
     for (p, members) in &plan.playlists {
         let exists = old
@@ -682,6 +701,19 @@ pub fn preview(
             members.len()
         ));
     }
+    let chosen: Vec<DbPlaylist> = plan
+        .playlists
+        .iter()
+        .map(|(p, _)| DbPlaylist {
+            id: p.persistent_id.unwrap_or_else(|| push::name_id(&p.name)),
+            name: text::for_old_device(&p.name).unwrap_or_else(|| "Playlist".into()),
+            tracks: Vec::new(),
+        })
+        .collect();
+    let gone = unchosen_playlists(lib, &old, &chosen, profile.remove_others);
+    for p in old.playlists.iter().filter(|p| gone.contains(&p.id)) {
+        lines.push(format!("Remove playlist {:?}", p.name));
+    }
     let has_formats = device
         .session()
         .ok()
@@ -693,10 +725,8 @@ pub fn preview(
         .is_some_and(|v| !push::art_formats(&v).is_empty());
     lines.push(if !has_formats {
         "Covers: the device lists no cover formats betterTunes can make.".to_owned()
-    } else if extra.is_empty() || profile.remove_others {
-        "Covers are synced.".to_owned()
     } else {
-        "Covers aren't synced: the device has songs another library put there, whose covers would be lost.".to_owned()
+        "Covers are synced.".to_owned()
     });
     Ok(lines)
 }
@@ -718,6 +748,42 @@ fn master_container(dir: &Path) -> rusqlite::Result<(i64, String)> {
 
 /// Writes next to the file, then renames over it, so an interrupted write
 /// leaves the old one.
+/// Adds the covers of `tracks` to the device's ArtworkDB, keeping the
+/// covers already there (another library's, say), and links the tracks.
+fn add_covers(
+    afc: &mut Afc,
+    formats: &[artwork::Format],
+    cache: &artwork::Cache,
+    tracks: &mut [itunesdb::DbTrack],
+    covers: &HashMap<u64, artwork::Cover>,
+) -> Result<(), String> {
+    let fail = |e: bettertunes_device::Error| e.to_string();
+    let db_path = format!("{ARTWORK}/ArtworkDB");
+    let (old, names) = match afc.file_info(ARTWORK).map_err(fail)? {
+        Some(_) => (
+            match afc.file_info(&db_path).map_err(fail)? {
+                Some(_) => Some(afc.read_file(&db_path).map_err(fail)?),
+                None => None,
+            },
+            afc.read_dir(ARTWORK).map_err(fail)?,
+        ),
+        None => {
+            afc.make_dir(ARTWORK).map_err(fail)?;
+            (None, Vec::new())
+        }
+    };
+    let Some((db, files)) =
+        push::added_covers(formats, cache, tracks, covers, old.as_deref(), &names, 1)?
+    else {
+        return Ok(());
+    };
+    for (name, data) in &files {
+        afc.write_file(&format!("{ARTWORK}/{name}"), &data[..])
+            .map_err(fail)?;
+    }
+    write_atomically(afc, &db_path, &db)
+}
+
 fn write_atomically(afc: &mut Afc, path: &str, data: &[u8]) -> Result<(), String> {
     let tmp = format!("{path}.bettertunes");
     afc.write_file(&tmp, data).map_err(|e| e.to_string())?;

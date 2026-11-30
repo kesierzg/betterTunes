@@ -6,9 +6,11 @@
 //! (`itunesdb::update`): songs and playlists already on the iPod, with
 //! everything iTunes recorded about them, stay exactly as they were. Chosen
 //! songs that aren't on it yet are copied and added; chosen playlists are
-//! written, replacing ones of the same name. With the profile's
-//! `remove-others` on, songs and playlists of the library that aren't
-//! chosen are removed; songs the library doesn't know are never touched.
+//! written, replacing ones of the same name. Songs and playlists put there
+//! from this library (its persistent IDs) that aren't chosen are removed;
+//! with the profile's `remove-others` on, so are copies of the library's
+//! songs that another library put there. Songs the library doesn't know
+//! are never touched.
 //!
 //! Songs already on the iPod are recognised by persistent ID, or, for ones
 //! an older iTunes put there under other IDs, by title, artist, album and
@@ -253,6 +255,9 @@ struct Changes<'a> {
     present: HashMap<u64, u32>,
 }
 
+/// The library's songs and playlists that aren't chosen are to be
+/// removed: with `remove`, also copies of its songs another library put
+/// there; songs the library doesn't have always stay.
 fn changes<'a>(plan: &'a sync::Plan<'a>, on: &OnIpod, lib: &Library, remove: bool) -> Changes<'a> {
     let present: HashMap<u64, u32> = on.lib_of.iter().map(|(&db, &id)| (id, db)).collect();
     let planned: HashSet<u64> = plan.items.iter().map(|i| i.track.persistent_id).collect();
@@ -268,33 +273,33 @@ fn changes<'a>(plan: &'a sync::Plan<'a>, on: &OnIpod, lib: &Library, remove: boo
         .filter(|t| on.lib_of.get(&t.id).is_none_or(|id| !planned.contains(id)))
         .map(|t| t.id)
         .collect();
-    let mut remove_tracks = Vec::new();
+    // Put there from this library: the song's ID is the library's.
+    let ours: HashSet<u32> = on
+        .db
+        .tracks
+        .iter()
+        .filter(|t| lib.track(t.dbid).is_some())
+        .map(|t| t.id)
+        .collect();
+    let remove_tracks: Vec<u32> = not_chosen
+        .iter()
+        .copied()
+        .filter(|t| on.lib_of.contains_key(t) && (remove || ours.contains(t)))
+        .collect();
+    let others = not_chosen.len() - remove_tracks.len();
+    let chosen: HashSet<&str> = plan
+        .playlists
+        .iter()
+        .map(|(p, _)| p.name.as_str())
+        .collect();
     let mut remove_playlists = HashSet::new();
-    let others;
-    if remove {
-        // Only songs the library knows; others may be from another library.
-        remove_tracks = not_chosen
-            .iter()
-            .copied()
-            .filter(|t| on.lib_of.contains_key(t))
-            .collect();
-        others = not_chosen.len() - remove_tracks.len();
-        let chosen: HashSet<&str> = plan
-            .playlists
-            .iter()
-            .map(|(p, _)| p.name.as_str())
-            .collect();
-        for p in on.db.playlists.iter().skip(1) {
-            let of_library = lib
-                .playlists
-                .iter()
-                .any(|l| l.is_user() && (l.persistent_id == Some(p.id) || l.name == p.name));
-            if of_library && !chosen.contains(p.name.as_str()) {
-                remove_playlists.insert(p.id);
-            }
+    for p in on.db.playlists.iter().skip(1) {
+        let of_library = lib.playlists.iter().any(|l| {
+            l.is_user() && (l.persistent_id == Some(p.id) || (remove && l.name == p.name))
+        });
+        if of_library && !chosen.contains(p.name.as_str()) {
+            remove_playlists.insert(p.id);
         }
-    } else {
-        others = not_chosen.len();
     }
     Changes {
         add,
@@ -391,7 +396,7 @@ pub fn preview(
             if profile.remove_others {
                 " (the library doesn't have them)"
             } else {
-                " (`bt sync remove-others on` removes the library's)"
+                " (another library put them there; `bt sync remove-others on` removes those the library has too)"
             }
         ));
     }
@@ -764,65 +769,16 @@ fn write_covers(
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let db_path = dir.join("ArtworkDB");
     let old = std::fs::read(&db_path).ok();
-    let first_id = old
-        .as_deref()
-        .and_then(artwork::next_image_id)
-        .unwrap_or(100)
-        .max(100);
-    // The next free ithmb number, over every format.
-    let file_index = std::fs::read_dir(&dir)
+    let names: Vec<String> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter_map(|n| {
-            n.strip_suffix(".ithmb")?
-                .rsplit('_')
-                .next()?
-                .parse::<u32>()
-                .ok()
-        })
-        .max()
-        .map_or(1, |n| n + 1);
-
-    let mut distinct: Vec<(&artwork::Cover, u64)> = Vec::new();
-    let mut index_of: HashMap<&str, usize> = HashMap::new();
-    let mut image_of = vec![None; tracks.len()];
-    for (i, t) in tracks.iter().enumerate() {
-        if let Some(cover) = covers.get(&t.dbid) {
-            let index = *index_of.entry(&cover.fingerprint).or_insert_with(|| {
-                distinct.push((cover, t.dbid));
-                distinct.len() - 1
-            });
-            image_of[i] = Some(index);
-        }
-    }
-    let rendered = par_map(&distinct, |(cover, _)| cache.rendered(&cover.fingerprint));
-    let mut images = Vec::new();
-    let mut pixels = Vec::new();
-    let mut id_of = vec![None; distinct.len()];
-    for (index, (r, (cover, song))) in rendered.into_iter().zip(&distinct).enumerate() {
-        if let Some(r) = r {
-            let id = first_id + images.len() as u32;
-            id_of[index] = Some((id, cover.source_size));
-            images.push(artwork::Image {
-                id,
-                song: *song,
-                source_size: cover.source_size,
-            });
-            pixels.push(r);
-        }
-    }
-    if images.is_empty() {
-        for t in tracks.iter_mut() {
-            t.artwork = None;
-        }
+        .collect();
+    let Some((db, files)) =
+        crate::push::added_covers(formats, cache, tracks, covers, old.as_deref(), &names, 2)?
+    else {
         return Ok(());
-    }
-    let (new_db, files) = artwork::build_with(formats, &images, &pixels, file_index, 2);
-    let db = match &old {
-        Some(old) => artwork::append(old, &new_db).map_err(|e| e.to_string())?,
-        None => new_db,
     };
     for (name, data) in &files {
         std::fs::write(dir.join(name), data).map_err(|e| e.to_string())?;
@@ -830,9 +786,6 @@ fn write_covers(
     let tmp = dir.join("ArtworkDB.bettertunes");
     std::fs::write(&tmp, db).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &db_path).map_err(|e| e.to_string())?;
-    for (t, image) in tracks.iter_mut().zip(image_of) {
-        t.artwork = image.and_then(|i| id_of[i]);
-    }
     Ok(())
 }
 

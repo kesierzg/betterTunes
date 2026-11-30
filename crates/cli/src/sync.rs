@@ -44,9 +44,11 @@ enum SyncCommand {
         #[arg(value_name = "off|KBPS")]
         setting: String,
     },
-    /// Whether syncing removes songs and playlists that aren't chosen
-    /// (`on`) or leaves them on the device (`off`, the default). The iPod
-    /// touch 1G always matches the selection.
+    /// Whether syncing also removes songs and playlists another library put
+    /// on the device that aren't chosen (`on`), or leaves them there (`off`,
+    /// the default). This library's songs and playlists that aren't chosen
+    /// are removed either way. The iPod touch 1G always matches the
+    /// selection.
     RemoveOthers {
         #[arg(value_name = "on|off")]
         setting: String,
@@ -62,7 +64,8 @@ enum SyncCommand {
     },
     /// Sync: put the chosen songs and playlists on the device. The iPod
     /// touch 1G is made to match the selection; other devices get what's
-    /// missing (and lose what isn't chosen with `remove-others on`).
+    /// missing and lose this library's songs and playlists that aren't
+    /// chosen (and other libraries' too with `remove-others on`).
     Run {
         /// Only show what would change (classic iPods, iOS 5 and later).
         #[arg(long)]
@@ -231,9 +234,9 @@ pub fn run(
 /// What a sync does with songs that aren't chosen.
 pub(crate) fn describe_others(profile: &Profile) -> &'static str {
     if profile.remove_others {
-        "songs and playlists that aren't chosen are removed when syncing"
+        "songs and playlists that aren't chosen are removed when syncing, whichever library put them there"
     } else {
-        "songs and playlists that aren't chosen stay on the device (except on an iPod touch 1G)"
+        "this library's songs and playlists that aren't chosen are removed when syncing; other libraries' stay"
     }
 }
 
