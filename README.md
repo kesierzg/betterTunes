@@ -2,9 +2,6 @@
 
 THIS SOFTWARE IS ENTIRELY VIBECODED!!!
 
-v1 supports syncing current iTunes library to iPod touch 1G on iPhoneOS 1.1.2
-that's all from me let claude speak for itself
-
 ---
 
 betterTunes is an open-source stand-in for iTunes on macOS and Linux. It
