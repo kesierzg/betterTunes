@@ -356,9 +356,19 @@ fn backup_ipa(
 ) -> Result<u64, String> {
     if (1..7).contains(&major) {
         let mut installer = Installer::connect(device).map_err(fail)?;
-        installer
-            .archive(&a.id, false, |p, s| progress_line(out, "Packing", p, s))
-            .map_err(fail)?;
+        let packed = installer.archive(&a.id, false, |p, s| progress_line(out, "Packing", p, s));
+        if let Err(e) = packed {
+            // One left from an interrupted backup (maybe half made): it's
+            // removed and the app packed again.
+            if !e.to_string().contains("AlreadyArchived") {
+                return Err(e.to_string());
+            }
+            let mut installer = Installer::connect(device).map_err(fail)?;
+            installer.remove_archive(&a.id).map_err(fail)?;
+            installer
+                .archive(&a.id, false, |p, s| progress_line(out, "Packing", p, s))
+                .map_err(fail)?;
+        }
         let mut afc = Afc::new(
             device
                 .start_service(bettertunes_device::afc::SERVICE)

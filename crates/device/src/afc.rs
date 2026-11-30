@@ -113,7 +113,12 @@ impl Afc {
         path: &str,
         mut refused: Option<&mut Vec<String>>,
     ) -> Result<Vec<Entry>> {
-        let root = path.trim_end_matches('/').to_owned();
+        // "/" stays itself: an empty path is the root on newer firmware,
+        // but iPhone OS 3 answers it with "not found".
+        let root = match path.trim_end_matches('/') {
+            "" => "/".to_owned(),
+            p => p.to_owned(),
+        };
         let mut entries = Vec::new();
         let mut dirs = vec![root.clone()];
         while let Some(dir) = dirs.pop() {
@@ -127,7 +132,11 @@ impl Afc {
             };
             names.sort();
             for name in names {
-                let child = format!("{dir}/{name}");
+                let child = if dir == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{dir}/{name}")
+                };
                 let info = match (self.file_info(&child), refused.as_deref_mut()) {
                     (Ok(info), _) => info,
                     (Err(Error::Refused(_)), Some(list)) => {
