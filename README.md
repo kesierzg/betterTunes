@@ -332,6 +332,12 @@ Both go over the device's file service (AFC).
   Albums made on the device and edits are lost; the photos stay. Moving a
   synced album works the same way, and the album is backed up to the computer
   first.
+
+  iPhone OS 2–4 has no photo database: the Camera Roll is the files in
+  `DCIM`. Imported photos go into the camera's folder, its file counter
+  (`DCIM/.MISC/Info.plist`) is moved past them, and they show the next time
+  Photos opens, with no restart. Moving synced albums isn't possible there:
+  iTunes put only thumbnails of them on the device.
 - **Voice memos.** They're `.m4a` files plus Voice Memos' database. Export
   names them by date and label. It also finds recordings that the database
   lost track of, and importing such a recording puts it back in the list.

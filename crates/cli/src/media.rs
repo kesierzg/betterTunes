@@ -14,6 +14,10 @@
 //!   Roll has them.
 //! - Voice memos (`Recordings`) are copied off named by date and label, and
 //!   copied on with an entry in the Voice Memos database.
+//! - iPhone OS 2–4 has no photo database: the Camera Roll is what's in
+//!   `DCIM`, read by the Photos app when it opens. Photos put on go into
+//!   the camera's folder with its counter (`DCIM/.MISC/Info.plist`) moved
+//!   past them, with no restart.
 
 use bettertunes_core::profile::{self, Settings};
 use bettertunes_device::afc::{self, Afc};
@@ -29,6 +33,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const APPLE_EPOCH: f64 = 978_307_200.0;
 const PHOTO_DB: &str = "/PhotoData/Photos.sqlite";
 const DCIM_COUNTER: &str = "/PhotoData/MISC/DCIM_APPLE.plist";
+/// iPhone OS 2–4: `LastFileGroupNumber-<folder>`, the last file number used.
+const LEGACY_DCIM_COUNTER: &str = "/DCIM/.MISC/Info.plist";
 const RECORDINGS: &str = "/Recordings";
 
 #[derive(Args)]
@@ -250,6 +256,29 @@ fn photo_library(afc: &mut Afc) -> Result<Library, String> {
     Ok(with_db(afc, PHOTO_DB, read_photos)?.unwrap_or_default())
 }
 
+/// iPhone OS 2–4, where the Camera Roll is `DCIM` itself. Decided by the
+/// firmware, not by the database being missing: on iOS 5 and later it's
+/// missing on purpose while the device rebuilds it.
+fn legacy_photos(device: &Device) -> bool {
+    (1..5).contains(&crate::apps::ios_major(device))
+}
+
+/// The device's photo library: its database, or on iPhone OS 2–4 the
+/// files in `DCIM` (with no albums).
+fn library_of(device: &Device, afc: &mut Afc) -> Result<Library, String> {
+    if legacy_photos(device) {
+        let camera_roll = dcim_files(afc)?
+            .into_iter()
+            .map(|path| Asset { path })
+            .collect();
+        return Ok(Library {
+            camera_roll,
+            albums: Vec::new(),
+        });
+    }
+    photo_library(afc)
+}
+
 /// Copies `files` (relative to the media root) into `dir`, keeping their
 /// folders under `strip`. Returns how many were copied and skipped.
 fn download(
@@ -371,7 +400,7 @@ fn auto_photos(
 
 fn list_photos(device: &Device, out: &mut impl Write) -> Result<(), String> {
     let mut afc = afc_of(device)?;
-    let lib = photo_library(&mut afc)?;
+    let lib = library_of(device, &mut afc)?;
     writeln!(
         out,
         "Camera Roll: {} photos and videos",
@@ -409,7 +438,7 @@ pub(crate) fn export_photos(
     let (files, strip) = match album {
         None => (dcim_files(&mut afc)?, "DCIM"),
         Some(name) => {
-            let lib = photo_library(&mut afc)?;
+            let lib = library_of(device, &mut afc)?;
             let (_, _, photos) = lib
                 .albums
                 .iter()
@@ -500,16 +529,40 @@ fn add_to_dcim(
     if afc.file_info(&format!("/{dir}")).map_err(fail)?.is_none() {
         afc.make_dir(&format!("/{dir}")).map_err(fail)?;
     }
+    let placed = write_numbered(afc, &dir, &mut last, &used, files, out)?;
+    counter.insert("DCIMLastDirectoryNumber".into(), folder.into());
+    counter.insert("DCIMLastFileNumber".into(), last.into());
+    let mut bytes = Vec::new();
+    plist::to_writer_xml(&mut bytes, &counter).map_err(fail)?;
+    if afc.file_info("/PhotoData/MISC").map_err(fail)?.is_none() {
+        afc.make_dir("/PhotoData/MISC").map_err(fail)?;
+    }
+    afc.write_file(DCIM_COUNTER, &bytes[..]).map_err(fail)?;
+    Ok(placed)
+}
+
+/// Writes `files` into `dir` ("DCIM/100APPLE") as IMG_<n> after `last`,
+/// skipping names in `used`; `last` ends at the last number given out.
+fn write_numbered(
+    afc: &mut Afc,
+    dir: &str,
+    last: &mut u64,
+    used: &HashSet<&str>,
+    files: &[(String, Vec<u8>)],
+    out: &mut impl Write,
+) -> Result<Vec<String>, String> {
     let mut placed = Vec::new();
     for (i, (ext, data)) in files.iter().enumerate() {
-        last += 1;
-        if last > 9999 {
-            return Err("the camera's file numbers ran out (over 9999)".into());
-        }
-        let path = format!("{dir}/IMG_{last:04}.{}", ext.to_ascii_uppercase());
-        if used.contains(path.as_str()) {
-            continue;
-        }
+        let path = loop {
+            *last += 1;
+            if *last > 9999 {
+                return Err("the camera's file numbers ran out (over 9999)".into());
+            }
+            let path = format!("{dir}/IMG_{:04}.{}", *last, ext.to_ascii_uppercase());
+            if !used.contains(path.as_str()) {
+                break path;
+            }
+        };
         write!(out, "\r  Adding {} of {}        ", i + 1, files.len()).map_err(fail)?;
         out.flush().map_err(fail)?;
         let written = afc
@@ -524,14 +577,56 @@ fn add_to_dcim(
         placed.push(path);
     }
     writeln!(out).map_err(fail)?;
-    counter.insert("DCIMLastDirectoryNumber".into(), folder.into());
-    counter.insert("DCIMLastFileNumber".into(), last.into());
+    Ok(placed)
+}
+
+/// iPhone OS 2–4: puts `files` into the camera's newest folder after its
+/// last file, and moves its counter (`LastFileGroupNumber-<folder>`) past
+/// them, so new pictures don't take their names. Returns their paths.
+fn add_to_dcim_legacy(
+    afc: &mut Afc,
+    files: &[(String, Vec<u8>)],
+    out: &mut impl Write,
+) -> Result<Vec<String>, String> {
+    let mut counter: plist::Dictionary = match afc.file_info(LEGACY_DCIM_COUNTER).map_err(fail)? {
+        Some(_) => plist::from_bytes(&afc.read_file(LEGACY_DCIM_COUNTER).map_err(fail)?)
+            .map_err(fail)?,
+        None => plist::Dictionary::new(),
+    };
+    let existing = dcim_files(afc)?;
+    let folder_of = |f: &str| f.split('/').nth(1)?.get(..3)?.parse::<u64>().ok();
+    let folder = existing
+        .iter()
+        .filter_map(|f| folder_of(f))
+        .max()
+        .unwrap_or(100);
+    let key = format!("LastFileGroupNumber-{folder}");
+    let mut last = counter
+        .get(&key)
+        .and_then(plist::Value::as_unsigned_integer)
+        .unwrap_or(0);
+    for f in existing.iter().filter(|f| folder_of(f) == Some(folder)) {
+        if let Some(n) = f
+            .rsplit('/')
+            .next()
+            .and_then(|n| n.strip_prefix("IMG_")?.get(..4)?.parse::<u64>().ok())
+        {
+            last = last.max(n);
+        }
+    }
+    let used: HashSet<&str> = existing.iter().map(String::as_str).collect();
+    let dir = format!("DCIM/{folder}APPLE");
+    for d in ["/DCIM", &format!("/{dir}"), "/DCIM/.MISC"] {
+        if afc.file_info(d).map_err(fail)?.is_none() {
+            afc.make_dir(d).map_err(fail)?;
+        }
+    }
+    let placed = write_numbered(afc, &dir, &mut last, &used, files, out)?;
+    counter.insert(key, last.into());
     let mut bytes = Vec::new();
     plist::to_writer_xml(&mut bytes, &counter).map_err(fail)?;
-    if afc.file_info("/PhotoData/MISC").map_err(fail)?.is_none() {
-        afc.make_dir("/PhotoData/MISC").map_err(fail)?;
-    }
-    afc.write_file(DCIM_COUNTER, &bytes[..]).map_err(fail)?;
+    afc.write_file(LEGACY_DCIM_COUNTER, &bytes[..])
+        .map_err(fail)?;
     Ok(placed)
 }
 
@@ -626,16 +721,28 @@ fn import_photos(
     if files.is_empty() {
         return Err("no photos or videos found there".into());
     }
+    let legacy = legacy_photos(device);
+    let heic = files
+        .iter()
+        .find(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("heic")));
+    if let (true, Some(f)) = (legacy, heic) {
+        return Err(format!(
+            "{} is HEIC, which iPhone OS before 5 can't show; convert it to JPEG first",
+            f.display()
+        ));
+    }
     let mut afc = afc_of(device)?;
-    let before = photo_library(&mut afc)?.camera_roll.len();
-    if !confirm(
-        &format!(
+    let before = library_of(device, &mut afc)?.camera_roll.len();
+    let prompt = if legacy {
+        format!("Add {} files to the Camera Roll?", files.len())
+    } else {
+        format!(
             "Add {} files to the Camera Roll? The device restarts and rebuilds its photo library \
              (albums made on it and photo edits are forgotten)",
             files.len()
-        ),
-        yes,
-    )? {
+        )
+    };
+    if !confirm(&prompt, yes)? {
         return Ok(());
     }
     let data: Vec<(String, Vec<u8>)> = files
@@ -650,6 +757,17 @@ fn import_photos(
             std::fs::read(f).map(|d| (ext.to_owned(), d)).map_err(fail)
         })
         .collect::<Result<_, _>>()?;
+    if legacy {
+        let placed = add_to_dcim_legacy(&mut afc, &data, out)?;
+        writeln!(
+            out,
+            "Done: the Camera Roll has {} photos and videos ({} added); they show when Photos next opens.",
+            before + placed.len(),
+            placed.len()
+        )
+        .map_err(fail)?;
+        return Ok(());
+    }
     let placed = add_to_dcim(&mut afc, &data, out)?;
     drop(afc);
     let lib = rebuild(device, before + placed.len(), out)?;
@@ -664,6 +782,13 @@ fn import_photos(
 }
 
 fn move_album(device: &Device, album: &str, yes: bool, out: &mut impl Write) -> Result<(), String> {
+    if legacy_photos(device) {
+        return Err(
+            "moving a synced album isn't supported on iPhone OS before 5 (iTunes puts only \
+             thumbnails of it on the device)"
+                .into(),
+        );
+    }
     let mut afc = afc_of(device)?;
     let lib = photo_library(&mut afc)?;
     let (_, synced, photos) = lib

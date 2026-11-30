@@ -94,7 +94,7 @@ pub fn run(args: AppsArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     }
 }
 
-fn ios_major(device: &Device) -> u32 {
+pub(crate) fn ios_major(device: &Device) -> u32 {
     device
         .session()
         .ok()
