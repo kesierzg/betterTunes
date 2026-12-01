@@ -595,6 +595,13 @@ fn update_any(data: &[u8], u: &Update) -> Result<Vec<u8>> {
             return Err(Error::format("bad mhsd"));
         }
         let list = at + sd_header;
+        // Not every section holds a list of records: iTunes 12 adds one
+        // (type 9) of raw data. Those go back as they were.
+        if data.get(list..list + 3) != Some(b"mhl") {
+            b.0.extend(&data[at..at + total]);
+            at += total;
+            continue;
+        }
         let list_header = u32_at(list + 4)?;
         let count = u32_at(list + 8)?;
         let mut items = Vec::new();
@@ -854,6 +861,11 @@ pub fn parse(data: &[u8]) -> Result<Database> {
             return Err(Error::format("bad mhsd"));
         }
         let list = at + header;
+        // A section of raw data, not a list of records (iTunes 12's type 9).
+        if data.get(list..list + 3) != Some(b"mhl") {
+            at += total;
+            continue;
+        }
         let list_header = u32_at(list + 4)? as usize;
         let count = u32_at(list + 8)?;
         let mut item = list + list_header;
@@ -1173,6 +1185,46 @@ mod tests {
         assert_eq!(jump_letter("2 Steps"), u16::from(b'0'));
         assert_eq!(jump_letter("...ćpaj"), 'Ć' as u16);
         assert_eq!(jump_letter("☆ ✮"), u16::from(b'0'));
+    }
+
+    /// iTunes 12 ends the database with a section (type 9) that holds raw
+    /// data, not a list of records; it's read past and kept as it was.
+    #[test]
+    fn keeps_a_section_of_raw_data() {
+        let db = Database {
+            id: 9,
+            name: "iPod".into(),
+            tracks: vec![DbTrack {
+                id: 100,
+                dbid: 100,
+                title: Some("Song".into()),
+                location: ":iPod_Control:Music:F00:A.mp3".into(),
+                ..Default::default()
+            }],
+            playlists: Vec::new(),
+        };
+        let mut bytes = db.to_bytes();
+        let mut raw = b"mhsd".to_vec();
+        for v in [96u32, 128, 9] {
+            raw.extend(v.to_le_bytes());
+        }
+        raw.resize(96, 0);
+        raw.extend(b"0220");
+        raw.resize(128, 0xAB);
+        bytes.extend(&raw);
+        let len = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&len.to_le_bytes());
+        let children = u32::from_le_bytes(bytes[0x14..0x18].try_into().unwrap()) + 1;
+        bytes[0x14..0x18].copy_from_slice(&children.to_le_bytes());
+
+        assert_eq!(parse(&bytes).unwrap().tracks.len(), 1);
+        let u = Update {
+            remove: HashSet::from([100]),
+            ..Default::default()
+        };
+        let updated = update(&bytes, &u).unwrap();
+        assert!(parse(&updated).unwrap().tracks.is_empty());
+        assert!(updated.ends_with(&raw));
     }
 
     #[test]

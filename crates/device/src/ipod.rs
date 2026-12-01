@@ -64,19 +64,25 @@ fn disk_space(path: &Path) -> std::io::Result<(u64, u64)> {
     Ok((st.f_blocks as u64 * block, st.f_bavail as u64 * block))
 }
 
-/// Finds mounted iPods in the usual mount locations.
+/// Finds mounted iPods in the usual mount locations, and at the mount
+/// points listed in `BT_IPOD_PATH` (separated like `PATH`), for an iPod
+/// mounted elsewhere or a copy of one.
 pub fn find() -> Vec<Ipod> {
     let mut roots = vec![PathBuf::from("/Volumes")];
     if let Some(user) = std::env::var_os("USER") {
         roots.push(Path::new("/media").join(&user));
         roots.push(Path::new("/run/media").join(&user));
     }
+    let extra: Vec<PathBuf> = std::env::var_os("BT_IPOD_PATH")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
     let mut found: Vec<_> = roots
         .iter()
         .filter_map(|r| std::fs::read_dir(r).ok())
         .flatten()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
+        .chain(extra)
         .filter_map(|p| at(&p))
         .collect();
     found.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
