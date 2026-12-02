@@ -144,22 +144,22 @@ pub fn discover(wait: Duration) -> Vec<(String, IpAddr)> {
     found
 }
 
-/// Answers the device's heartbeat until the connection ends.
+/// Starts the device's heartbeat and answers it, in the background, until
+/// the connection ends. The heartbeat is up when this returns: a device
+/// just woken drops other connections made before it.
 pub(crate) fn heartbeat(device: Device) {
-    std::thread::spawn(move || {
-        let Ok(mut stream) = device.start_service("com.apple.mobile.heartbeat") else {
+    let Ok(mut stream) = device.start_service("com.apple.mobile.heartbeat") else {
+        return;
+    };
+    std::thread::spawn(move || loop {
+        let Ok(msg) = read_message(&mut stream) else {
             return;
         };
-        loop {
-            let Ok(msg) = read_message(&mut stream) else {
+        if msg.get("Command").and_then(Value::as_string) == Some("Marco") {
+            let mut reply = Dictionary::new();
+            reply.insert("Command".into(), "Polo".into());
+            if write_message(&mut stream, &reply).is_err() {
                 return;
-            };
-            if msg.get("Command").and_then(Value::as_string) == Some("Marco") {
-                let mut reply = Dictionary::new();
-                reply.insert("Command".into(), "Polo".into());
-                if write_message(&mut stream, &reply).is_err() {
-                    return;
-                }
             }
         }
     });

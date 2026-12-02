@@ -257,14 +257,33 @@ impl Device {
             }
         }
         let record = self.pair_record()?.ok_or(Error::NotPaired)?;
-        let mut lockdown = lockdown::Lockdown::connect(self)?;
-        lockdown.start_session(&record)?;
-        let (port, ssl) = lockdown.start_service(service)?;
-        let stream = self.connect(port)?;
-        if ssl {
-            lockdown::tls(stream, &record, lockdown.legacy_tls())
-        } else {
-            Ok(stream)
+        let start = || -> Result<Box<dyn Stream>> {
+            let mut lockdown = lockdown::Lockdown::connect(self)?;
+            lockdown.start_session(&record)?;
+            let (port, ssl) = lockdown.start_service(service)?;
+            let stream = self.connect(port)?;
+            if ssl {
+                lockdown::tls(stream, &record, lockdown.legacy_tls())
+            } else {
+                Ok(stream)
+            }
+        };
+        match start() {
+            // Over Wi-Fi a device waking up sometimes hangs up on the first
+            // try ("failed to fill whole buffer"); once more is enough.
+            Err(Error::Io(e))
+                if matches!(self.link, Link::Wifi(..))
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                    ) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                start()
+            }
+            other => other,
         }
     }
 }
