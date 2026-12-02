@@ -328,6 +328,12 @@ fn plan_for<'a>(
         );
     }
     let mut plan = sync::plan(lib, &profile.selection, profile.conversion, remap, check);
+    let hi_res = lossless_to_16_bit(&mut plan, remap);
+    if hi_res > 0 {
+        notes.push(format!(
+            "{hi_res} lossless songs above 16-bit or 48 kHz are made 16-bit (and 44.1 or 48 kHz) Apple Lossless: classic iPods skip them otherwise"
+        ));
+    }
     if generation != Generation::Video {
         let before = plan.items.len();
         plan.items.retain(|i| i.action != Action::Video);
@@ -339,6 +345,38 @@ fn plan_for<'a>(
         }
     }
     Ok((plan, generation))
+}
+
+/// Lossless songs copied as they are but above what classic iPods play
+/// (16-bit, 48 kHz) are converted to 16-bit Apple Lossless instead.
+/// Returns how many. The file's own header says, where it can be read;
+/// else the library's sample rate.
+fn lossless_to_16_bit(plan: &mut sync::Plan, remap: &Remap) -> usize {
+    let mut changed = 0;
+    for item in &mut plan.items {
+        if item.action != Action::Copy
+            || sync::Format::of(item.track) != Some(sync::Format::Lossless)
+        {
+            continue;
+        }
+        let header = item
+            .track
+            .location
+            .as_ref()
+            .and_then(|l| transcode::pcm_format(&remap.apply(l)));
+        let (bits, rate) = match header {
+            Some((bits, rate)) => (bits, rate),
+            None => (16, item.track.sample_rate.unwrap_or(44_100)),
+        };
+        if bits > 16 || rate > 48_000 {
+            item.action = Action::Convert {
+                kbps: sync::ALAC_16,
+            };
+            item.size = sync::estimate_aac_size(item.track, sync::ALAC_16);
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// What a sync would change, without changing anything.

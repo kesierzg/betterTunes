@@ -68,6 +68,8 @@ pub struct PhoneLibrary {
     /// What each synced track is, for recognising songs another library put
     /// there: title, artist, album, length.
     pub songs: HashMap<u64, SongKey>,
+    /// Size of each synced track's file, as sent.
+    pub sizes: HashMap<u64, u64>,
 }
 
 /// What a song is, to tell copies of it apart from other songs: its name,
@@ -584,9 +586,25 @@ pub fn read_library(db: &Path) -> rusqlite::Result<PhoneLibrary> {
     } else {
         HashMap::new()
     };
+    let sizes = if has(&conn, "item_extra", Some("file_size")) {
+        let mut q = conn.prepare(&format!(
+            "SELECT s.{sync_id}, e.file_size FROM {sync_table} s
+             JOIN item_extra e ON e.item_pid = s.{sync_join} WHERE s.{sync_id} != 0"
+        ))?;
+        let rows = q.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, i64>(1)?.max(0) as u64,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    } else {
+        HashMap::new()
+    };
     Ok(PhoneLibrary {
         incomplete,
         songs,
+        sizes,
         db_pid,
         primary_container_pid,
         anchor: anchor.trim().parse().unwrap_or(0),
@@ -830,6 +848,18 @@ pub fn run(
                 .push(format!("{}: file not found", track_name(t)));
         }
     }
+    // Videos on the phone whose device copy has changed since (subtitles
+    // added or changed, or the copy made again for another device) are
+    // sent again, as an interrupted song would be.
+    let cache = profile::cache_dir().map_err(|e| e.to_string())?;
+    let mut phone = phone;
+    phone.incomplete.extend(changed_videos(
+        &plan,
+        &phone,
+        &cache,
+        remap,
+        profile.video_target(),
+    ));
     let changes = changes(&plan, &phone, lib, profile.remove_others);
     // Keep what the phone counted before the session resets it; plays of a
     // copy another library put there count for the library's song.
@@ -844,13 +874,18 @@ pub fn run(
             changes.extra_on_phone
         ));
     }
+    // Every chosen playlist, not only those sent this time.
+    report.playlists = plan
+        .playlists
+        .iter()
+        .filter(|(p, _)| p.persistent_id.is_some())
+        .count();
     if changes.is_empty() {
         report.songs = report.kept;
         return Ok(report);
     }
 
     // Convert what's new, then describe each song to send.
-    let cache = profile::cache_dir().map_err(|e| e.to_string())?;
     let new: HashSet<u64> = changes.inserts.iter().map(|t| t.persistent_id).collect();
     let (mut todo, _) = transcode::jobs(&plan, &cache, remap);
     todo.retain(|j| new.contains(&j.track.persistent_id));
@@ -1203,13 +1238,55 @@ pub fn run(
     outcome?;
     report.removed = changes.removals.len();
     report.songs = report.kept + report.copied;
-    // Every chosen playlist, not only those sent this time.
-    report.playlists = plan
-        .playlists
-        .iter()
-        .filter(|(p, _)| p.persistent_id.is_some())
-        .count();
     Ok(report)
+}
+
+/// Videos on the phone to send again: their device copy has subtitles that
+/// are out of date, or isn't the size of the file the phone has.
+fn changed_videos(
+    plan: &sync::Plan,
+    phone: &PhoneLibrary,
+    cache: &std::path::Path,
+    remap: &Remap,
+    target: transcode::VideoTarget,
+) -> Vec<u64> {
+    plan.items
+        .iter()
+        .filter(|i| i.action == Action::Video && phone.tracks.contains(&i.track.persistent_id))
+        .filter(|i| {
+            let id = i.track.persistent_id;
+            let copy = transcode::video_path(cache, i.track, target);
+            let Some(source) = i.track.location.as_ref().map(|l| remap.apply(l)) else {
+                return false;
+            };
+            // Without a copy here, nothing says it changed.
+            let Ok(meta) = std::fs::metadata(&copy) else {
+                return false;
+            };
+            subtitles_changed(&copy, &source)
+                || phone.sizes.get(&id).is_some_and(|&size| size != meta.len())
+        })
+        .map(|i| i.track.persistent_id)
+        .collect()
+}
+
+/// Whether a device copy of a video lacks the subtitles the video has now.
+/// A copy made before betterTunes did subtitles has no list of them: when
+/// the video has none, the empty list is written, so it isn't sent again.
+fn subtitles_changed(copy: &std::path::Path, source: &std::path::Path) -> bool {
+    use bettertunes_core::subtitles;
+    if subtitles::cached_current(copy, source) {
+        return false;
+    }
+    let marker = subtitles::marker(copy);
+    if !marker.exists()
+        && subtitles::files_for(source).is_empty()
+        && subtitles::embedded(source).is_empty()
+    {
+        let _ = std::fs::write(&marker, subtitles::marker_text(&[]));
+        return false;
+    }
+    true
 }
 
 /// Uploads what the device asked for of one song and returns the path to

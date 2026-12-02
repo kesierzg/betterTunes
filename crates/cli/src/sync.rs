@@ -706,6 +706,9 @@ fn list_tracks(plan: &Plan, out: &mut impl Write) -> io::Result<()> {
     for item in &plan.items {
         let action = match item.action {
             Action::Copy => "copy       ".to_owned(),
+            Action::Convert {
+                kbps: sync::ALAC_16,
+            } => "alac 16-bit".to_owned(),
             Action::Convert { kbps } => format!("aac {kbps:<7}"),
             Action::Video => "video      ".to_owned(),
         };

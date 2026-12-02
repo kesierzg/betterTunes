@@ -21,7 +21,7 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes | iPhone OS 1.1.2 |
 | **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; unticked songs and playlists removed; play counts back with `bt pull`. The device must have been synced by iTunes once | iPhone OS 3.1.3: songs play with their covers |
 | **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; unticked songs and playlists removed; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 10.3.3 |
-| **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video | Database copies only, not a real iPod yet |
+| **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video; hi-res lossless made 16-bit | iPod 3G (firmware 2.3) over USB, with a database iTunes 12.8 wrote |
 | **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 6.1.3 |
 | **Voice memos** (iOS 5+) | Copy off, add, delete | iOS 6.1.3 |
 | **Apps** (iOS 5+) | List, install, remove; back up as .ipa and app data; put data back | Install on iOS 6.1.3 |
@@ -294,6 +294,10 @@ betterTunes finds it under `/Volumes` or `/media`.
 - **Backups.** The old iTunesDB and ArtworkDB are backed up first (the last
   ten are kept).
 - **Covers and videos.** The iPod video also gets them.
+- **Hi-res lossless.** Classic iPods skip Apple Lossless, WAV and AIFF
+  above 16-bit or 48 kHz. Those are converted to 16-bit Apple Lossless at
+  44.1 or 48 kHz (still lossless at CD quality), whatever the conversion
+  setting. Bit depth and rate come from the file's header.
 
 ### Videos
 
@@ -313,6 +317,24 @@ Anything else is re-encoded to H.264 and AAC at the device's limit:
 | iPod touch 1G, iPhone, 3G/3GS, iPod video | 640x480, H.264 Baseline 3.0 |
 | iPhone 4, iPod touch 4, iPad 1 | 1280x720, H.264 Main 3.1 |
 | iPhone 4S, iPad 2 and later | 1920x1080, H.264 High 4.1 |
+
+Subtitles go in as tracks the Videos app offers (its speech bubble
+button):
+
+- **Inside the video.** Text subtitles (SubRip, ASS, WebVTT, as in most
+  `.mkv` files) keep their language and name. Picture subtitles (Blu-ray
+  PGS, DVD VobSub) can't become text and are left out.
+- **Beside it.** Files named after the video (`Show.S01E01.srt`,
+  `Show.S01E01.pl.srt`), and files in a `Subs`, `Subtitles` or `Napisy`
+  folder next to it: in a subfolder named after the video, or loose when
+  it's the only video in its folder (`Subs/English.srt`,
+  `Subs/SDH.eng.HI.srt`). SubRip, ASS, WebVTT, and MicroDVD or MPL2 in
+  `.txt` or `.sub` files.
+- **Languages** come from the file name (`pl`, `eng`, `English`, `Polski`).
+  Files that aren't UTF-8 are read in their language's usual code page
+  (cp1250 for Polish, cp1251 for Russian, and so on).
+- Adding or changing a subtitle file later rewraps the converted copy;
+  the video isn't encoded again.
 
 ### Photos and voice memos
 

@@ -18,6 +18,7 @@ pub mod plist_xml;
 pub mod profile;
 pub mod pull;
 pub mod subsonic;
+pub mod subtitles;
 pub mod sync;
 pub mod text;
 pub mod transcode;

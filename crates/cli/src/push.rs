@@ -806,6 +806,7 @@ pub(crate) fn db_track(
         ("mp3", _) => "MPEG audio file",
         ("wav", _) => "WAV audio file",
         ("aif" | "aiff", _) => "AIFF audio file",
+        (_, Some(sync::ALAC_16)) => "Apple Lossless audio file",
         (_, None) if t.bit_rate.is_some_and(|r| r > 500) => "Apple Lossless audio file",
         _ => "AAC audio file",
     };
@@ -846,7 +847,14 @@ pub(crate) fn db_track(
         disc_number: t.disc_number.map_or(0, u32::from),
         disc_count: t.disc_count.map_or(0, u32::from),
         year: t.year.unwrap_or(0),
-        bit_rate: kbps.or(t.bit_rate).unwrap_or(0),
+        bit_rate: match kbps {
+            // Lossless: what the file came to.
+            Some(sync::ALAC_16) => t
+                .duration_ms
+                .filter(|&ms| ms > 0)
+                .map_or(0, |ms| (size * 8 / u64::from(ms)) as u32),
+            _ => kbps.or(t.bit_rate).unwrap_or(0),
+        },
         sample_rate,
         added: now,
         artwork: None,

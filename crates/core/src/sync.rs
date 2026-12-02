@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 pub const AAC_RATES: [u32; 6] = [128, 160, 192, 224, 256, 320];
 /// Rate for formats that must be converted when conversion is off.
 pub const FALLBACK_KBPS: u32 = 256;
+/// `Action::Convert { kbps: ALAC_16 }`: lossless still, but 16-bit at 44.1
+/// or 48 kHz, for classic iPods, which skip songs above that.
+pub const ALAC_16: u32 = 0;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -390,6 +393,14 @@ fn decide(
 /// about 10% above the nominal rate (measured: 1078 MB for a 976 MB nominal
 /// playlist), and the container adds a little.
 pub fn estimate_aac_size(t: &Track, kbps: u32) -> u64 {
+    if kbps == ALAC_16 {
+        // At most the size of 16-bit 44.1 kHz stereo PCM; usually ~60%.
+        let raw = t.duration_ms.map(|ms| u64::from(ms) * 1411 / 8);
+        return match (raw, t.size) {
+            (Some(r), Some(s)) => r.min(s),
+            (r, s) => r.or(s).unwrap_or(0),
+        };
+    }
     match t.duration_ms {
         Some(ms) => u64::from(ms) * u64::from(kbps) / 8 * 112 / 100,
         None => t.size.unwrap_or(0),

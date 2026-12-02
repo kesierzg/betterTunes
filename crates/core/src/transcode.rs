@@ -59,8 +59,9 @@ impl Encoder {
             .find(|e| !(ffmpeg_only && **e == Encoder::AfConvert))
     }
 
-    /// Encodes `source` to AAC at `kbps` into `dest` (an .m4a file). Writes to
-    /// a temporary file first, so `dest` is never left half-written.
+    /// Encodes `source` to AAC at `kbps` into `dest` (an .m4a file), or
+    /// with `kbps` `sync::ALAC_16` to 16-bit Apple Lossless. Writes to a
+    /// temporary file first, so `dest` is never left half-written.
     pub fn convert(
         &self,
         source: &Path,
@@ -77,8 +78,30 @@ impl Encoder {
             sample_rate
                 .filter(|&r| r > 48_000)
                 .map(|r| if r % 44_100 == 0 { 44_100 } else { 48_000 });
+        let alac = kbps == crate::sync::ALAC_16;
         let mut cmd;
         match self {
+            Encoder::AfConvert if alac => {
+                // Flag 1: from 16-bit samples.
+                let format = match resample {
+                    Some(rate) => format!("alac@{rate}/1"),
+                    None => "alac/1".into(),
+                };
+                cmd = Command::new("/usr/bin/afconvert");
+                cmd.args(["-f", "m4af", "-d", &format])
+                    .arg(source)
+                    .arg(&tmp);
+            }
+            Encoder::Ffmpeg(_) if alac => {
+                cmd = Command::new("ffmpeg");
+                cmd.args(["-nostdin", "-hide_banner", "-v", "error", "-y", "-i"])
+                    .arg(source)
+                    .args(["-map", "0:a:0", "-c:a", "alac", "-sample_fmt", "s16p"]);
+                if let Some(r) = resample {
+                    cmd.args(["-ar", &r.to_string()]);
+                }
+                cmd.args(["-f", "ipod"]).arg(&tmp);
+            }
             Encoder::AfConvert => {
                 let format = match resample {
                     Some(r) => format!("aac@{r}"),
@@ -244,8 +267,15 @@ impl VideoTarget {
         max_kbps: 8000,
     };
 
-    /// For a device by its product type ("iPad4,1", "iPod1,1").
+    /// For a device by its product type ("iPad4,1", "iPod1,1") or the
+    /// marketing name profiles keep ("iPhone 5", "iPod touch (4th
+    /// generation)").
     pub fn for_product(product: &str) -> VideoTarget {
+        if !product.contains(',') {
+            if let Some(target) = VideoTarget::for_name(product) {
+                return target;
+            }
+        }
         let (family, major) = product
             .split_once(|c: char| c.is_ascii_digit())
             .map(|(f, _)| {
@@ -263,6 +293,134 @@ impl VideoTarget {
             // Classic iPods and anything unknown.
             _ => VideoTarget::SD,
         }
+    }
+}
+
+/// Bits per sample and sample rate of a lossless file, from its header:
+/// the ALAC cookie of an .m4a, the `fmt ` chunk of a WAV, the `COMM` chunk
+/// of an AIFF.
+pub fn pcm_format(path: &Path) -> Option<(u16, u32)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 12];
+    f.read_exact(&mut head).ok()?;
+    let be32 = |b: &[u8]| u32::from_be_bytes(b[..4].try_into().unwrap());
+    let le32 = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
+    if &head[..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        loop {
+            let mut chunk = [0u8; 8];
+            f.read_exact(&mut chunk).ok()?;
+            let size = le32(&chunk[4..]);
+            if &chunk[..4] == b"fmt " {
+                let mut fmt = [0u8; 16];
+                f.read_exact(&mut fmt).ok()?;
+                return Some((u16::from_le_bytes([fmt[14], fmt[15]]), le32(&fmt[4..])));
+            }
+            f.seek(SeekFrom::Current(i64::from(size + size % 2))).ok()?;
+        }
+    }
+    if &head[..4] == b"FORM" && matches!(&head[8..12], b"AIFF" | b"AIFC") {
+        loop {
+            let mut chunk = [0u8; 8];
+            f.read_exact(&mut chunk).ok()?;
+            let size = be32(&chunk[4..]);
+            if &chunk[..4] == b"COMM" {
+                let mut comm = [0u8; 18];
+                f.read_exact(&mut comm).ok()?;
+                let bits = u16::from_be_bytes([comm[6], comm[7]]);
+                // 80-bit extended float.
+                let exp = i32::from(u16::from_be_bytes([comm[8], comm[9]]) & 0x7fff);
+                let mantissa = u64::from_be_bytes(comm[10..18].try_into().unwrap());
+                let shift = 16383 + 63 - exp;
+                let rate = if (0..64).contains(&shift) {
+                    mantissa >> shift
+                } else {
+                    0
+                };
+                return Some((bits, rate as u32));
+            }
+            f.seek(SeekFrom::Current(i64::from(size + size % 2))).ok()?;
+        }
+    }
+    // MP4: walk moov/trak/mdia/minf/stbl/stsd to the ALAC entry.
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut end = len;
+    let mut at = 0u64;
+    for want in [&b"moov"[..], b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
+        loop {
+            if at + 8 > end {
+                return None;
+            }
+            f.seek(SeekFrom::Start(at)).ok()?;
+            let mut h = [0u8; 16];
+            f.read_exact(&mut h[..8]).ok()?;
+            let (mut size, mut header) = (u64::from(be32(&h)), 8);
+            if size == 1 {
+                f.read_exact(&mut h[8..]).ok()?;
+                size = u64::from_be_bytes(h[8..16].try_into().unwrap());
+                header = 16;
+            } else if size == 0 {
+                size = end - at;
+            }
+            if size < header {
+                return None;
+            }
+            if &h[4..8] == want {
+                end = at + size;
+                at += header;
+                break;
+            }
+            at += size;
+        }
+    }
+    // stsd: version and flags, entry count, then the first entry.
+    let mut stsd = vec![0u8; usize::try_from((end - at).min(4096)).ok()?];
+    f.seek(SeekFrom::Start(at)).ok()?;
+    f.read_exact(&mut stsd).ok()?;
+    let entry = stsd.get(8..)?;
+    if entry.get(4..8)? != b"alac" {
+        return None;
+    }
+    // The entry's own header and audio fields take 36 bytes; the ALAC
+    // cookie atom follows: size, "alac", version, frame length,
+    // compatible version, bit depth, ..., sample rate at 32.
+    let cookie = entry.get(36..)?;
+    if cookie.get(4..8)? != b"alac" {
+        return None;
+    }
+    let bits = u16::from(*cookie.get(17)?);
+    let rate = be32(cookie.get(32..36)?);
+    Some((bits, rate))
+}
+
+impl VideoTarget {
+    fn for_name(name: &str) -> Option<VideoTarget> {
+        if let Some(generation) = name
+            .strip_prefix("iPod touch (")
+            .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            return Some(match generation {
+                0..=3 => VideoTarget::SD,
+                4 => VideoTarget::HD720,
+                _ => VideoTarget::HD1080,
+            });
+        }
+        if let Some(rest) = name.strip_prefix("iPhone") {
+            return Some(match rest.trim() {
+                "" | "3G" | "3GS" => VideoTarget::SD,
+                "4" => VideoTarget::HD720,
+                _ => VideoTarget::HD1080,
+            });
+        }
+        if let Some(rest) = name.strip_prefix("iPad") {
+            return Some(match rest.trim() {
+                "" => VideoTarget::HD720,
+                _ => VideoTarget::HD1080,
+            });
+        }
+        None
     }
 }
 
@@ -288,7 +446,7 @@ pub fn video_jobs<'a>(
         };
         let source = remap.apply(location);
         let dest = video_path(cache, item.track, target);
-        if is_fresh(&dest, &source) {
+        if is_fresh(&dest, &source) && crate::subtitles::cached_current(&dest, &source) {
             cached += 1;
         } else {
             todo.push(Job {
@@ -393,7 +551,175 @@ fn parse_probe(video: &str, audio: &str) -> Streams {
 /// `target` plays, AAC-LC audio. Streams that already fit are copied as
 /// they are; the rest are re-encoded (x264, or Apple's encoder through
 /// ffmpeg when x264 is missing). Needs ffmpeg.
+///
+/// Text subtitles inside the video and in files beside it go in as timed
+/// text tracks (see `subtitles`). A copy already made from the same video
+/// only has its subtitles replaced, without encoding it again.
 pub fn prepare_video(source: &Path, dest: &Path, target: VideoTarget) -> Result<()> {
+    use crate::subtitles;
+    let files = subtitles::files_for(source);
+    let mut subs = subtitles::embedded(source);
+    subs.extend(files.iter().map(|f| subtitles::from_file(f, source)));
+    if is_fresh(dest, source) {
+        // Made before, by a version without subtitles or with other files.
+        let has_old = probe_subtitle_count(dest) > 0;
+        if !subs.is_empty() || has_old {
+            remux_subtitles(source, dest, &subs)?;
+        }
+    } else {
+        encode_video(source, dest, target, &subs)?;
+    }
+    std::fs::write(subtitles::marker(dest), subtitles::marker_text(&files))?;
+    Ok(())
+}
+
+/// How many subtitle streams a file has.
+fn probe_subtitle_count(path: &Path) -> usize {
+    Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "s",
+            "-show_entries",
+            "stream=index",
+        ])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+        .unwrap_or(0)
+}
+
+/// The video's frame rate, for MicroDVD subtitles that count frames.
+fn frame_rate(path: &Path) -> Option<String> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+        .args(["stream=avg_frame_rate", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .ok()?;
+    let rate = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let (n, d) = rate.split_once('/')?;
+    let (n, d): (f64, f64) = (n.parse().ok()?, d.parse().ok()?);
+    (n > 0.0 && d > 0.0).then(|| format!("{:.3}", n / d))
+}
+
+/// Adds the subtitle files as inputs of an ffmpeg command, after its
+/// first inputs (`embedded_input` is the one holding the embedded
+/// streams), and returns the `-map`s that pick them, to come after the
+/// video's and audio's.
+fn subtitle_inputs(
+    cmd: &mut Command,
+    subs: &[crate::subtitles::Subtitle],
+    source: &Path,
+    embedded_input: usize,
+) -> Vec<String> {
+    use crate::subtitles::Source;
+    let fps = subs
+        .iter()
+        .any(|s| s.format == Some("microdvd"))
+        .then(|| frame_rate(source))
+        .flatten();
+    let mut next_input = embedded_input + 1;
+    let mut maps = Vec::new();
+    for sub in subs {
+        match &sub.source {
+            Source::Embedded(n) => maps.push(format!("{embedded_input}:s:{n}")),
+            Source::File(path) => {
+                if let Some(charset) = sub.charset {
+                    cmd.args(["-sub_charenc", charset]);
+                }
+                if let Some(format) = sub.format {
+                    cmd.args(["-f", format]);
+                    if format == "microdvd" {
+                        if let Some(fps) = &fps {
+                            cmd.args(["-subfps", fps]);
+                        }
+                    }
+                }
+                cmd.arg("-i").arg(path);
+                maps.push(format!("{next_input}:0"));
+                next_input += 1;
+            }
+        }
+    }
+    maps
+}
+
+fn add_maps(cmd: &mut Command, maps: &[String]) {
+    for m in maps {
+        cmd.args(["-map", m]);
+    }
+}
+
+/// Output options for the subtitle tracks: timed text, with languages and
+/// titles, none shown unless chosen.
+fn subtitle_outputs(cmd: &mut Command, subs: &[crate::subtitles::Subtitle]) {
+    if subs.is_empty() {
+        return;
+    }
+    cmd.args(["-c:s", "mov_text", "-disposition:s", "0"]);
+    for (i, sub) in subs.iter().enumerate() {
+        if let Some(lang) = &sub.language {
+            cmd.arg(format!("-metadata:s:s:{i}"))
+                .arg(format!("language={lang}"));
+        }
+        if let Some(title) = &sub.title {
+            // MP4 keeps a track's name as its handler name.
+            cmd.arg(format!("-metadata:s:s:{i}"))
+                .arg(format!("handler_name={title}"));
+        }
+    }
+}
+
+/// Replaces the subtitles of a copy made before: its video and audio are
+/// copied as they are.
+fn remux_subtitles(source: &Path, dest: &Path, subs: &[crate::subtitles::Subtitle]) -> Result<()> {
+    use crate::subtitles::Source;
+    let tmp = dest.with_extension("part.m4v");
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-hide_banner", "-v", "error", "-y", "-i"])
+        .arg(dest);
+    let embedded = subs.iter().any(|s| matches!(s.source, Source::Embedded(_)));
+    let mut inputs_before_files = 0;
+    if embedded {
+        cmd.arg("-i").arg(source);
+        inputs_before_files = 1;
+    }
+    let maps = subtitle_inputs(&mut cmd, subs, source, inputs_before_files);
+    cmd.args(["-map", "0:v", "-map", "0:a?"]);
+    add_maps(&mut cmd, &maps);
+    cmd.args(["-c:v", "copy", "-c:a", "copy"]);
+    subtitle_outputs(&mut cmd, subs);
+    cmd.args(["-movflags", "+faststart", "-f", "ipod"])
+        .arg(&tmp);
+    run_ffmpeg(cmd, source, &tmp)?;
+    std::fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+fn run_ffmpeg(mut cmd: Command, source: &Path, tmp: &Path) -> Result<()> {
+    let out = cmd
+        .output()
+        .map_err(|e| Error::format(format!("ffmpeg: {e} (is it installed?)")))?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(tmp);
+        return Err(Error::format(format!(
+            "ffmpeg failed on {}: {}",
+            source.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn encode_video(
+    source: &Path,
+    dest: &Path,
+    target: VideoTarget,
+    subs: &[crate::subtitles::Subtitle],
+) -> Result<()> {
     let streams = probe(source)?;
     if streams.video.is_none() {
         return Err(Error::format(format!("{} has no video", source.display())));
@@ -404,8 +730,10 @@ pub fn prepare_video(source: &Path, dest: &Path, target: VideoTarget) -> Result<
     let tmp = dest.with_extension("part.m4v");
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-nostdin", "-hide_banner", "-v", "error", "-y", "-i"])
-        .arg(source)
-        .args(["-map", "0:v:0", "-map", "0:a:0?"]);
+        .arg(source);
+    let maps = subtitle_inputs(&mut cmd, subs, source, 0);
+    cmd.args(["-map", "0:v:0", "-map", "0:a:0?"]);
+    add_maps(&mut cmd, &maps);
     if streams.video_fits(target) {
         cmd.args(["-c:v", "copy"]);
     } else {
@@ -439,19 +767,10 @@ pub fn prepare_video(source: &Path, dest: &Path, target: VideoTarget) -> Result<
     } else {
         cmd.args(["-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000"]);
     }
+    subtitle_outputs(&mut cmd, subs);
     cmd.args(["-movflags", "+faststart", "-f", "ipod"])
         .arg(&tmp);
-    let out = cmd
-        .output()
-        .map_err(|e| Error::format(format!("ffmpeg: {e} (is it installed?)")))?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(Error::format(format!(
-            "ffmpeg failed on {}: {}",
-            source.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
+    run_ffmpeg(cmd, source, &tmp)?;
     std::fs::rename(&tmp, dest)?;
     Ok(())
 }
@@ -499,8 +818,13 @@ fn video_encoders() -> Vec<&'static str> {
 
 /// Where the converted copy of `track` at `kbps` lives.
 pub fn cached_path(cache: &Path, track: &Track, kbps: u32) -> PathBuf {
+    let folder = if kbps == crate::sync::ALAC_16 {
+        "alac-16".to_owned()
+    } else {
+        format!("aac-{kbps}")
+    };
     cache
-        .join(format!("aac-{kbps}"))
+        .join(folder)
         .join(format!("{:016X}.m4a", track.persistent_id))
 }
 
@@ -539,6 +863,45 @@ mod tests {
         assert_eq!(VideoTarget::for_product("iPad4,1"), VideoTarget::HD1080);
         assert_eq!(VideoTarget::for_product("iPhone7,2"), VideoTarget::HD1080);
         assert_eq!(VideoTarget::for_product("iPod video"), VideoTarget::SD);
+    }
+
+    #[test]
+    #[ignore = "needs ffmpeg"]
+    fn reads_bit_depth_and_rate_and_makes_16_bit_alac() {
+        let dir = std::env::temp_dir().join(format!("bt-pcm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, args: &[&str]| {
+            let path = dir.join(name);
+            let ok = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("sine=f=440:sample_rate=96000")
+                .args(["-t", "1", "-ac", "2"])
+                .args(args)
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            path
+        };
+        let wav = make("a.wav", &["-c:a", "pcm_s24le"]);
+        let aiff = make("a.aiff", &["-c:a", "pcm_s16be", "-ar", "44100"]);
+        let alac = make("a.m4a", &["-c:a", "alac", "-sample_fmt", "s32p"]);
+        assert_eq!(pcm_format(&wav), Some((24, 96_000)));
+        assert_eq!(pcm_format(&aiff), Some((16, 44_100)));
+        assert_eq!(pcm_format(&alac), Some((24, 96_000)));
+        let out = dir.join("out.m4a");
+        Encoder::Ffmpeg("aac".into())
+            .convert(&alac, &out, crate::sync::ALAC_16, Some(96_000))
+            .unwrap();
+        assert_eq!(pcm_format(&out), Some((16, 48_000)));
+        if cfg!(target_os = "macos") {
+            Encoder::AfConvert
+                .convert(&wav, &out, crate::sync::ALAC_16, Some(96_000))
+                .unwrap();
+            assert_eq!(pcm_format(&out), Some((16, 48_000)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Encodes a short test clip; needs ffmpeg.
@@ -583,6 +946,22 @@ mod tests {
         assert!(video_frame(&dest, 1000).is_some());
         assert_eq!(s.video.as_ref().map(|v| (v.3, v.4)), Some((640, 360)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn picks_video_targets_by_product_or_name() {
+        let t = VideoTarget::for_product;
+        assert_eq!(t("iPhone5,2"), VideoTarget::HD1080);
+        assert_eq!(t("iPhone 5"), VideoTarget::HD1080);
+        assert_eq!(t("iPhone 4S"), VideoTarget::HD1080);
+        assert_eq!(t("iPhone 4"), VideoTarget::HD720);
+        assert_eq!(t("iPhone 3G"), VideoTarget::SD);
+        assert_eq!(t("iPhone"), VideoTarget::SD);
+        assert_eq!(t("iPod touch (1st generation)"), VideoTarget::SD);
+        assert_eq!(t("iPod touch (4th generation)"), VideoTarget::HD720);
+        assert_eq!(t("iPod touch (5th generation)"), VideoTarget::HD1080);
+        assert_eq!(t("iPad4,1"), VideoTarget::HD1080);
+        assert_eq!(t("iPod (P9460)"), VideoTarget::SD);
     }
 
     #[test]
