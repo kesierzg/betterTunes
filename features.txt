@@ -6,6 +6,7 @@ most important:
 - automatically sync photos when plugged
 - wifi sync
 - add subtitles to videos
+- auto convert songs to 16/44.1 because they dont work good with old ipods eg 2003
 
 future:
 - file manager over AFC/AFC2

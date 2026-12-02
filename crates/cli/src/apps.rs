@@ -4,8 +4,9 @@
 //! - IPA backups: iOS 6 and older pack the app themselves ("Archive");
 //!   later firmware only hands out the app bundle through a jailbreak's
 //!   afc2, which betterTunes zips into an IPA. App Store apps stay
-//!   encrypted: they reinstall on devices of the same Apple ID (or anywhere
-//!   with AppSync).
+//!   encrypted: they install anywhere with AppSync, but only launch where
+//!   the Apple ID that bought them is signed in. Decrypting them (Clutch,
+//!   bfdecrypt) runs on the device itself and isn't done here.
 //! - Data backups copy the app's container (Documents, Library; not caches
 //!   or tmp), through house arrest, or afc2 where the device won't vend it
 //!   (iOS 8.3 and later, apps that don't share files).

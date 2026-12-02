@@ -239,9 +239,12 @@ pub fn container(device: &Device, id: &str, documents_only: bool) -> Result<Afc>
     let reply = read_message(&mut stream)?;
     if let Some(e) = reply.get("Error").and_then(Value::as_string) {
         let why = match e {
-            "InstallationLookupFailed" => format!("{e}: no such app"),
-            // iOS 8.3 and later.
-            "InstallationLookupFailed " | "PermissionDenied" | "AccessDenied" => format!(
+            // iOS 8.3 and later answer this for installed apps that don't
+            // share files too (seen on 8.4.1).
+            "InstallationLookupFailed" => format!(
+                "{e}: no such app, or one that doesn't share files: iOS 8.3 and later only open the data of apps that do (a jailbreak's afc2 opens any)"
+            ),
+            "PermissionDenied" | "AccessDenied" => format!(
                 "{e}: the device only opens the data of apps that share files (or with a jailbreak's afc2)"
             ),
             _ => e.to_owned(),

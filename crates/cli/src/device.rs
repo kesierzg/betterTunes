@@ -254,10 +254,26 @@ pub(crate) fn print_info(
 }
 
 pub(crate) fn pick(wanted: Option<&str>) -> Option<Device> {
+    let matching = |d: &Device| wanted.is_none_or(|w| d.udid.starts_with(w));
     let mut devices: Vec<_> = find_devices(|e| eprintln!("bt: {e}"))
         .into_iter()
-        .filter(|d| wanted.is_none_or(|w| d.udid.starts_with(w)))
+        .filter(matching)
         .collect();
+    // A device on Wi-Fi sometimes misses one discovery (an iPhone 5 on iOS
+    // 8.4.1 right after an app install): look again for one asked for by
+    // name that is set up for Wi-Fi.
+    let on_wifi = wanted.is_some_and(|w| {
+        bettertunes_device::wifi::known()
+            .values()
+            .any(|u| u.starts_with(w))
+    });
+    for _ in 0..3 {
+        if !devices.is_empty() || !on_wifi {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        devices = find_devices(|_| {}).into_iter().filter(matching).collect();
+    }
     match devices.len() {
         1 => devices.pop(),
         0 => {
