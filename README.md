@@ -20,7 +20,7 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 |---|---|---|
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes | iPhone OS 1.1.2 |
 | **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; unticked songs and playlists removed; play counts back with `bt pull`. The device must have been synced by iTunes once | iPhone OS 3.1.3: songs play with their covers |
-| **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; unticked songs and playlists removed; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 10.3.3 |
+| **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; unticked songs and playlists removed; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 8.4.1, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video; hi-res lossless made 16-bit | iPod 3G (firmware 2.3) over USB, with a database iTunes 12.8 wrote |
 | **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 6.1.3 |
 | **Voice memos** (iOS 5+) | Copy off, add, delete | iOS 6.1.3 |
@@ -138,6 +138,12 @@ bt apps install a.ipa b.ipa
 bt apps uninstall NAME
 bt apps backup DIR [NAME ...] [--data-only | --no-data]
 bt apps restore-data NAME DIR
+
+# Files
+bt files ls [-R] [PATH]            # --root: whole filesystem (afc2); --app ID: an app's files
+bt files get PATH ... [--to DIR]
+bt files put FILE ... --to DIR
+bt files mkdir PATH | mv FROM TO | rm PATH ...
 
 # The device
 bt device info
@@ -379,6 +385,15 @@ Apps go through the device's installer and app-container services, as
 - **Data backups.** These copy Documents and Library without caches. From
   iOS 8.3 the device opens only the containers of apps that share files,
   unless it has afc2.
+
+### Files
+
+`bt files` browses the device's files over AFC: `ls [-R]`, `get`, `put`,
+`mkdir`, `mv` and `rm` (which asks first). It opens the media area (what
+iTunes shows as the device's disk: `DCIM`, `iTunes_Control`, `Books`, ...)
+by default, the whole filesystem with `--root` (a jailbreak's afc2), or an
+app's files with `--app ID` (by bundle ID or name). Paths start at the top
+of the place opened and can't climb out of an app's folder.
 
 ### Bringing changes back
 

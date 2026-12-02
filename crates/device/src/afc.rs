@@ -250,19 +250,31 @@ impl Afc {
     }
 
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
-        let handle = self.open(path, MODE_READ_ONLY)?.to_le_bytes().to_vec();
         let mut contents = Vec::new();
+        self.read_file_to(path, &mut contents)?;
+        Ok(contents)
+    }
+
+    /// Copies a file into `out` a chunk at a time. Returns the bytes read.
+    pub fn read_file_to(&mut self, path: &str, mut out: impl std::io::Write) -> Result<u64> {
+        let handle = self.open(path, MODE_READ_ONLY)?.to_le_bytes().to_vec();
+        let mut total = 0;
         let result = loop {
             let mut args = handle.clone();
             args.extend(READ_CHUNK.to_le_bytes());
             match self.request(OP_FILE_READ, &args, &[]) {
                 Ok(chunk) if chunk.is_empty() => break Ok(()),
-                Ok(chunk) => contents.extend(chunk),
+                Ok(chunk) => {
+                    if let Err(e) = out.write_all(&chunk) {
+                        break Err(e.into());
+                    }
+                    total += chunk.len() as u64;
+                }
                 Err(e) => break Err(e),
             }
         };
         self.request(OP_FILE_CLOSE, &handle, &[])?;
-        result.map(|()| contents)
+        result.map(|()| total)
     }
 
     /// Sends a request and returns the data it got back, failing on a non-zero

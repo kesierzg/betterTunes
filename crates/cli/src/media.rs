@@ -925,7 +925,7 @@ fn read_memos(db: &Path) -> Result<Vec<Memo>, String> {
 }
 
 /// Local time parts of a Unix time: year, month, day, hour, minute, second.
-fn local_parts(unix: f64) -> (i32, u32, u32, u32, u32, u32) {
+pub(crate) fn local_parts(unix: f64) -> (i32, u32, u32, u32, u32, u32) {
     let t = unix as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: both pointers are valid for the call.

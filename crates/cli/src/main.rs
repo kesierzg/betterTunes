@@ -10,6 +10,7 @@ use std::process::ExitCode;
 mod apps;
 mod classic;
 mod device;
+mod files;
 mod iphone3;
 mod itlp;
 mod media;
@@ -90,6 +91,10 @@ enum Command {
     /// Apps: list, install and remove them, back up apps (IPA) and their
     /// data, put data back.
     Apps(apps::AppsArgs),
+    /// Files on the device: list, copy off and on, rename, delete. The
+    /// media area by default; `--root` the whole filesystem (afc2), `--app`
+    /// an app's files.
+    Files(files::FilesArgs),
     /// Stay running and act when a device is connected: copy its new photos
     /// to the folder `bt photos auto` set. Runs until stopped.
     Watch {
@@ -209,6 +214,7 @@ fn main() -> ExitCode {
         Command::Photos(args) => media::photos(args, out),
         Command::Memos(args) => media::memos(args, out),
         Command::Apps(args) => apps::run(args, out),
+        Command::Files(args) => files::run(args, out),
         Command::Watch {
             interval,
             install,
@@ -682,6 +688,7 @@ fn report(
         | Command::Photos(_)
         | Command::Memos(_)
         | Command::Apps(_)
+        | Command::Files(_)
         | Command::Watch { .. }
         | Command::Library { .. }
         | Command::Pull { .. } => {

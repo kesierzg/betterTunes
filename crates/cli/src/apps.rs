@@ -204,7 +204,7 @@ pub(crate) fn install_one(device: &Device, ipa: &Path, out: &mut impl Write) -> 
     result
 }
 
-fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
+pub(crate) fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
     if yes {
         return Ok(true);
     }

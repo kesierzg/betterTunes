@@ -633,10 +633,21 @@ fn summary(
     }
     let converted: Vec<_> = plan.converted().collect();
     let total = plan.total_size();
+    let videos = plan.videos().count();
+    let count =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let what = match (plan.items.len() - videos, videos) {
+        (songs, 0) => count(songs, "song", "songs"),
+        (0, videos) => count(videos, "video", "videos"),
+        (songs, videos) => format!(
+            "{}, {}",
+            count(songs, "song", "songs"),
+            count(videos, "video", "videos")
+        ),
+    };
     writeln!(
         out,
-        "Plan:       {} songs, {}{}",
-        plan.items.len(),
+        "Plan:       {what}, {}{}",
         size(total),
         if converted.is_empty() {
             String::new()
@@ -649,7 +660,12 @@ fn summary(
         }
     )?;
     if !plan.playlists.is_empty() {
-        writeln!(out, "            {} playlists", plan.playlists.len())?;
+        let n = plan.playlists.len();
+        writeln!(
+            out,
+            "            {n} {}",
+            if n == 1 { "playlist" } else { "playlists" }
+        )?;
     }
     if !plan.skipped.is_empty() {
         let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
