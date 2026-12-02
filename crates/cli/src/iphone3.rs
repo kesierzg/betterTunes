@@ -307,7 +307,11 @@ fn unchosen_playlists(
     chosen: &[DbPlaylist],
     remove_all: bool,
 ) -> HashSet<u64> {
-    let of_library: HashSet<u64> = lib.playlists.iter().filter_map(|p| p.persistent_id).collect();
+    let of_library: HashSet<u64> = lib
+        .playlists
+        .iter()
+        .filter_map(|p| p.persistent_id)
+        .collect();
     old.playlists
         .iter()
         .filter(|p| {
@@ -447,7 +451,8 @@ fn sync_with(
                 // Without a cover on the device but with one here: its
                 // record is written afresh too, so the cover goes on.
                 let needs_cover = t.artwork.is_none()
-                    && art.is_some_and(|(_, _, covers)| covers.contains_key(&c.track.persistent_id));
+                    && art
+                        .is_some_and(|(_, _, covers)| covers.contains_key(&c.track.persistent_id));
                 if rebuild || needs_cover {
                     // Written afresh where it is, keeping its IDs (it
                     // replaces its old record).

@@ -1777,7 +1777,10 @@ impl<'a> App<'a> {
         let mut lines = vec![Line::from(vec![
             Span::styled(" Conversion: ", Style::new().fg(Color::DarkGray)),
             Span::raw(cli::describe_conversion(p.conversion)),
-            Span::styled("   Other libraries' songs: ", Style::new().fg(Color::DarkGray)),
+            Span::styled(
+                "   Other libraries' songs: ",
+                Style::new().fg(Color::DarkGray),
+            ),
             Span::raw(if p.remove_others { "removed" } else { "kept" }),
         ])];
         let status = if let Some(path) = &self.installing {

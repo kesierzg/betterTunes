@@ -589,8 +589,9 @@ fn add_to_dcim_legacy(
     out: &mut impl Write,
 ) -> Result<Vec<String>, String> {
     let mut counter: plist::Dictionary = match afc.file_info(LEGACY_DCIM_COUNTER).map_err(fail)? {
-        Some(_) => plist::from_bytes(&afc.read_file(LEGACY_DCIM_COUNTER).map_err(fail)?)
-            .map_err(fail)?,
+        Some(_) => {
+            plist::from_bytes(&afc.read_file(LEGACY_DCIM_COUNTER).map_err(fail)?).map_err(fail)?
+        }
         None => plist::Dictionary::new(),
     };
     let existing = dcim_files(afc)?;
@@ -722,9 +723,10 @@ fn import_photos(
         return Err("no photos or videos found there".into());
     }
     let legacy = legacy_photos(device);
-    let heic = files
-        .iter()
-        .find(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("heic")));
+    let heic = files.iter().find(|f| {
+        f.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("heic"))
+    });
     if let (true, Some(f)) = (legacy, heic) {
         return Err(format!(
             "{} is HEIC, which iPhone OS before 5 can't show; convert it to JPEG first",

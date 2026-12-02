@@ -300,7 +300,16 @@ impl Write for &Connection {
                 "device stopped reading",
             ));
         }
-        let n = data.len().min(room).min(mss(&self.shared));
+        let n = {
+            let writer = lock(&self.shared.writer);
+            whole_packets_avoided(
+                data.len()
+                    .min(room)
+                    .min(USB_MTU - mux_header_len(writer.version) - TCP_HEADER),
+                mux_header_len(writer.version) + TCP_HEADER,
+                writer.ep.max_packet_size(),
+            )
+        };
         self.send_tcp(&state, TH_ACK, &data[..n])
             .map_err(io::Error::other)?;
         state.tx_seq = state.tx_seq.wrapping_add(n as u32);
@@ -324,9 +333,17 @@ impl Drop for Connection {
     }
 }
 
-/// Largest TCP payload per packet.
-fn mss(shared: &Shared) -> usize {
-    USB_MTU - mux_header_len(lock(&shared.writer).version) - TCP_HEADER
+/// How much of `wanted` bytes to send in one packet with `overhead` bytes of
+/// headers: one less when the packet would fill whole USB packets of
+/// `max_packet` bytes. Such a packet needs a zero-length packet after it,
+/// which doesn't reach an iPhone 5 on iOS 8 from macOS 10.13: the device
+/// then waits for the rest and the connection hangs.
+fn whole_packets_avoided(wanted: usize, overhead: usize, max_packet: usize) -> usize {
+    if wanted > 1 && max_packet > 0 && (overhead + wanted).is_multiple_of(max_packet) {
+        wanted - 1
+    } else {
+        wanted
+    }
 }
 
 fn mux_header_len(version: u32) -> usize {
@@ -355,6 +372,15 @@ impl Writer {
         }
         packet.extend(header);
         packet.extend(payload);
+        if trace() && protocol == PROTO_TCP && header.len() >= TCP_HEADER {
+            eprintln!(
+                "usb > seq {} ack {} flags {:#x} len {} (total {total})",
+                be32(header, 4),
+                be32(header, 8),
+                header[13],
+                payload.len()
+            );
+        }
         let zlp = total.is_multiple_of(self.ep.max_packet_size());
         self.transfer(packet)?;
         // A packet filling whole USB packets needs a zero-length packet to end it.
@@ -451,6 +477,12 @@ fn handle_packet(shared: &Shared, packet: &[u8]) {
     let ack = be32(th, 8);
     let flags = th[13];
     let window = u32::from(u16::from_be_bytes([th[14], th[15]])) << 8;
+    if trace() {
+        eprintln!(
+            "usb < seq {seq} ack {ack} flags {flags:#x} win {window} len {}",
+            payload.len()
+        );
+    }
 
     let Some(conn) = lock(&shared.conns).by_port.get(&dport).cloned() else {
         return;
@@ -513,6 +545,12 @@ fn version_header(major: u32, minor: u32) -> [u8; 12] {
     h
 }
 
+/// `BT_USB_TRACE=1` prints every TCP packet on a direct USB link.
+fn trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("BT_USB_TRACE").is_some())
+}
+
 fn be32(b: &[u8], at: usize) -> u32 {
     u32::from_be_bytes(b[at..at + 4].try_into().unwrap())
 }
@@ -534,5 +572,14 @@ mod tests {
         assert_eq!(h[12], 0x50);
         assert_eq!(h[13], TH_SYN);
         assert_eq!(&h[14..16], &[0x02, 0x00]);
+    }
+
+    #[test]
+    fn packets_never_fill_whole_usb_packets() {
+        // A full-size packet (16-byte mux header, 20-byte TCP header).
+        assert_eq!(whole_packets_avoided(49116, 36, 512), 49115);
+        assert_eq!(whole_packets_avoided(476, 36, 512), 475);
+        assert_eq!(whole_packets_avoided(100, 36, 512), 100);
+        assert_eq!(whole_packets_avoided(1, 511, 512), 1);
     }
 }

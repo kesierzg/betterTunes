@@ -264,7 +264,11 @@ pub fn changes<'a>(
             existing => playlists.push((id, p.name.clone(), members, existing.is_some())),
         }
     }
-    let of_library: HashSet<u64> = lib.playlists.iter().filter_map(|p| p.persistent_id).collect();
+    let of_library: HashSet<u64> = lib
+        .playlists
+        .iter()
+        .filter_map(|p| p.persistent_id)
+        .collect();
     let mut playlist_removals: Vec<(u64, String)> = phone
         .playlists
         .iter()
@@ -1199,7 +1203,12 @@ pub fn run(
     outcome?;
     report.removed = changes.removals.len();
     report.songs = report.kept + report.copied;
-    report.playlists = changes.playlists.len();
+    // Every chosen playlist, not only those sent this time.
+    report.playlists = plan
+        .playlists
+        .iter()
+        .filter(|(p, _)| p.persistent_id.is_some())
+        .count();
     Ok(report)
 }
 
