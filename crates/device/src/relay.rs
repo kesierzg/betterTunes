@@ -276,6 +276,10 @@ fn bridge_direct(client: UnixStream, conn: usb::Connection) {
         let conn = conn.clone();
         std::thread::spawn(move || {
             let _ = std::io::copy(&mut from_client, &mut &*conn);
+            // The client hung up: close the device's end too, which also
+            // ends the copy below. Some services act only on the hang-up
+            // (diagnostics_relay restarts the device then).
+            conn.close();
         })
     };
     let _ = std::io::copy(&mut &*conn, &mut to_client);

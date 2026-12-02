@@ -321,14 +321,23 @@ impl Write for &Connection {
     }
 }
 
-impl Drop for Connection {
-    fn drop(&mut self) {
+impl Connection {
+    /// Closes the connection on the device (with RST, as usbmuxd does) and
+    /// wakes anyone waiting to read or write. Dropping it does the same.
+    pub fn close(&self) {
         let mut state = lock(&self.conn.state);
         if state.phase == Phase::Open {
             let _ = self.send_tcp(&state, TH_RST, &[]);
             state.phase = Phase::Closed;
         }
         drop(state);
+        self.conn.changed.notify_all();
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.close();
         lock(&self.shared.conns).by_port.remove(&self.sport);
     }
 }
