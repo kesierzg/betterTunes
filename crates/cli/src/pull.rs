@@ -243,30 +243,92 @@ fn touch_plays(
 /// Ordinary playlists (not smart, not folders, not built-in) with their
 /// songs as library persistent IDs. Songs that didn't come from the library
 /// are left out.
+///
+/// iOS 9 and later keep a playlist's library ID in `sync_id` and its songs
+/// as `container_item` rows. Before that (seen on 5 to 8.4.1) the library
+/// ID is the `container_pid` of playlists marked `is_src_remote`, and the
+/// songs are item pids packed little-endian in `container_items`.
 fn read_playlists(db: &Path) -> rusqlite::Result<Vec<DevicePlaylist>> {
+    use crate::phone::has;
     let conn = rusqlite::Connection::open(db)?;
-    let mut containers = conn.prepare(
-        "SELECT container_pid, name, sync_id, is_src_remote FROM container
-         WHERE distinguished_kind = 0 AND is_hidden = 0 AND smart_is_folder = 0
-           AND smart_criteria IS NULL",
-    )?;
-    let mut items = conn.prepare(
-        "SELECT s.sync_id FROM container_item ci JOIN item_store s ON s.item_pid = ci.item_pid
-         WHERE ci.container_pid = ?1 AND s.sync_id != 0 ORDER BY ci.position",
-    )?;
+    let sync_column = if has(&conn, "container", Some("sync_id")) {
+        "sync_id"
+    } else {
+        "container_pid"
+    };
+    let mut filters = String::new();
+    for (column, test) in [
+        ("distinguished_kind", "distinguished_kind = 0"),
+        ("is_hidden", "is_hidden = 0"),
+        ("smart_is_folder", "smart_is_folder = 0"),
+        ("smart_criteria", "smart_criteria IS NULL"),
+    ] {
+        if has(&conn, "container", Some(column)) {
+            filters.push_str(" AND ");
+            filters.push_str(test);
+        }
+    }
+    let mut containers = conn.prepare(&format!(
+        "SELECT container_pid, name, {sync_column}, is_src_remote FROM container WHERE 1{filters}"
+    ))?;
     let rows: Vec<(i64, String, i64, i64)> = containers
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    let packed = !has(&conn, "container_item", None) && has(&conn, "container_items", None);
+    // Where each song's library ID is kept, as `phone::read_library` finds it.
+    let sync_table = if has(&conn, "item_store", Some("sync_id")) {
+        "item_store"
+    } else {
+        "item"
+    };
+    let sync_id = if has(&conn, sync_table, Some("sync_id")) {
+        "sync_id"
+    } else {
+        "item_pid"
+    };
+    let pid_to_sync: HashMap<i64, u64> = {
+        let mut q = conn.prepare(&format!(
+            "SELECT item_pid, {sync_id} FROM {sync_table} WHERE {sync_id} != 0"
+        ))?;
+        let map = q
+            .query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)))?
+            .collect::<rusqlite::Result<_>>()?;
+        map
+    };
+    let members = |pid: i64| -> rusqlite::Result<Vec<u64>> {
+        if packed {
+            let blob: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT item_pid_data FROM container_items WHERE container_pid = ?1",
+                    [pid],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            return Ok(blob
+                .unwrap_or_default()
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .filter_map(|c| pid_to_sync.get(&i64::from_le_bytes(*c)).copied())
+                .collect());
+        }
+        let mut q = conn.prepare_cached(
+            "SELECT item_pid FROM container_item WHERE container_pid = ?1 ORDER BY position",
+        )?;
+        let pids = q
+            .query_map([pid], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(pids
+            .into_iter()
+            .filter_map(|p| pid_to_sync.get(&p).copied())
+            .collect())
+    };
     rows.into_iter()
         .map(|(pid, name, sync_id, remote)| {
-            let tracks = items
-                .query_map([pid], |r| r.get::<_, i64>(0))?
-                .map(|id| id.map(|id| id as u64))
-                .collect::<rusqlite::Result<_>>()?;
             Ok(DevicePlaylist {
                 sync_id: (remote != 0 && sync_id != 0).then_some(sync_id as u64),
                 name,
-                tracks,
+                tracks: members(pid)?,
             })
         })
         .collect()

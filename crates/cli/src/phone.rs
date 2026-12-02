@@ -314,7 +314,7 @@ pub fn library_id(prefs: &[u8]) -> Option<String> {
 }
 
 /// Whether `table` has `column` (or, with `None`, exists).
-fn has(conn: &rusqlite::Connection, table: &str, column: Option<&str>) -> bool {
+pub(crate) fn has(conn: &rusqlite::Connection, table: &str, column: Option<&str>) -> bool {
     let Ok(mut q) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
         return false;
     };
