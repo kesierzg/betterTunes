@@ -431,6 +431,18 @@ pub fn video_path(cache: &Path, track: &Track, target: VideoTarget) -> PathBuf {
         .join(format!("{:016X}.m4v", track.persistent_id))
 }
 
+/// Sizes the plan's videos by their device copies where those are made
+/// already, instead of the estimate from the original file.
+pub fn use_prepared_sizes(plan: &mut Plan, cache: &Path, target: VideoTarget) {
+    for item in &mut plan.items {
+        if item.action == Action::Video {
+            if let Ok(meta) = std::fs::metadata(video_path(cache, item.track, target)) {
+                item.size = meta.len();
+            }
+        }
+    }
+}
+
 /// Videos a plan still needs prepared, and how many are already cached.
 pub fn video_jobs<'a>(
     plan: &Plan<'a>,

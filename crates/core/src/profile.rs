@@ -43,13 +43,27 @@ pub struct Storage {
 
 impl Storage {
     /// Room for music after a sync, keeping a little free as iTunes does.
-    pub fn room_for_music(&self) -> u64 {
+    /// The music already there counts only when the sync may replace all
+    /// of it (`replaces_music`); otherwise songs another library or iTunes
+    /// put there stay, and only free space is room.
+    pub fn room_for_music(&self, replaces_music: bool) -> u64 {
         let reserve = (self.total / 100).max(200 << 20);
-        (self.free + self.music).saturating_sub(reserve)
+        let reusable = if replaces_music { self.music } else { 0 };
+        (self.free + reusable).saturating_sub(reserve)
     }
 }
 
 impl Profile {
+    /// Room for music on the device, when its storage is known. Music
+    /// already there counts only where a sync replaces it all: with
+    /// `remove_others`, or on the iPod touch 1G, which always matches the
+    /// selection. (Songs of this selection that are already there count
+    /// in the plan too, so the figure is on the safe side.)
+    pub fn room_for_music(&self) -> Option<u64> {
+        let replaces = self.remove_others || self.model.contains("1st generation");
+        self.storage.map(|s| s.room_for_music(replaces))
+    }
+
     pub fn load(id: &str) -> Result<Option<Profile>> {
         match std::fs::read(path(id)?) {
             Ok(bytes) => plist::from_bytes(&bytes)

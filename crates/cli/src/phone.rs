@@ -1007,6 +1007,32 @@ pub fn run(
     }
     report.failed.extend(unsendable.into_values());
 
+    // Nothing goes over unless it fits in the free space, keeping some
+    // free as iTunes does. Songs to be removed free theirs only later, so
+    // they don't count.
+    let sending: u64 = uploads
+        .iter()
+        .map(|u| {
+            std::fs::metadata(&u.source).map_or(0, |m| m.len())
+                + u.cover.as_ref().map_or(0, |(jpeg, _)| jpeg.len() as u64)
+        })
+        .sum();
+    if sending > 0 {
+        let info = afc.device_info().map_err(fail)?;
+        let number = |k: &str| info.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let (total, free) = (number("FSTotalBytes"), number("FSFreeBytes"));
+        let reserve = (total / 100).max(200 << 20);
+        let room = free.saturating_sub(reserve);
+        if sending > room {
+            return Err(format!(
+                "{} to send, but the device has {} free (keeping {} spare): nothing was changed. Choose less, or convert to a lower bit rate",
+                crate::sync::size(sending),
+                crate::sync::size(free),
+                crate::sync::size(reserve)
+            ));
+        }
+    }
+
     // Copy the files over before the session starts: the device gives up
     // on a session that goes quiet, and big files (videos) take minutes.
     // When it asks for one, it's only renamed.

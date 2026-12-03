@@ -1412,7 +1412,7 @@ impl<'a> App<'a> {
                 Some(s) => format!(
                     "{state}, {} total, {} room for music",
                     cli::size(s.total),
-                    cli::size(s.room_for_music())
+                    cli::size(p.room_for_music().unwrap_or(0))
                 ),
                 None => format!("{state}, storage unknown"),
             }
@@ -1737,7 +1737,7 @@ impl<'a> App<'a> {
         ])
         .areas(area);
         let p = self.profile();
-        let room = p.storage.map(|s| s.room_for_music());
+        let room = p.room_for_music();
         let (ratio, color, verdict) = match room {
             Some(room) if room > 0 => {
                 let r = self.plan_size as f64 / room as f64;

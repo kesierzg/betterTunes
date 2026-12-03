@@ -577,7 +577,7 @@ fn pick(lib: &Library, profile: &mut Profile) -> io::Result<bool> {
         ));
         checked.push(profile.selection.playlists.iter().any(|r| r.matches(p)));
     }
-    if let Some(room) = profile.storage.map(|s| s.room_for_music()) {
+    if let Some(room) = profile.room_for_music() {
         eprintln!("Room for music on {}: {}", profile.name, size(room));
     }
     let Some(chosen) = MultiSelect::with_theme(&theme)
@@ -606,13 +606,16 @@ fn summary(
     check_files: bool,
     out: &mut impl Write,
 ) -> io::Result<ExitCode> {
-    let plan = sync::plan(
+    let mut plan = sync::plan(
         lib,
         &profile.selection,
         profile.conversion,
         remap,
         check_files,
     );
+    if let Ok(cache) = profile::cache_dir() {
+        bettertunes_core::transcode::use_prepared_sizes(&mut plan, &cache, profile.video_target());
+    }
     writeln!(out, "{} ({}), {}", profile.name, profile.model, profile.id)?;
     writeln!(
         out,
@@ -682,12 +685,18 @@ fn summary(
         )?;
         return Ok(ExitCode::SUCCESS);
     };
-    let room = storage.room_for_music();
+    let room = profile.room_for_music().unwrap_or(0);
     writeln!(
         out,
-        "Device:     {} total, {} room for music",
+        "Device:     {} total, {} free, {} room for music{}",
         size(storage.total),
-        size(room)
+        size(storage.free),
+        size(room),
+        if profile.remove_others {
+            ""
+        } else {
+            " (songs other libraries put there stay)"
+        }
     )?;
     if total <= room {
         writeln!(out, "Fits, with {} to spare.", size(room - total))?;
