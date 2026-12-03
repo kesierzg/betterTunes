@@ -1,31 +1,30 @@
 most important:
 
-- add photo export/import
-- add App Manager for jailbroken devices
-- backup App data from device
-- automatically sync photos when plugged
-- wifi sync
-- add subtitles to videos
-- auto convert songs to 16/44.1 because they dont work good with old ipods eg 2003
+- [done] add photo export/import  (bt photos export/import; iPhone OS 3.1.3, iOS 6.1.3)
+- [partly] add App Manager for jailbroken devices  (list/install/remove/backup on iOS 5+; installs need AppSync; nothing for iPhone OS 2.x-4.x yet)
+- [done] backup App data from device  (bt apps backup; iOS 8.3+ needs afc2 unless the app shares files)
+- [ ] create a full backup of device like itunes or full /w jailbreak files
+- [done] automatically sync photos when plugged  (bt photos auto + bt watch, USB or Wi-Fi)
+- [done] wifi sync  (bt device wifi on; tested on iOS 6.1.3)
+- [done] add subtitles to videos  (embedded and side-by-side .srt/.ass/.vtt, picture subtitles)
+- [partly] auto convert songs to 16/44.1 because they dont work good with old ipods eg 2003  (hi-res lossless -> 16-bit ALAC at 44.1 or 48 kHz; 48 kHz is kept, not forced to 44.1)
 
 future:
-- file manager over AFC/AFC2
-- pull info like 3uTools/iMazing
-- support for non apple hardware like PocketPC, Nokia/SE phones etc
-- device backup /w jb
+- [done] file manager over AFC/AFC2  (bt files: AFC, --root afc2, --app containers)
+- [partly] pull info like 3uTools/iMazing  (model, firmware, serial, IMEI, storage, battery health/cycles, jailbreak)
+- [ ] support for non apple hardware like PocketPC, Nokia/SE phones etc
+- [ ] device backup /w jb  (same as the full backup above)
 
 useful:
 
-- remove unsupported characters for devices that cant display them
+- [done] remove unsupported characters for devices that cant display them  (iPod touch 1G, classic iPods, iPhone OS 2.x-4.x)
 
 ui:
-- device selector
-- move between tabs up/down
-- 
-
+- [done] device selector  (full-screen view: d)
+- [ ] move between tabs up/down  (tab / shift-tab work now; up/down still only move within a list)
 
 found bugs:
-ipod touch 1g - all night by the dare cover art is broken partially
+- [ ] ipod touch 1g - all night by the dare cover art is broken partially  (render_cover example added to look into it; not fixed)
 
 implemented:
 

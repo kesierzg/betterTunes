@@ -317,14 +317,37 @@ pub fn find_devices(mut warn: impl FnMut(Error)) -> Vec<Device> {
     });
     for info in usb {
         let serial = info.serial_number().unwrap_or_default().to_owned();
-        if devices.iter().any(|d| plain(&d.udid) == plain(&serial)) {
+        // usbmuxd may know a device plugged in here only by its network
+        // link (an iPhone 4S on iOS 6.1.3 with macOS 10.13's): then USB is
+        // used directly.
+        let known = devices
+            .iter()
+            .position(|d| plain(&d.udid) == plain(&serial));
+        if known.is_some_and(|i| devices[i].connection() != "Network") {
             continue;
         }
         match usb::Mux::open(&info) {
-            Ok(mux) => devices.push(Device {
-                udid: serial,
-                link: Link::Direct(mux),
-            }),
+            Ok(mux) => {
+                let direct = Device {
+                    udid: serial,
+                    link: Link::Direct(mux),
+                };
+                match known {
+                    Some(i) => {
+                        devices[i] = Device {
+                            udid: devices[i].udid.clone(),
+                            ..direct
+                        }
+                    }
+                    None => devices.push(direct),
+                }
+            }
+            // usbmuxd holds it: its network link stays.
+            Err(e) if known.is_some() => {
+                if std::env::var_os("BT_USB_TRACE").is_some() {
+                    warn(Error::Refused(format!("USB device {serial}: {e}")));
+                }
+            }
             Err(e) => warn(Error::Refused(format!("USB device {serial}: {e}"))),
         }
     }
