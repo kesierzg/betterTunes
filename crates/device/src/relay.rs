@@ -107,10 +107,25 @@ fn serial_of(entry: &Value) -> Option<String> {
     )
 }
 
-/// Opens iOS devices on USB that the system usbmuxd doesn't have, and
-/// forgets ones that went away.
+/// Whether the system usbmuxd has a device on USB (not only on Wi-Fi).
+fn on_usb(entry: &Value) -> bool {
+    entry
+        .as_dictionary()
+        .and_then(|d| d.get("Properties"))
+        .and_then(Value::as_dictionary)
+        .and_then(|p| p.get("ConnectionType"))
+        .and_then(Value::as_string)
+        == Some("USB")
+}
+
+/// Opens iOS devices on USB that the system usbmuxd doesn't have there
+/// (some it knows only on Wi-Fi), and forgets ones that went away.
 fn refresh(state: &Mutex<State>, log: &dyn Fn(String)) {
-    let system: Vec<String> = system_devices().iter().filter_map(serial_of).collect();
+    let system: Vec<String> = system_devices()
+        .iter()
+        .filter(|e| on_usb(e))
+        .filter_map(serial_of)
+        .collect();
     let Ok(usb) = usb::list() else {
         return;
     };
