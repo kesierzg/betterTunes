@@ -4,8 +4,10 @@
 pub mod artwork;
 pub mod atc;
 mod bytes;
+pub mod calendars;
 mod chunks;
 pub mod clones;
+pub mod contacts;
 pub mod dpkg;
 mod error;
 pub mod grappa;

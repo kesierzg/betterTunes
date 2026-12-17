@@ -22,6 +22,7 @@ mod jailbreak;
 mod media;
 mod navidrome;
 mod phone;
+mod pim;
 mod progress;
 mod pull;
 mod push;
@@ -98,8 +99,14 @@ enum Command {
     Photos(media::PhotosArgs),
     /// Voice memos: copy them off the device, or onto it.
     Memos(media::MemosArgs),
+    /// Contacts: list them, save them as a vCard file, add contacts from
+    /// vCard files (nothing on the device is changed or removed)
+    Contacts(pim::ContactsArgs),
     /// Books: put ePub and PDF files into iBooks, list them, take them off
     Books(books::BooksArgs),
+    /// Calendars: list them, save events as an .ics file, add events from
+    /// .ics files to a calendar on the device
+    Calendars(pim::CalendarsArgs),
     /// Apps: list, install and remove them, back up apps (IPA) and their
     /// data, put data back.
     Apps(apps::AppsArgs),
@@ -229,7 +236,9 @@ fn main() -> ExitCode {
         Command::Backup(args) => backupall::run(args, cli.library.clone(), out),
         Command::Photos(args) => media::photos(args, out),
         Command::Memos(args) => media::memos(args, out),
+        Command::Contacts(args) => pim::contacts_cmd(args, out),
         Command::Books(args) => books::run(args, out),
+        Command::Calendars(args) => pim::calendars_cmd(args, out),
         Command::Apps(args) => apps::run(args, out),
         Command::Jailbreak(args) => jailbreak::run(args, out),
         Command::Files(args) => files::run(args, out),
@@ -721,7 +730,9 @@ fn report(
         | Command::Backup(_)
         | Command::Photos(_)
         | Command::Memos(_)
+        | Command::Contacts(_)
         | Command::Books(_)
+        | Command::Calendars(_)
         | Command::Apps(_)
         | Command::Jailbreak(_)
         | Command::Files(_)

@@ -13,6 +13,7 @@ pub mod backup;
 pub mod info;
 pub mod ipod;
 pub mod lockdown;
+pub mod mobilesync;
 pub mod notify;
 pub mod pair;
 pub mod relay;
