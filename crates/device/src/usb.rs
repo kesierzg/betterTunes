@@ -42,7 +42,16 @@ const USB_MRU: usize = 16384;
 const USB_MTU: usize = 3 * 16384;
 /// Receive window we advertise. Incoming data is buffered without limit and
 /// acknowledged at once, so this only paces the device.
-const RX_WINDOW: u32 = 128 * 1024;
+/// 128 KiB (usbmuxd's) with fast transfers off.
+fn rx_window() -> u32 {
+    if crate::fast_transfers() {
+        512 * 1024
+    } else {
+        128 * 1024
+    }
+}
+/// Writes queued on the USB bus at once.
+const OUT_QUEUE: usize = 4;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// iOS devices on the USB bus, whether or not anything is talking to them.
@@ -75,6 +84,18 @@ struct Writer {
     version: u32,
     tx_seq: u16,
     rx_seq: u16,
+}
+
+impl Drop for Writer {
+    /// Lets queued writes (a closing RST among them) reach the device
+    /// before the endpoint goes, which would cancel them.
+    fn drop(&mut self) {
+        while self.ep.pending() > 0 {
+            if self.ep.wait_next_complete(Duration::from_secs(2)).is_none() {
+                break;
+            }
+        }
+    }
 }
 
 impl Mux {
@@ -399,9 +420,31 @@ impl Writer {
         Ok(())
     }
 
+    /// Queues a transfer, keeping a few in flight so the bus doesn't sit
+    /// idle between packets; a failed one is reported by a later call.
+    /// Transfers on an endpoint complete in order.
     fn transfer(&mut self, data: Vec<u8>) -> Result<()> {
-        let done = self.ep.transfer_blocking(data.into(), TIMEOUT);
-        done.status.map_err(|e| Error::Io(e.into()))
+        while self.ep.pending() >= OUT_QUEUE {
+            let done = self.ep.wait_next_complete(TIMEOUT).ok_or_else(|| {
+                Error::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "USB write timed out",
+                ))
+            })?;
+            done.status.map_err(|e| Error::Io(e.into()))?;
+        }
+        self.ep.submit(data.into());
+        // Off, each write is waited for, as before.
+        if !crate::fast_transfers() {
+            let done = self.ep.wait_next_complete(TIMEOUT).ok_or_else(|| {
+                Error::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "USB write timed out",
+                ))
+            })?;
+            done.status.map_err(|e| Error::Io(e.into()))?;
+        }
+        Ok(())
     }
 }
 
@@ -543,7 +586,7 @@ fn tcp_header(sport: u16, dport: u16, seq: u32, ack: u32, flags: u8) -> [u8; TCP
     h[8..12].copy_from_slice(&ack.to_be_bytes());
     h[12] = (TCP_HEADER as u8 / 4) << 4;
     h[13] = flags;
-    h[14..16].copy_from_slice(&((RX_WINDOW >> 8) as u16).to_be_bytes());
+    h[14..16].copy_from_slice(&((rx_window() >> 8) as u16).to_be_bytes());
     h
 }
 
@@ -580,7 +623,8 @@ mod tests {
         assert_eq!(be32(&h, 8), 9);
         assert_eq!(h[12], 0x50);
         assert_eq!(h[13], TH_SYN);
-        assert_eq!(&h[14..16], &[0x02, 0x00]);
+        // The window, in 256-byte units: 512 KiB.
+        assert_eq!(&h[14..16], &[0x08, 0x00]);
     }
 
     #[test]

@@ -38,6 +38,15 @@ const MODE_READ_WRITE: u64 = 2;
 const MODE_WRITE: u64 = 3;
 const READ_CHUNK: u64 = 1 << 16;
 const WRITE_CHUNK: usize = 1 << 18;
+/// Requests sent ahead of their replies when copying files (1 with fast
+/// transfers off: each waits for its reply).
+fn pipeline() -> usize {
+    if crate::fast_transfers() {
+        8
+    } else {
+        1
+    }
+}
 
 const LOCK_EXCLUSIVE: u64 = 2 | 4;
 const LOCK_UNLOCK: u64 = 8 | 4;
@@ -187,20 +196,47 @@ impl Afc {
         let handle = self.open(path, MODE_WRITE)?;
         let mut buf = vec![0; chunk];
         let mut written = 0;
-        let result = loop {
+        // Writes are sent ahead of their replies (the device answers in
+        // order), so the round trip per chunk isn't waited out each time.
+        let mut waiting = 0;
+        let depth = pipeline();
+        let mut result = loop {
             let n = match data.read(&mut buf) {
                 Ok(0) => break Ok(()),
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => break Err(e.into()),
             };
-            if let Err(e) = self.request(OP_FILE_WRITE, &handle.to_le_bytes(), &buf[..n]) {
+            if waiting == depth {
+                waiting -= 1;
+                if let Err(e) = self.reply_status() {
+                    break Err(e);
+                }
+            }
+            if let Err(e) = self.send(OP_FILE_WRITE, &handle.to_le_bytes(), &buf[..n]) {
                 break Err(e);
             }
+            waiting += 1;
             written += n as u64;
         };
+        // Every reply is read, even after a failure, to keep in step.
+        for _ in 0..waiting {
+            let r = self.reply_status();
+            if result.is_ok() {
+                result = r;
+            }
+        }
         let closed = self.close(handle);
         result.and(closed).map(|()| written)
+    }
+
+    /// Reads the reply to a request sent with [`Afc::send`], failing on a
+    /// non-zero status.
+    fn reply_status(&mut self) -> Result<()> {
+        match self.receive()? {
+            (OP_STATUS | OP_DATA, _) => Ok(()),
+            (other, _) => Err(Error::protocol(format!("unexpected AFC reply {other}"))),
+        }
     }
 
     /// Opens `path` for reading and writing, for [`Afc::lock`].
@@ -274,23 +310,56 @@ impl Afc {
     }
 
     /// Copies a file into `out` a chunk at a time. Returns the bytes read.
+    /// Several reads are asked for ahead of their replies.
     pub fn read_file_to(&mut self, path: &str, mut out: impl std::io::Write) -> Result<u64> {
         let handle = self.open(path, MODE_READ_ONLY)?.to_le_bytes().to_vec();
+        let mut args = handle.clone();
+        args.extend(READ_CHUNK.to_le_bytes());
         let mut total = 0;
-        let result = loop {
-            let mut args = handle.clone();
-            args.extend(READ_CHUNK.to_le_bytes());
-            match self.request(OP_FILE_READ, &args, &[]) {
-                Ok(chunk) if chunk.is_empty() => break Ok(()),
-                Ok(chunk) => {
-                    if let Err(e) = out.write_all(&chunk) {
-                        break Err(e.into());
+        let mut waiting = 0;
+        let mut result = Ok(());
+        let mut done = false;
+        let depth = pipeline();
+        while !done || waiting > 0 {
+            while !done && result.is_ok() && waiting < depth {
+                match self.send(OP_FILE_READ, &args, &[]) {
+                    Ok(()) => waiting += 1,
+                    Err(e) => {
+                        result = Err(e);
+                        done = true;
                     }
-                    total += chunk.len() as u64;
                 }
-                Err(e) => break Err(e),
             }
-        };
+            if waiting == 0 {
+                break;
+            }
+            waiting -= 1;
+            match self.receive() {
+                Ok((OP_STATUS | OP_DATA, chunk)) if chunk.is_empty() => done = true,
+                Ok((OP_STATUS | OP_DATA, chunk)) => {
+                    if result.is_ok() {
+                        if let Err(e) = out.write_all(&chunk) {
+                            result = Err(e.into());
+                            done = true;
+                        }
+                        total += chunk.len() as u64;
+                    }
+                }
+                Ok((other, _)) => {
+                    result = Err(Error::protocol(format!("unexpected AFC reply {other}")));
+                    done = true;
+                }
+                // A failed read: the rest still answer, in order.
+                Err(e @ Error::Refused(_)) => {
+                    if result.is_ok() {
+                        result = Err(e);
+                    }
+                    done = true;
+                }
+                // The connection itself failed: nothing more will come.
+                Err(e) => return Err(e),
+            }
+        }
         self.request(OP_FILE_CLOSE, &handle, &[])?;
         result.map(|()| total)
     }
@@ -305,6 +374,11 @@ impl Afc {
     }
 
     fn exchange(&mut self, op: u64, args: &[u8], payload: &[u8]) -> Result<(u64, Vec<u8>)> {
+        self.send(op, args, payload)?;
+        self.receive()
+    }
+
+    fn send(&mut self, op: u64, args: &[u8], payload: &[u8]) -> Result<()> {
         let this_len = (HEADER + args.len()) as u64;
         let total = this_len + payload.len() as u64;
         let mut packet = Vec::with_capacity(total as usize);
@@ -316,7 +390,10 @@ impl Afc {
         packet.extend(payload);
         self.packet_num += 1;
         self.stream.write_all(&packet)?;
+        Ok(())
+    }
 
+    fn receive(&mut self) -> Result<(u64, Vec<u8>)> {
         let mut header = [0; HEADER];
         self.stream.read_exact(&mut header)?;
         if &header[..8] != MAGIC {
@@ -394,5 +471,77 @@ mod tests {
             strings(b".\0..\0Music\0").collect::<Vec<_>>(),
             [".", "..", "Music"]
         );
+    }
+
+    /// A device's AFC service in miniature: one file, opened, written,
+    /// read and closed, answering each request in order. Writes past
+    /// `fail_after` bytes are refused.
+    fn fake_device(mut s: std::os::unix::net::UnixStream, fail_after: usize) {
+        let mut file: Vec<u8> = Vec::new();
+        let mut pos = 0;
+        let reply = |s: &mut std::os::unix::net::UnixStream, op: u64, body: &[u8]| {
+            let total = (HEADER + body.len()) as u64;
+            let mut p = MAGIC.to_vec();
+            for v in [total, total, 0, op] {
+                p.extend(v.to_le_bytes());
+            }
+            p.extend(body);
+            s.write_all(&p).unwrap();
+        };
+        loop {
+            let mut header = [0; HEADER];
+            if s.read_exact(&mut header).is_err() {
+                return;
+            }
+            let field =
+                |i: usize| u64::from_le_bytes(header[8 + i * 8..16 + i * 8].try_into().unwrap());
+            let (total, this_len, op) = (field(0), field(1), field(3));
+            let mut rest = vec![0; total as usize - HEADER];
+            s.read_exact(&mut rest).unwrap();
+            let args_len = this_len as usize - HEADER;
+            let (args, payload) = rest.split_at(args_len);
+            match op {
+                OP_FILE_OPEN => {
+                    pos = 0;
+                    reply(&mut s, OP_FILE_OPEN_RESULT, &7u64.to_le_bytes());
+                }
+                OP_FILE_WRITE => {
+                    if file.len() + payload.len() > fail_after {
+                        reply(&mut s, OP_STATUS, &18u64.to_le_bytes());
+                    } else {
+                        file.extend(payload);
+                        reply(&mut s, OP_STATUS, &0u64.to_le_bytes());
+                    }
+                }
+                OP_FILE_READ => {
+                    let want = u64::from_le_bytes(args[8..16].try_into().unwrap()) as usize;
+                    let end = (pos + want).min(file.len());
+                    let chunk = file[pos..end].to_vec();
+                    pos = end;
+                    reply(&mut s, OP_DATA, &chunk);
+                }
+                _ => reply(&mut s, OP_STATUS, &0u64.to_le_bytes()),
+            }
+        }
+    }
+
+    #[test]
+    fn pipelined_copies_stay_in_step() {
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || fake_device(b, usize::MAX));
+        let mut afc = Afc::new(Box::new(a));
+        assert_eq!(afc.write_file("/f", &data[..]).unwrap(), data.len() as u64);
+        assert_eq!(afc.read_file("/f").unwrap(), data);
+
+        // A write refused partway: the error comes back and the
+        // connection still answers what's asked next.
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || fake_device(b, 1_000_000));
+        let mut afc = Afc::new(Box::new(a));
+        let err = afc.write_file("/f", &data[..]).unwrap_err();
+        assert!(err.to_string().contains("no space left"), "{err}");
+        // Three 256 KiB chunks fitted.
+        assert_eq!(afc.read_file("/f").unwrap(), &data[..3 << 18]);
     }
 }

@@ -23,6 +23,20 @@ pub mod wifi;
 
 use std::fmt;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static FAST_TRANSFERS: AtomicBool = AtomicBool::new(true);
+
+/// Turns faster copying on or off for this process: file reads and writes
+/// sent ahead of their replies, USB writes queued, a wider USB receive
+/// window. Off, every chunk waits for the device's answer, as before.
+pub fn set_fast_transfers(on: bool) {
+    FAST_TRANSFERS.store(on, Ordering::Relaxed);
+}
+
+pub fn fast_transfers() -> bool {
+    FAST_TRANSFERS.load(Ordering::Relaxed)
+}
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 

@@ -130,6 +130,10 @@ pub struct Settings {
     /// in, by UDID.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub photo_folders: std::collections::BTreeMap<String, PathBuf>,
+    /// Faster copying to and from devices (`bt settings fast-transfers`);
+    /// on unless turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_transfers: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

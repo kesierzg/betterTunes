@@ -148,6 +148,13 @@ enum Command {
         #[arg(long)]
         user: Option<String>,
     },
+    /// Show or change settings for every device: `bt settings
+    /// fast-transfers off` turns faster copying off if a device has trouble
+    /// with it.
+    Settings {
+        #[command(subcommand)]
+        change: Option<SettingsCommand>,
+    },
     /// Show a summary of the library.
     Info,
     /// List tracks.
@@ -191,6 +198,12 @@ enum SortBy {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    bettertunes_device::set_fast_transfers(
+        Settings::load()
+            .ok()
+            .and_then(|s| s.fast_transfers)
+            .unwrap_or(true),
+    );
     let Some(command) = cli.command else {
         if !io::stdout().is_terminal() {
             eprintln!("bt: no terminal for the full-screen view; see `bt --help`");
@@ -266,6 +279,7 @@ fn main() -> ExitCode {
             ..
         } => set_navidrome(&url, user.as_deref().unwrap_or_default(), out),
         Command::Library { path, reset, .. } => set_library(path, reset, cli.remap, out),
+        Command::Settings { change } => settings(change, out),
         Command::Sync(args) => sync::run(
             args,
             &remap(cli.remap),
@@ -738,6 +752,7 @@ fn report(
         | Command::Files(_)
         | Command::Watch { .. }
         | Command::Library { .. }
+        | Command::Settings { .. }
         | Command::Pull { .. } => {
             unreachable!("handled separately")
         }
@@ -745,6 +760,38 @@ fn report(
             return report_clones(lib, &exclude, script.as_deref(), out)
         }
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[derive(Subcommand)]
+enum SettingsCommand {
+    /// Faster copying (on by default): file reads and writes sent ahead of
+    /// the device's replies, USB writes queued. Off, each chunk waits for
+    /// its answer, as in earlier versions.
+    FastTransfers {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+}
+
+fn settings(change: Option<SettingsCommand>, out: &mut impl Write) -> io::Result<ExitCode> {
+    let mut s = Settings::load().map_err(io::Error::other)?;
+    if let Some(SettingsCommand::FastTransfers { state }) = change {
+        let on = state == "on";
+        // On is the default: nothing kept for it.
+        s.fast_transfers = (!on).then_some(false);
+        s.save().map_err(io::Error::other)?;
+    }
+    let on = s.fast_transfers.unwrap_or(true);
+    writeln!(
+        out,
+        "Fast transfers: {}",
+        if on {
+            "on"
+        } else {
+            "off (bt settings fast-transfers on)"
+        }
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 
