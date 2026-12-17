@@ -249,6 +249,24 @@ impl Afc {
         self.request(OP_REMOVE_PATH, &c_string(path), &[]).map(drop)
     }
 
+    /// Deletes a file, or a directory and everything in it (children
+    /// first, as old firmware has no single request for it).
+    pub fn remove_all(&mut self, path: &str) -> Result<()> {
+        let is_dir = self
+            .file_info(path)?
+            .is_some_and(|i| i.get("st_ifmt").map(String::as_str) == Some("S_IFDIR"));
+        if !is_dir {
+            return self.remove(path);
+        }
+        let entries = self.walk(path)?;
+        for e in entries.iter().rev() {
+            if e.path != path {
+                self.remove(&e.path)?;
+            }
+        }
+        self.remove(path)
+    }
+
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         let mut contents = Vec::new();
         self.read_file_to(path, &mut contents)?;

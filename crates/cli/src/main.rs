@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 mod apps;
 mod backupall;
+mod books;
 mod classic;
 mod device;
 mod deviceinfo;
@@ -97,6 +98,8 @@ enum Command {
     Photos(media::PhotosArgs),
     /// Voice memos: copy them off the device, or onto it.
     Memos(media::MemosArgs),
+    /// Books: put ePub and PDF files into iBooks, list them, take them off
+    Books(books::BooksArgs),
     /// Apps: list, install and remove them, back up apps (IPA) and their
     /// data, put data back.
     Apps(apps::AppsArgs),
@@ -226,6 +229,7 @@ fn main() -> ExitCode {
         Command::Backup(args) => backupall::run(args, cli.library.clone(), out),
         Command::Photos(args) => media::photos(args, out),
         Command::Memos(args) => media::memos(args, out),
+        Command::Books(args) => books::run(args, out),
         Command::Apps(args) => apps::run(args, out),
         Command::Jailbreak(args) => jailbreak::run(args, out),
         Command::Files(args) => files::run(args, out),
@@ -717,6 +721,7 @@ fn report(
         | Command::Backup(_)
         | Command::Photos(_)
         | Command::Memos(_)
+        | Command::Books(_)
         | Command::Apps(_)
         | Command::Jailbreak(_)
         | Command::Files(_)
