@@ -588,6 +588,7 @@ mod tests {
             container: None,
             file_sharing: false,
             size: None,
+            data_size: None,
         }
     }
 

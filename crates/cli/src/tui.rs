@@ -674,9 +674,7 @@ impl<'a> App<'a> {
             Section::Info if again || matches!(self.pane.info, Loaded::No) => {
                 self.pane.info = Loaded::Loading;
                 std::thread::spawn(move || {
-                    let r = device().and_then(|d| {
-                        bettertunes_device::info::info(&d).map_err(|e| e.to_string())
-                    });
+                    let r = device().and_then(|d| crate::deviceinfo::sections(&d, false));
                     let _ = tx.send(Msg::Info(index, r));
                 });
             }
@@ -2138,6 +2136,7 @@ mod tests {
             container: None,
             file_sharing: true,
             size: Some(12_000_000),
+            data_size: None,
         }]);
         let s = screen(&mut app, 120, 16);
         assert!(
@@ -2152,7 +2151,7 @@ mod tests {
         assert!(app.confirm_uninstall.is_none());
         app.pane.info = Loaded::Ready(vec![bettertunes_device::info::Section {
             title: "Battery",
-            rows: vec![("Health", "91% (1569 of 1715 mAh)".into())],
+            rows: vec![("Health".into(), "91% (1569 of 1715 mAh)".into())],
         }]);
         let s = screen(&mut app, 120, 16);
         assert!(s.contains("Battery") && s.contains("91%"), "{s}");

@@ -29,9 +29,17 @@ enum DeviceCommand {
         #[arg(value_parser = ["on", "off"])]
         state: Option<String>,
     },
-    /// Show what the device says about itself: model, firmware,
-    /// identifiers (serial, IMEI, ...), storage and battery health.
-    Info,
+    /// Show everything about the device: model, hardware, identifiers,
+    /// phone, security and management, accessibility, storage (by kind),
+    /// battery, and with afc2 what the jailbreak installed.
+    Info {
+        /// Leave out what takes a while (storage by kind, jailbreak).
+        #[arg(long)]
+        quick: bool,
+        /// Print everything the device answers, unprocessed, as a plist.
+        #[arg(long)]
+        raw: bool,
+    },
     /// Rename the device (shown on it, in iTunes, and in betterTunes).
     Rename { name: String },
     /// Set the device's clock and time zone from this computer's (syncing
@@ -145,8 +153,25 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             }
         };
     }
-    if let DeviceCommand::Info = &args.command {
-        return match bettertunes_device::info::info(&device) {
+    if let DeviceCommand::Info { quick, raw } = &args.command {
+        if *raw {
+            return match bettertunes_device::info::raw(&device) {
+                Ok(mut all) => {
+                    if let Some(jb) = crate::deviceinfo::raw_jailbreak(&device) {
+                        all.insert("Through afc2".into(), plist::Value::Dictionary(jb));
+                    }
+                    plist::to_writer_xml(&mut *out, &plist::Value::Dictionary(all))
+                        .map_err(io::Error::other)?;
+                    writeln!(out)?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    eprintln!("bt: {e}");
+                    Ok(ExitCode::FAILURE)
+                }
+            };
+        }
+        return match crate::deviceinfo::sections(&device, *quick) {
             Ok(sections) => {
                 print_info(&sections, out)?;
                 Ok(ExitCode::SUCCESS)
@@ -259,7 +284,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
         | DeviceCommand::FullBackup { .. }
         | DeviceCommand::FullRestore { .. }
         | DeviceCommand::SetClock
-        | DeviceCommand::Info
+        | DeviceCommand::Info { .. }
         | DeviceCommand::Wifi { .. } => {
             unreachable!()
         }

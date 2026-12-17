@@ -111,6 +111,22 @@ impl Device {
         }
     }
 
+    /// The USB product ID: from usbmuxd, or from USB itself for a device
+    /// driven directly. `None` over Wi-Fi.
+    pub fn usb_product_id(&self) -> Option<u16> {
+        match &self.link {
+            Link::Usbmuxd(d) => d.product_id,
+            Link::Direct(_) => {
+                let plain = |s: &str| s.replace('-', "").to_ascii_lowercase();
+                usb::list().ok()?.into_iter().find_map(|i| {
+                    (plain(i.serial_number().unwrap_or_default()) == plain(&self.udid))
+                        .then(|| i.product_id())
+                })
+            }
+            Link::Wifi(..) => None,
+        }
+    }
+
     /// Whether the device is reached over Wi-Fi rather than a cable.
     pub fn is_wifi(&self) -> bool {
         matches!(self.link, Link::Wifi(..)) || self.connection() == "Network"

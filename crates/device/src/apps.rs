@@ -44,6 +44,8 @@ pub struct App {
     pub file_sharing: bool,
     /// Bytes, when the device says.
     pub size: Option<u64>,
+    /// Of which its documents and data (the rest is the app itself).
+    pub data_size: Option<u64>,
 }
 
 pub struct Installer {
@@ -145,6 +147,7 @@ impl Installer {
                         (None, None) => None,
                         (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
                     },
+                    data_size: n("DynamicDiskUsage"),
                     id,
                 });
             }

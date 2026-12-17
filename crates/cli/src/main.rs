@@ -11,6 +11,7 @@ mod apps;
 mod backupall;
 mod classic;
 mod device;
+mod deviceinfo;
 mod devicemusic;
 mod files;
 mod fullbackup;

@@ -22,6 +22,8 @@ pub struct Device {
     pub udid: String,
     /// "USB" or "Network".
     pub connection: String,
+    /// The USB product ID, for devices on USB.
+    pub product_id: Option<u16>,
 }
 
 /// Where usbmuxd listens: `USBMUXD_SOCKET_ADDRESS` (optionally prefixed
@@ -73,6 +75,10 @@ impl Client {
                         .and_then(Value::as_string)
                         .unwrap_or("USB")
                         .to_owned(),
+                    product_id: p
+                        .get("ProductID")
+                        .and_then(Value::as_unsigned_integer)
+                        .and_then(|p| u16::try_from(p).ok()),
                 })
             })
             .collect())
