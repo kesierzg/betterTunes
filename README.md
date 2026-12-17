@@ -22,16 +22,19 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; unticked songs and playlists removed; play counts back with `bt pull`. The device must have been synced by iTunes once | iPhone OS 3.1.3: songs play with their covers |
 | **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; unticked songs and playlists removed; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 8.4.1, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video; hi-res lossless made 16-bit | iPod 3G (firmware 2.3) over USB, with a database iTunes 12.8 wrote |
-| **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 6.1.3 |
-| **Voice memos** (iOS 5+) | Copy off, add, delete | iOS 6.1.3 |
-| **Apps** (iOS 5+) | List, install, remove; back up as .ipa and app data; put data back | Install on iOS 6.1.3 |
+| **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
+| **Voice memos** | Copy off, add, delete | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
+| **Apps** | List, install, remove; back up as .ipa and app data; put data back | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
+| **Backups** | Whole device in iTunes' format (iOS 4+), and restore; or only some parts: apps, photos, memos, music the library lacks, jailbreak sources, packages and tweak preferences | Not yet run on a device |
 | **Wi-Fi** | Everything above, for devices on the same network | iOS 6.1.3 |
-| **Device info** | Model, firmware, serial, IMEI, storage, battery health and cycles, jailbreak | |
+| **Device info** | What iMazing shows: model, hardware IDs (ECID, die ID, board serials), phone and SIM, security and MDM, accessibility, storage by kind, battery wear; with afc2, the jailbreak's tool, packages and sources. `--raw` prints everything the device answers | Not yet run on a device |
 
 Not done yet:
-- Books, podcasts and whole-device backups.
+- Backups and restores haven't been run on a device yet.
 - iPod classic and later nanos (signed databases).
-- Voice memos in the library go onto a device as songs, not into Voice Memos.
+- Built but not yet run on a device: podcasts and audiobooks as their own
+  kinds, library voice memos into Voice Memos, ringtones, books (ePub/PDF),
+  contacts and calendars, faster copying.
 
 ## Install
 
@@ -121,6 +124,8 @@ bt sync select -p "Road trip" --artist "Some Artist" --genre Trance
 bt sync convert 256                # off, 128, 160, 192, 224, 256 or 320
 bt sync remove-others on           # also remove other libraries' songs (off by default)
 bt sync videos add [--as tv] ~/Movies/TV
+bt sync select --kind podcasts     # also audiobooks, voice-memos (into Voice Memos), ringtones
+bt settings fast-transfers off     # if a device has trouble with faster copying (on by default)
 bt sync plan [--tracks]            # what would go on, and whether it fits
 bt sync run [--dry-run]
 bt pull [--script FILE]            # device changes back into iTunes (or the server)
@@ -132,12 +137,26 @@ bt photos auto FOLDER              # copy new photos there whenever it's connect
 bt watch [--install]               # act when a device is connected (at login)
 bt memos list | export DIR | import [--label TEXT] FILES | delete NAME
 
+# Books, contacts, calendars
+bt books list | add BOOK.epub DOC.pdf | remove NAME
+bt contacts list | export FILE.vcf | add FILE.vcf
+bt calendars list | export FILE.ics [--calendar NAME] | add FILE.ics [--calendar NAME]
+
 # Apps
 bt apps list [--system]
 bt apps install a.ipa b.ipa
 bt apps uninstall NAME
 bt apps backup DIR [NAME ...] [--data-only | --no-data]
 bt apps restore-data NAME DIR
+
+# Backups
+bt backup [PART ...]               # full, apps, app-data, photos, memos, music, jailbreak
+                                   # (or sources, packages, prefs); asks when none given
+bt device full-backup [--into DIR] [--full]
+bt device full-restore [--from DIR] [--source UDID]   # asks about a backup first
+bt jailbreak list [--all]
+bt jailbreak backup DIR [--only sources,packages,prefs] [--packages ...] [--prefs ...]
+bt jailbreak restore DIR
 
 # Files
 bt files ls [-R] [PATH]            # --root: whole filesystem (afc2); --app ID: an app's files
@@ -146,7 +165,7 @@ bt files put FILE ... --to DIR
 bt files mkdir PATH | mv FROM TO | rm PATH ...
 
 # The device
-bt device info
+bt device info [--quick | --raw]
 bt device wifi [on|off]
 bt device rename "New name"
 bt device set-clock
@@ -300,9 +319,9 @@ betterTunes finds it under `/Volumes` or `/media`.
 - **Backups.** The old iTunesDB and ArtworkDB are backed up first (the last
   ten are kept).
 - **Covers and videos.** The iPod video also gets them.
-- **Hi-res lossless.** Classic iPods skip Apple Lossless, WAV and AIFF
-  above 16-bit or 48 kHz. Those are converted to 16-bit Apple Lossless at
-  44.1 or 48 kHz (still lossless at CD quality), whatever the conversion
+- **Hi-res lossless.** Classic iPods skip or stutter on Apple Lossless,
+  WAV and AIFF above CD quality. Anything above 16-bit or 44.1 kHz is
+  converted to 16-bit 44.1 kHz Apple Lossless, whatever the conversion
   setting. Bit depth and rate come from the file's header.
 
 ### Videos
@@ -395,6 +414,38 @@ by default, the whole filesystem with `--root` (a jailbreak's afc2), or an
 app's files with `--app ID` (by bundle ID or name). Paths start at the top
 of the place opened and can't climb out of an app's folder.
 
+### Backups
+
+`bt backup` saves the parts you pick into one folder, by default under
+betterTunes' data folder in `backups/<udid>/<time>`:
+
+- **full** is what iTunes backs up: settings, app data, messages, call
+  history, photos and so on, through the device's own backup service
+  (iPhone OS 4 and later). It's written in iTunes' layout, one folder per
+  device, and later runs update it rather than starting over (`--fresh`
+  starts over). iTunes or Finder can restore it, and `bt device
+  full-restore` puts it back, asking whether to back the device up first.
+  A device with a backup password set makes encrypted backups.
+- **apps**, **app-data**, **photos** and **memos** are what `bt apps
+  backup`, `bt photos export` and `bt memos export` save.
+- **music** copies only the songs the library doesn't have (matched by the
+  library's IDs, then by name, artist, album and length), as "Artist -
+  Title" files. `bt device backup` still copies all of `iTunes_Control`.
+- **jailbreak** needs afc2. It saves the package managers' sources (Cydia,
+  Sileo, Zebra, Installer, any apt list) with a `repos.txt` of every
+  repository, the installed packages as .deb files, and non-Apple
+  preference files. You pick packages and preferences from a list, or with
+  `--packages` and `--prefs`. Packages that belong to the jailbreak itself
+  are listed but not ticked. Each package is the downloaded .deb when the
+  package manager kept the same version, or else packed again from the
+  installed files, like `dpkg-repack`. AFC doesn't report permissions, so
+  those are guessed: programs, scripts and libraries get 0755.
+
+`bt jailbreak restore` adds the backup's repositories that the device's
+lists lack, copies preferences back, and puts packages in Cydia's
+AutoInstall folder, which Cydia installs from when the device starts. Then
+it restarts the device.
+
 ### Bringing changes back
 
 `bt pull` writes an AppleScript for iTunes. It runs the script where iTunes is
@@ -444,9 +495,8 @@ Next:
 6. Voice memos and podcasts into their own places on the device
 7. Faster USB transfers
 
-Later: whole-device backups, a file manager over AFC/AFC2, a desktop app on
-top of `core`, and maybe non-Apple devices (Pocket PC, Nokia and Sony Ericsson
-phones).
+Later: a desktop app on top of `core`. After 1.0, maybe non-Apple devices
+(Pocket PC, Nokia and Sony Ericsson phones).
 
 ## Project layout
 
@@ -458,6 +508,7 @@ phones).
   - cover art: `artwork.rs`
   - iPhone sync operations and their signature: `atc.rs`, `grappa.rs`
   - conversion, device profiles, and play counts: `pull.rs`
+  - jailbreak packages (dpkg status, .deb packing): `dpkg.rs`
 - `crates/device` talks to devices:
   - usbmuxd client, and direct USB for devices the system ignores: `usb.rs`
   - lockdown sessions and pairing
@@ -465,6 +516,7 @@ phones).
   - file access (AFC) and notifications
   - the sync service: `atc.rs`
   - installer and app containers: `apps.rs`
+  - whole-device backups: `backup.rs`
   - device info: `info.rs`
   - the relay: `relay.rs`
 - `crates/cli` is the `bt` command:
@@ -474,6 +526,8 @@ phones).
     iPods (`classic.rs`)
   - photos and voice memos (`media.rs`), apps (`apps.rs`), and `bt watch`
     (`watch.rs`)
+  - backups: `backupall.rs` (`bt backup`), `fullbackup.rs`, `jailbreak.rs`,
+    `devicemusic.rs`
 
 ## Testing
 
