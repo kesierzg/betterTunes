@@ -9,6 +9,7 @@
 pub mod afc;
 pub mod apps;
 pub mod atc;
+pub mod backup;
 pub mod info;
 pub mod ipod;
 pub mod lockdown;

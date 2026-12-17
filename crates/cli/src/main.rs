@@ -8,11 +8,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 mod apps;
+mod backupall;
 mod classic;
 mod device;
+mod devicemusic;
 mod files;
+mod fullbackup;
 mod iphone3;
 mod itlp;
+mod jailbreak;
 mod media;
 mod navidrome;
 mod phone;
@@ -81,6 +85,9 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Back up chosen parts of a device: full (iTunes format), apps,
+    /// photos, memos, music the library lacks, jailbreak files.
+    Backup(backupall::BackupArgs),
     /// Back up or clear the music on an iPhone or iPod touch.
     Device(device::DeviceArgs),
     /// Photos: copy the Camera Roll off the device, put photos from here
@@ -91,6 +98,9 @@ enum Command {
     /// Apps: list, install and remove them, back up apps (IPA) and their
     /// data, put data back.
     Apps(apps::AppsArgs),
+    /// Jailbreak: list, back up and restore package manager sources,
+    /// installed packages (as .deb files) and tweak preferences (afc2).
+    Jailbreak(jailbreak::JailbreakArgs),
     /// Files on the device: list, copy off and on, rename, delete. The
     /// media area by default; `--root` the whole filesystem (afc2), `--app`
     /// an app's files.
@@ -211,9 +221,11 @@ fn main() -> ExitCode {
         }
         Command::Pair { udid } => pair(udid.as_deref(), out),
         Command::Device(args) => device::run(args, out),
+        Command::Backup(args) => backupall::run(args, cli.library.clone(), out),
         Command::Photos(args) => media::photos(args, out),
         Command::Memos(args) => media::memos(args, out),
         Command::Apps(args) => apps::run(args, out),
+        Command::Jailbreak(args) => jailbreak::run(args, out),
         Command::Files(args) => files::run(args, out),
         Command::Watch {
             interval,
@@ -460,7 +472,7 @@ fn set_library(
     Ok(ExitCode::SUCCESS)
 }
 
-fn open_library(path: Option<PathBuf>) -> Option<(Library, PathBuf)> {
+pub(crate) fn open_library(path: Option<PathBuf>) -> Option<(Library, PathBuf)> {
     if path.is_none() {
         if let Some(server) = Settings::load().unwrap_or_default().navidrome {
             return match navidrome::open(&server) {
@@ -685,9 +697,11 @@ fn report(
         | Command::Pair { .. }
         | Command::Sync(_)
         | Command::Device(_)
+        | Command::Backup(_)
         | Command::Photos(_)
         | Command::Memos(_)
         | Command::Apps(_)
+        | Command::Jailbreak(_)
         | Command::Files(_)
         | Command::Watch { .. }
         | Command::Library { .. }

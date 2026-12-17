@@ -6,6 +6,7 @@ pub mod atc;
 mod bytes;
 mod chunks;
 pub mod clones;
+pub mod dpkg;
 mod error;
 pub mod grappa;
 pub mod hash58;

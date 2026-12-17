@@ -1,4 +1,5 @@
-//! `bt device`: back up and clear the music on an iPhone or iPod touch.
+//! `bt device`: back up and clear the music on an iPhone or iPod touch,
+//! and whole-device backups.
 
 use bettertunes_core::profile;
 use bettertunes_device::afc::{self, Afc};
@@ -39,6 +40,53 @@ enum DeviceCommand {
     /// Copy the device's music, database and artwork (`iTunes_Control`) to
     /// this computer.
     Backup,
+    /// Back up the whole device as iTunes does (settings, app data,
+    /// messages, photos, ...; not the music or apps themselves), in
+    /// iTunes' format. Later runs update the same backup. iPhone OS 4+.
+    FullBackup {
+        /// Folder holding backups, one per device (default: betterTunes'
+        /// backups/full). iTunes' is ~/Library/Application
+        /// Support/MobileSync/Backup.
+        #[arg(long)]
+        into: Option<PathBuf>,
+        /// Make a new full backup instead of updating the last one.
+        #[arg(long)]
+        full: bool,
+    },
+    /// Put a full backup back on the device, replacing its settings and
+    /// app data. Asks whether to back the device up first.
+    FullRestore {
+        /// Folder holding backups (default: betterTunes' backups/full).
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// UDID of the device the backup was made from (default: this one).
+        #[arg(long)]
+        source: Option<String>,
+        /// Restore system files too.
+        #[arg(long)]
+        system: bool,
+        /// Use the backup's settings instead of keeping the device's.
+        #[arg(long)]
+        settings: bool,
+        /// Remove what the backup doesn't have.
+        #[arg(long)]
+        remove_others: bool,
+        /// Don't restart the device afterwards.
+        #[arg(long)]
+        no_reboot: bool,
+        /// Password of an encrypted backup.
+        #[arg(long)]
+        password: Option<String>,
+        /// Don't ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+        /// Back up first without asking.
+        #[arg(long, conflicts_with = "no_backup")]
+        backup: bool,
+        /// Don't back up first, without asking.
+        #[arg(long)]
+        no_backup: bool,
+    },
     /// Remove all synced music, its database and artwork. Asks whether to
     /// back it up first. Settings, photos and the iTunes preferences stay.
     EraseMusic {
@@ -126,6 +174,69 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             }
         };
     }
+    if let DeviceCommand::FullBackup { into, full } = &args.command {
+        return Ok(report(crate::fullbackup::run_backup(
+            &device,
+            into.clone(),
+            *full,
+            out,
+        )));
+    }
+    if let DeviceCommand::FullRestore {
+        from,
+        source,
+        system,
+        settings,
+        remove_others,
+        no_reboot,
+        password,
+        yes,
+        backup: always,
+        no_backup,
+    } = &args.command
+    {
+        let base = match from {
+            Some(f) => f.clone(),
+            None => crate::fullbackup::default_dir()?,
+        };
+        let src = source.clone().unwrap_or_else(|| device.udid.clone());
+        crate::fullbackup::describe(&base.join(&src), out);
+        writeln!(
+            out,
+            "This replaces the settings and app data on {} with the backup's.",
+            device.udid
+        )?;
+        if !yes && !ask("Restore it?", false)? {
+            writeln!(out, "Nothing changed.")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        if want_backup_before_restore(*always, *no_backup)? {
+            // Somewhere else, so the backup being restored isn't replaced.
+            let before = base
+                .parent()
+                .unwrap_or(&base)
+                .join("before-restore")
+                .join(timestamp());
+            if let Err(e) = crate::fullbackup::run_backup(&device, Some(before), true, out) {
+                eprintln!("bt: {e}");
+                writeln!(out, "The backup failed, so nothing was restored.")?;
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        let options = bettertunes_device::backup::RestoreOptions {
+            reboot: !no_reboot,
+            system_files: *system,
+            preserve_settings: !settings,
+            remove_not_restored: *remove_others,
+            password: password.clone(),
+        };
+        let args = crate::fullbackup::RestoreArgs {
+            base: Some(base),
+            source: source.clone(),
+            options,
+        };
+        return Ok(report(crate::fullbackup::run_restore(&device, args, out)));
+    }
     if let DeviceCommand::Rename { name } = &args.command {
         return match rename(&device, name) {
             Ok(()) => {
@@ -145,6 +256,8 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     );
     match args.command {
         DeviceCommand::Rename { .. }
+        | DeviceCommand::FullBackup { .. }
+        | DeviceCommand::FullRestore { .. }
         | DeviceCommand::SetClock
         | DeviceCommand::Info
         | DeviceCommand::Wifi { .. } => {
@@ -304,6 +417,11 @@ fn ask_opt(prompt: &str, default: bool) -> io::Result<Option<bool>> {
         .map_err(|dialoguer::Error::IO(e)| e)
 }
 
+/// Asks before a change; without a terminal, refuses (pass --yes).
+pub(crate) fn confirm(prompt: &str) -> Result<bool, String> {
+    ask(prompt, false).map_err(|e| e.to_string())
+}
+
 fn ask(prompt: &str, default: bool) -> io::Result<bool> {
     let answer = ask_opt(prompt, default)?;
     if answer.is_none() {
@@ -327,6 +445,35 @@ fn want_backup(always: bool, never: bool) -> io::Result<bool> {
     }
     let skip = ask_opt(
         "Erase without a backup? The songs can't be restored.",
+        false,
+    )?;
+    Ok(skip != Some(true))
+}
+
+fn report(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("bt: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Whether to back the device up before a restore: asked, with a second
+/// question before going without. Without a terminal, backs up.
+fn want_backup_before_restore(always: bool, never: bool) -> io::Result<bool> {
+    if always || never {
+        return Ok(always);
+    }
+    let Some(first) = ask_opt("Back the device up first?", true)? else {
+        return Ok(true);
+    };
+    if first {
+        return Ok(true);
+    }
+    let skip = ask_opt(
+        "Restore without a backup? What's on the device now can't be brought back.",
         false,
     )?;
     Ok(skip != Some(true))
@@ -408,7 +555,7 @@ fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 /// UTC "YYYYMMDD-HHMMSS".
-fn timestamp() -> String {
+pub(crate) fn timestamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
