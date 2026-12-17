@@ -331,7 +331,7 @@ fn plan_for<'a>(
     let hi_res = lossless_to_16_bit(&mut plan, remap);
     if hi_res > 0 {
         notes.push(format!(
-            "{hi_res} lossless songs above 16-bit or 48 kHz are made 16-bit (and 44.1 or 48 kHz) Apple Lossless: classic iPods skip them otherwise"
+            "{hi_res} lossless songs above 16-bit or 44.1 kHz are made 16-bit 44.1 kHz Apple Lossless: classic iPods skip or stutter on them otherwise"
         ));
     }
     if generation != Generation::Video {
@@ -347,8 +347,9 @@ fn plan_for<'a>(
     Ok((plan, generation))
 }
 
-/// Lossless songs copied as they are but above what classic iPods play
-/// (16-bit, 48 kHz) are converted to 16-bit Apple Lossless instead.
+/// Lossless songs copied as they are but above CD quality (16-bit,
+/// 44.1 kHz), which old iPods skip or play badly, are converted to 16-bit
+/// 44.1 kHz Apple Lossless instead.
 /// Returns how many. The file's own header says, where it can be read;
 /// else the library's sample rate.
 fn lossless_to_16_bit(plan: &mut sync::Plan, remap: &Remap) -> usize {
@@ -368,7 +369,7 @@ fn lossless_to_16_bit(plan: &mut sync::Plan, remap: &Remap) -> usize {
             Some((bits, rate)) => (bits, rate),
             None => (16, item.track.sample_rate.unwrap_or(44_100)),
         };
-        if bits > 16 || rate > 48_000 {
+        if bits > 16 || rate > 44_100 {
             item.action = Action::Convert {
                 kbps: sync::ALAC_16,
             };

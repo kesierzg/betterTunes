@@ -5,6 +5,7 @@
 
 use crate::sync::{Action, Plan, Remap};
 use crate::{Error, Result, Track};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -73,12 +74,16 @@ impl Encoder {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = dest.with_extension("part.m4a");
+        let alac = kbps == crate::sync::ALAC_16;
         // AAC goes up to 48 kHz; resample higher rates to their base rate.
-        let resample =
+        // 16-bit lossless for old iPods is always CD's 44.1 kHz.
+        let resample = if alac {
+            Some(44_100)
+        } else {
             sample_rate
                 .filter(|&r| r > 48_000)
-                .map(|r| if r % 44_100 == 0 { 44_100 } else { 48_000 });
-        let alac = kbps == crate::sync::ALAC_16;
+                .map(|r| if r % 44_100 == 0 { 44_100 } else { 48_000 })
+        };
         let mut cmd;
         match self {
             Encoder::AfConvert if alac => {
@@ -512,7 +517,9 @@ pub fn probe(source: &Path) -> Result<Streams> {
         let out = Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", select, "-show_entries"])
             .arg(format!("stream={entries}"))
-            .args(["-of", "csv=p=0"])
+            // key=value lines: the CSV form's field order changed in
+            // ffprobe 9.
+            .args(["-of", "default=noprint_wrappers=1"])
             .arg(source)
             .output()?;
         if !out.status.success() {
@@ -521,41 +528,46 @@ pub fn probe(source: &Path) -> Result<Streams> {
                 source.display()
             )));
         }
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .to_owned())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     };
     let video = run("v:0", "codec_name,profile,level,width,height")?;
     let audio = run("a:0", "codec_name,profile,sample_rate,channels")?;
     Ok(parse_probe(&video, &audio))
 }
 
+/// Reads ffprobe's `key=value` lines for the first video and audio
+/// streams.
 fn parse_probe(video: &str, audio: &str) -> Streams {
-    let video: Vec<&str> = video.split(',').collect();
-    let audio: Vec<&str> = audio.split(',').collect();
-    let num = |s: Option<&&str>| s.and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    let video = (video.len() >= 5).then(|| {
-        // ffprobe prints fields in its own order: codec, profile,
-        // width, height, level.
+    let fields = |text: &str| -> HashMap<String, String> {
+        text.lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .collect()
+    };
+    let (video, audio) = (fields(video), fields(audio));
+    let text = |m: &HashMap<String, String>, k: &str| m.get(k).cloned().unwrap_or_default();
+    let num =
+        |m: &HashMap<String, String>, k: &str| m.get(k).and_then(|s| s.parse().ok()).unwrap_or(0);
+    // Codec, profile, level, width, height.
+    let video = video.contains_key("codec_name").then(|| {
         (
-            video[0].to_owned(),
-            video[1].to_owned(),
-            num(video.get(4)),
-            num(video.get(2)),
-            num(video.get(3)),
+            text(&video, "codec_name"),
+            text(&video, "profile"),
+            num(&video, "level"),
+            num(&video, "width"),
+            num(&video, "height"),
         )
     });
-    // Audio: codec, profile, sample rate, channels.
     Streams {
         width: video.as_ref().map_or(0, |v| v.3),
         height: video.as_ref().map_or(0, |v| v.4),
         video,
-        audio: (audio.len() >= 2 && !audio[0].is_empty())
-            .then(|| (audio[0].to_owned(), audio[1].to_owned())),
-        sample_rate: num(audio.get(2)),
-        channels: num(audio.get(3)),
+        audio: audio
+            .get("codec_name")
+            .filter(|c| !c.is_empty())
+            .map(|c| (c.clone(), text(&audio, "profile"))),
+        sample_rate: num(&audio, "sample_rate"),
+        channels: num(&audio, "channels"),
     }
 }
 
@@ -831,7 +843,8 @@ fn video_encoders() -> Vec<&'static str> {
 /// Where the converted copy of `track` at `kbps` lives.
 pub fn cached_path(cache: &Path, track: &Track, kbps: u32) -> PathBuf {
     let folder = if kbps == crate::sync::ALAC_16 {
-        "alac-16".to_owned()
+        // "alac-16" held copies kept at 48 kHz.
+        "alac-16-44".to_owned()
     } else {
         format!("aac-{kbps}")
     };
@@ -857,17 +870,29 @@ mod tests {
     #[test]
     fn tells_which_videos_fit() {
         let sd = VideoTarget::SD;
-        let s = parse_probe("h264,Constrained Baseline,640,360,30", "aac,LC,48000,2");
+        let v = |codec: &str, profile: &str, w: u32, h: u32, level: u32| {
+            format!("codec_name={codec}\nprofile={profile}\nlevel={level}\nwidth={w}\nheight={h}\n")
+        };
+        let s = parse_probe(
+            &v("h264", "Constrained Baseline", 640, 360, 30),
+            "codec_name=aac\nprofile=LC\nsample_rate=48000\nchannels=2\n",
+        );
         assert!(s.video_fits(sd) && s.audio_fits());
         assert_eq!((s.sample_rate, s.channels, s.width), (48_000, 2, 640));
-        let hd = parse_probe("h264,High,1920,1080,40", "aac,LC");
+        let hd = parse_probe(
+            &v("h264", "High", 1920, 1080, 40),
+            "codec_name=aac\nprofile=LC",
+        );
         assert!(!hd.video_fits(sd));
         // The iPad takes 1080p High 4.0 as it is.
         assert!(hd.video_fits(VideoTarget::HD1080));
         assert!(!hd.video_fits(VideoTarget::HD720));
-        let ac3 = parse_probe("h264,Baseline,480,320,30", "ac3,");
+        let ac3 = parse_probe(
+            &v("h264", "Baseline", 480, 320, 30),
+            "codec_name=ac3\nprofile=unknown",
+        );
         assert!(ac3.video_fits(sd) && !ac3.audio_fits());
-        let silent = parse_probe("mpeg4,Simple Profile,320,240,1", "");
+        let silent = parse_probe(&v("mpeg4", "Simple Profile", 320, 240, 1), "");
         assert!(!silent.video_fits(sd) && silent.audio_fits());
         assert_eq!(VideoTarget::for_product("iPod1,1"), VideoTarget::SD);
         assert_eq!(VideoTarget::for_product("iPhone2,1"), VideoTarget::SD);
@@ -906,12 +931,18 @@ mod tests {
         Encoder::Ffmpeg("aac".into())
             .convert(&alac, &out, crate::sync::ALAC_16, Some(96_000))
             .unwrap();
-        assert_eq!(pcm_format(&out), Some((16, 48_000)));
+        assert_eq!(pcm_format(&out), Some((16, 44_100)));
         if cfg!(target_os = "macos") {
             Encoder::AfConvert
                 .convert(&wav, &out, crate::sync::ALAC_16, Some(96_000))
                 .unwrap();
-            assert_eq!(pcm_format(&out), Some((16, 48_000)));
+            assert_eq!(pcm_format(&out), Some((16, 44_100)));
+            // 48 kHz 16-bit comes down to 44.1 too.
+            let w48 = make("b.wav", &["-c:a", "pcm_s16le", "-ar", "48000"]);
+            Encoder::AfConvert
+                .convert(&w48, &out, crate::sync::ALAC_16, Some(48_000))
+                .unwrap();
+            assert_eq!(pcm_format(&out), Some((16, 44_100)));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

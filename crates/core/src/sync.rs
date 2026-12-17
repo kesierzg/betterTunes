@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 pub const AAC_RATES: [u32; 6] = [128, 160, 192, 224, 256, 320];
 /// Rate for formats that must be converted when conversion is off.
 pub const FALLBACK_KBPS: u32 = 256;
-/// `Action::Convert { kbps: ALAC_16 }`: lossless still, but 16-bit at 44.1
-/// or 48 kHz, for classic iPods, which skip songs above that.
+/// `Action::Convert { kbps: ALAC_16 }`: lossless still, but 16-bit at
+/// 44.1 kHz (CD quality), for classic iPods, which skip or stutter on
+/// anything higher.
 pub const ALAC_16: u32 = 0;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
