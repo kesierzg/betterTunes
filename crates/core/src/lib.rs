@@ -26,7 +26,7 @@ pub mod transcode;
 pub mod videos;
 
 pub use error::{Error, Result};
-pub use model::{Library, Playlist, Track, VideoKind};
+pub use model::{Library, MediaKind, Playlist, Track, VideoKind};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,11 +49,18 @@ impl Library {
             path.to_path_buf()
         };
         let data = std::fs::read(&file)?;
-        match data.get(..4) {
+        let mut lib = match data.get(..4) {
             Some(b"hfma") => musicdb::parse(&data),
             Some(b"hdfm") => itl::parse(&data),
             _ => plist_xml::parse(&data),
-        }
+        }?;
+        lib.classify();
+        Ok(lib)
+    }
+
+    /// Works out each track's kind (see [`Track::classify`]).
+    pub fn classify(&mut self) {
+        self.tracks.iter_mut().for_each(Track::classify);
     }
 
     /// Default library locations for the current user, most likely first.

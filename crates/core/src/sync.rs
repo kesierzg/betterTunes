@@ -7,9 +7,9 @@
 //! above the target or it is lossless. Formats iPods can't play (FLAC, Ogg
 //! and so on) are always converted, at the target rate or 256 kbps.
 
-use crate::{Library, Playlist, Track, VideoKind};
+use crate::{Library, MediaKind, Playlist, Track, VideoKind};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Bit rates offered for AAC conversion, in kbit/s.
@@ -39,6 +39,10 @@ pub struct Selection {
     /// it's worked out from their tags and names).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub video_kinds: BTreeMap<PathBuf, VideoKind>,
+    /// Every podcast, audiobook, voice memo or ringtone in the library, by
+    /// kind, besides whatever the lists above bring in.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub kinds: BTreeSet<MediaKind>,
 }
 
 /// A playlist, by persistent ID where the library has one, else by name.
@@ -97,6 +101,7 @@ impl Selection {
             && self.albums.is_empty()
             && self.genres.is_empty()
             && self.videos.is_empty()
+            && self.kinds.is_empty()
     }
 
     /// Whether the track's file is under one of the chosen video paths.
@@ -192,6 +197,10 @@ pub enum Skip {
     /// The file isn't where the library says.
     Missing,
     Protected,
+    /// A ringtone that isn't an AAC file, which is all devices take.
+    ToneNotAac,
+    /// A voice memo or ringtone on a device that has no place for it.
+    NoPlace,
 }
 
 impl Skip {
@@ -200,6 +209,8 @@ impl Skip {
             Skip::NoFile => "not downloaded (no local file)",
             Skip::Missing => "file missing",
             Skip::Protected => "DRM-protected (.m4p)",
+            Skip::ToneNotAac => "ringtone isn't an AAC file (.m4r/.m4a)",
+            Skip::NoPlace => "this device has nowhere to put it",
         }
     }
 }
@@ -219,11 +230,46 @@ pub struct Plan<'a> {
     /// Playlists to create on the device, with only the planned tracks.
     pub playlists: Vec<(&'a Playlist, Vec<u64>)>,
     pub missing_playlists: Vec<&'a PlaylistRef>,
+    /// Voice memos, for the device's Voice Memos rather than its music;
+    /// always copied as they are.
+    pub memos: Vec<Item<'a>>,
+    /// Ringtones, for the device's tones; always copied as they are.
+    pub ringtones: Vec<Item<'a>>,
 }
 
 impl<'a> Plan<'a> {
     pub fn total_size(&self) -> u64 {
-        self.items.iter().map(|i| i.size).sum()
+        self.items
+            .iter()
+            .chain(&self.memos)
+            .chain(&self.ringtones)
+            .map(|i| i.size)
+            .sum()
+    }
+
+    /// For devices with no Voice Memos or tones of their own (classic
+    /// iPods): memos go with the music, as audio, and ringtones are
+    /// skipped.
+    pub fn memos_as_music(&mut self) {
+        self.items.append(&mut self.memos);
+        self.items.sort_by_cached_key(|i| sort_key(i.track));
+        let tones = std::mem::take(&mut self.ringtones);
+        self.skipped
+            .extend(tones.into_iter().map(|i| (i.track, Skip::NoPlace)));
+    }
+
+    /// Skips the voice memos and ringtones, for devices without a place
+    /// for them betterTunes can fill.
+    pub fn skip_memos(&mut self) {
+        let memos = std::mem::take(&mut self.memos);
+        self.skipped
+            .extend(memos.into_iter().map(|i| (i.track, Skip::NoPlace)));
+    }
+
+    pub fn skip_ringtones(&mut self) {
+        let tones = std::mem::take(&mut self.ringtones);
+        self.skipped
+            .extend(tones.into_iter().map(|i| (i.track, Skip::NoPlace)));
     }
 
     pub fn videos(&self) -> impl Iterator<Item = &Item<'a>> {
@@ -299,6 +345,7 @@ pub fn plan<'a>(
             let artist =
                 |a: &String| t.artist.as_ref() == Some(a) || t.album_artist.as_ref() == Some(a);
             if selection.has_video(t)
+                || (t.video_kind.is_none() && selection.kinds.contains(&t.media))
                 || selection.artists.iter().any(artist)
                 || selection.albums.iter().any(|a| a.matches(t))
                 || selection.genres.iter().any(|g| t.genre.as_ref() == Some(g))
@@ -314,12 +361,28 @@ pub fn plan<'a>(
         ..Plan::default()
     };
     for t in wanted {
-        match decide(t, conversion, remap, check_files) {
-            Ok((action, size)) => plan.items.push(Item {
-                track: t,
-                action,
-                size,
-            }),
+        let kind = if t.video_kind.is_some() {
+            MediaKind::Music
+        } else {
+            t.media
+        };
+        let outcome = match kind {
+            MediaKind::VoiceMemo | MediaKind::Ringtone => as_is(t, remap, check_files),
+            _ => decide(t, conversion, remap, check_files),
+        };
+        match outcome {
+            Ok((action, size)) => {
+                let item = Item {
+                    track: t,
+                    action,
+                    size,
+                };
+                match kind {
+                    MediaKind::VoiceMemo => plan.memos.push(item),
+                    MediaKind::Ringtone => plan.ringtones.push(item),
+                    _ => plan.items.push(item),
+                }
+            }
             Err(skip) => plan.skipped.push((t, skip)),
         }
     }
@@ -388,6 +451,28 @@ fn decide(
         }
     };
     Ok((action, size))
+}
+
+/// A voice memo or ringtone: copied as it is. Ringtones must be AAC.
+fn as_is(t: &Track, remap: &Remap, check_files: bool) -> Result<(Action, u64), Skip> {
+    let path = t.location.as_ref().ok_or(Skip::NoFile)?;
+    if check_files && t.remote_id.is_none() && !remap.apply(path).is_file() {
+        return Err(Skip::Missing);
+    }
+    if t.media == MediaKind::Ringtone && !is_aac_tone(path) {
+        return Err(Skip::ToneNotAac);
+    }
+    Ok((Action::Copy, t.size.unwrap_or(0)))
+}
+
+/// Whether a ringtone's file is one devices take as a tone.
+pub fn is_aac_tone(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "m4r" | "m4a")
 }
 
 /// Encoded audio at `kbps`, plus 12%: Apple's constrained VBR averages
@@ -472,6 +557,62 @@ mod tests {
 
     fn ids(plan: &Plan) -> Vec<u64> {
         plan.items.iter().map(|i| i.track.persistent_id).collect()
+    }
+
+    #[test]
+    fn memos_and_ringtones_go_apart() {
+        let mut lib = library();
+        lib.tracks.push(Track {
+            genre: Some("Voice Memo".into()),
+            ..track(8, "/m/Voice Memos/20251019 000921.m4a", 64)
+        });
+        lib.tracks.push(track(9, "/m/Tones/Bell.m4r", 256));
+        lib.tracks.push(track(10, "/m/Tones/Bell.mp3", 256));
+        lib.tracks.push(track(11, "/m/Audiobooks/Book.m4b", 64));
+        lib.tracks.push(Track {
+            genre: Some("Podcast".into()),
+            ..track(12, "/m/show.mp3", 64)
+        });
+        lib.classify();
+        let kinds: Vec<MediaKind> = lib.tracks[7..].iter().map(|t| t.media).collect();
+        assert_eq!(
+            kinds,
+            [
+                MediaKind::VoiceMemo,
+                MediaKind::Ringtone,
+                MediaKind::Ringtone,
+                MediaKind::Audiobook,
+                MediaKind::Podcast
+            ]
+        );
+        let all = Selection {
+            everything: true,
+            ..Selection::default()
+        };
+        let mut plan = plan(&lib, &all, Conversion::Off, &Remap::default(), false);
+        let of = |items: &[Item]| {
+            items
+                .iter()
+                .map(|i| i.track.persistent_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of(&plan.memos), [8]);
+        assert_eq!(of(&plan.ringtones), [9]);
+        assert!(plan.skipped.contains(&(&lib.tracks[9], Skip::ToneNotAac)));
+        assert!(ids(&plan).contains(&11) && ids(&plan).contains(&12));
+        assert!(!ids(&plan).contains(&8));
+        // Classic iPods: memos join the music, ringtones are left out.
+        plan.memos_as_music();
+        assert!(ids(&plan).contains(&8));
+        assert!(plan.ringtones.is_empty());
+        // Choosing a kind brings in all of it.
+        let only = Selection {
+            kinds: [MediaKind::Podcast, MediaKind::Ringtone].into(),
+            ..Selection::default()
+        };
+        let plan = super::plan(&lib, &only, Conversion::Off, &Remap::default(), false);
+        assert_eq!(ids(&plan), [12]);
+        assert_eq!(of(&plan.ringtones), [9]);
     }
 
     #[test]

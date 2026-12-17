@@ -484,7 +484,7 @@ fn fill(
                 kind,
                 since_2001(t.added),
                 t.year,
-                media::is_video(kind) as i64,
+                (media::is_video(kind) || media::is_spoken(kind)) as i64,
                 if t.artwork.is_some() { 1 } else { 2 },
                 t.artwork.map_or(0, |(id, _)| id),
                 f64::from(t.length_ms),

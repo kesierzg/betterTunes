@@ -11,7 +11,8 @@
 //!   mhsd type 1             track list
 //!     mhlt                  count
 //!       mhit, mhod...       track (header 0x248) and its strings
-//!   mhsd type 3, type 2     playlists (3 is the "podcast" copy; no podcasts here)
+//!   mhsd type 3, type 2     playlists (3 is the "podcast" copy, with episodes
+//!                           grouped by show in the Podcasts playlist)
 //!     mhlp                  count
 //!       mhyp, mhod...       playlist: name, view settings, and in the master
 //!                           playlist the sorted indexes (mhod 52) and jump
@@ -100,11 +101,19 @@ pub struct DbTrack {
 pub mod media {
     pub const AUDIO: u32 = 0x01;
     pub const MOVIE: u32 = 0x02;
+    pub const PODCAST: u32 = 0x04;
+    pub const AUDIOBOOK: u32 = 0x08;
     pub const MUSIC_VIDEO: u32 = 0x20;
     pub const TV_SHOW: u32 = 0x40;
 
     pub fn is_video(t: u32) -> bool {
         t & (MOVIE | MUSIC_VIDEO | TV_SHOW) != 0
+    }
+
+    /// Played from where it was left and left out of shuffle, as iTunes
+    /// marks podcasts and audiobooks.
+    pub fn is_spoken(t: u32) -> bool {
+        t & (PODCAST | AUDIOBOOK) != 0
     }
 }
 
@@ -281,6 +290,14 @@ impl Database {
         if media::is_video(t.media_type) {
             h[0xb1] = 1; // movie flag
         }
+        if media::is_spoken(t.media_type) {
+            h[0xa5] = 1; // skip when shuffling
+            h[0xa6] = 1; // remember playback position
+        }
+        if t.media_type & media::PODCAST != 0 {
+            h[0xa7] = 1; // podcast: shows its description and release date
+            h[0xb2] = 2; // unplayed (the blue dot)
+        }
         h[0x70..0x78].copy_from_slice(&t.dbid.to_le_bytes());
         h[0xa8..0xb0].copy_from_slice(&t.dbid.to_le_bytes());
         h[0x7e..0x80].copy_from_slice(&0xFFFFu16.to_le_bytes());
@@ -321,10 +338,15 @@ impl Database {
     }
 
     fn playlist_list(&self, b: &mut Buf, kind: u32) {
+        let podcasts: Vec<&DbTrack> = self
+            .tracks
+            .iter()
+            .filter(|t| t.media_type & media::PODCAST != 0)
+            .collect();
         let start = Self::mhsd(b, kind);
         b.tag(b"mhlp");
         b.u32(92);
-        b.u32(1 + self.playlists.len() as u32);
+        b.u32(1 + self.playlists.len() as u32 + u32::from(!podcasts.is_empty()));
         b.zeros(80);
         let master = DbPlaylist {
             id: self.id ^ 0x4D41_5354_4552, // "MASTER"
@@ -335,6 +357,83 @@ impl Database {
         for p in &self.playlists {
             self.mhyp(b, p, false);
         }
+        if !podcasts.is_empty() {
+            self.podcasts_mhyp(b, &podcasts, kind == 3);
+        }
+        b.close(start);
+    }
+
+    /// The Podcasts playlist, which iPods build their Podcasts menu from:
+    /// in the "podcast" list (`grouped`) each show is a group item named
+    /// after it (the album) with its episodes pointing at the group, as
+    /// libgpod writes it; in the ordinary list the episodes are plain.
+    fn podcasts_mhyp(&self, b: &mut Buf, episodes: &[&DbTrack], grouped: bool) {
+        let mut shows: Vec<(&str, Vec<&DbTrack>)> = Vec::new();
+        for t in episodes {
+            let show = t.album.as_deref().unwrap_or("");
+            match shows.iter_mut().find(|(s, _)| *s == show) {
+                Some((_, list)) => list.push(t),
+                None => shows.push((show, vec![t])),
+            }
+        }
+        let start = b.pos();
+        b.tag(b"mhyp");
+        b.u32(108);
+        b.u32(0);
+        b.u32(2); // mhods
+        let count_at = b.pos();
+        b.u32(0); // items, later
+        b.u8(0);
+        b.zeros(3);
+        b.u32(0); // timestamp
+        b.u64(self.id ^ 0x504F_4443_4153); // "PODCAS"
+        b.u32(0);
+        b.u16(1); // string mhods
+        b.u16(1); // podcasts
+        b.u32(1); // sort order: manual
+        b.zeros(60);
+        string_mhod(b, mhod::TITLE, "Podcasts");
+        view_settings_mhod(b);
+        let mut items = 0u32;
+        let mut pos = 0u32;
+        let first_group = self.tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let mhip = |b: &mut Buf, flag: u16, group: u32, track: u32, group_ref: u32| {
+            let item = b.pos();
+            b.tag(b"mhip");
+            b.u32(76);
+            b.u32(0);
+            b.u32(1); // children
+            b.u16(flag);
+            b.zeros(2);
+            b.u32(group);
+            b.u32(track);
+            b.u32(0); // timestamp
+            b.u32(group_ref);
+            b.zeros(40);
+            item
+        };
+        for (group, (show, list)) in (first_group..).zip(&shows) {
+            if grouped {
+                let item = mhip(b, 0x100, group, 0, 0);
+                string_mhod(b, mhod::TITLE, show);
+                b.close(item);
+                items += 1;
+            }
+            for t in list {
+                let item = mhip(b, 0, 0, t.id, if grouped { group } else { 0 });
+                b.tag(b"mhod");
+                b.u32(24);
+                b.u32(44);
+                b.u32(mhod::PLAYLIST);
+                b.zeros(8);
+                b.u32(pos);
+                b.zeros(16);
+                b.close(item);
+                pos += 1;
+                items += 1;
+            }
+        }
+        b.put_u32(count_at, items);
         b.close(start);
     }
 
@@ -645,6 +744,10 @@ fn update_any(data: &[u8], u: &Update) -> Result<Vec<u8>> {
                         written += 1;
                         continue;
                     }
+                    // Made again below from the tracks there now.
+                    if is_podcasts(rec) {
+                        continue;
+                    }
                     let p = parse_mhyp(rec)?;
                     if rec[20] == 1 {
                         let master = DbPlaylist {
@@ -662,6 +765,15 @@ fn update_any(data: &[u8], u: &Update) -> Result<Vec<u8>> {
                 }
                 for p in &u.playlists {
                     db.mhyp(&mut b, p, false);
+                    written += 1;
+                }
+                let podcasts: Vec<&DbTrack> = db
+                    .tracks
+                    .iter()
+                    .filter(|t| t.media_type & media::PODCAST != 0)
+                    .collect();
+                if !podcasts.is_empty() {
+                    db.podcasts_mhyp(&mut b, &podcasts, kind == 3);
                     written += 1;
                 }
                 b.put_u32(list + 8 - at + start, written);
@@ -873,6 +985,9 @@ pub fn parse(data: &[u8]) -> Result<Database> {
             let item_total = u32_at(item + 8)? as usize;
             match (kind, &data[item..item + 4]) {
                 (1, b"mhit") => db.tracks.push(parse_mhit(&data[item..item + item_total])?),
+                // The Podcasts playlist is the device's, not one of the
+                // user's.
+                (2 | 3, b"mhyp") if is_podcasts(&data[item..item + item_total]) => {}
                 (2 | 3, b"mhyp") => {
                     let p = parse_mhyp(&data[item..item + item_total])?;
                     if data[item + 20] == 1 {
@@ -964,6 +1079,11 @@ fn parse_mhit(rec: &[u8]) -> Result<DbTrack> {
     Ok(t)
 }
 
+/// Whether a playlist record is the Podcasts playlist (its podcast flag).
+fn is_podcasts(rec: &[u8]) -> bool {
+    rec.get(20) != Some(&1) && rec.get(42..44) == Some(&[1, 0])
+}
+
 fn parse_mhyp(rec: &[u8]) -> Result<DbPlaylist> {
     let header = u32::from_le_bytes(rec[4..8].try_into().unwrap()) as usize;
     let mut p = DbPlaylist {
@@ -975,9 +1095,11 @@ fn parse_mhyp(rec: &[u8]) -> Result<DbPlaylist> {
             b"mhod" if u32::from_le_bytes(child[12..16].try_into().unwrap()) == mhod::TITLE => {
                 p.name = mhod_string(child).unwrap_or_default();
             }
-            b"mhip" => p
-                .tracks
-                .push(u32::from_le_bytes(child[24..28].try_into().unwrap())),
+            // A podcast show's group item points at no track.
+            b"mhip" => match u32::from_le_bytes(child[24..28].try_into().unwrap()) {
+                0 => {}
+                id => p.tracks.push(id),
+            },
             _ => {}
         }
     }
@@ -1144,6 +1266,61 @@ mod tests {
         let mut signed = bytes.clone();
         signed[0x30] = 1;
         assert!(update(&signed, &Update::default()).is_err());
+    }
+
+    #[test]
+    fn podcasts_get_their_playlist() {
+        let mut db = database();
+        db.tracks[0].media_type = media::PODCAST;
+        db.tracks[1].media_type = media::PODCAST;
+        db.tracks[1].album = Some("Another show".into());
+        db.tracks[2].media_type = media::AUDIOBOOK;
+        let bytes = db.to_bytes();
+        let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        // Flags in the episodes' and the audiobook's records.
+        let mhits: Vec<usize> = bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"mhit")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(&bytes[mhits[0] + 0xa5..mhits[0] + 0xa8], [1, 1, 1]);
+        assert_eq!(bytes[mhits[0] + 0xb2], 2);
+        assert_eq!(&bytes[mhits[2] + 0xa5..mhits[2] + 0xa8], [1, 1, 0]);
+        assert_eq!(u32_at(&bytes, mhits[2] + 0xd0), media::AUDIOBOOK);
+        // In the "podcast" list each show is a group with its episodes
+        // under it: 2 groups + 2 episodes.
+        let podcasts = bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == b"mhyp")
+            .map(|(i, _)| i)
+            .find(|&i| bytes[i + 42] == 1)
+            .unwrap();
+        assert_eq!(u32_at(&bytes, podcasts + 16), 4);
+        // Read back, it isn't one of the user's playlists.
+        let back = parse(&bytes).unwrap();
+        assert!(back.playlists.iter().all(|p| p.name != "Podcasts"));
+        assert_eq!(back.tracks[0].media_type, media::PODCAST);
+        // An update writes it again from the tracks there then.
+        let out = update(
+            &bytes,
+            &Update {
+                remove: HashSet::from([100]),
+                ..Update::default()
+            },
+        )
+        .unwrap();
+        let count = |b: &[u8]| {
+            b.windows(4)
+                .enumerate()
+                .filter(|(i, w)| *w == b"mhyp" && b[i + 42] == 1)
+                .map(|(i, _)| u32_at(b, i + 16))
+                .collect::<Vec<_>>()
+        };
+        // Type 3 (one show, grouped: 2 items), then type 2 (1 episode).
+        assert_eq!(count(&out), [2, 1]);
+        assert_eq!(u32_at(&out, 8) as usize, out.len());
     }
 
     #[test]

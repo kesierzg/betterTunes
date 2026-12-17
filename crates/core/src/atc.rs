@@ -25,7 +25,7 @@
 //!   - {operation: delete_track | delete_playlist, pid}
 //! ```
 
-use crate::{Track, VideoKind};
+use crate::{MediaKind, Track, VideoKind};
 use plist::{Date, Dictionary, Value};
 use std::time::SystemTime;
 
@@ -174,8 +174,28 @@ pub fn insert_track(t: &Track, audio: &Audio, artwork: Option<Artwork>, now: Sys
     number("disc_count", t.disc_count.map(u32::from));
     number("year", t.year);
     item.insert("total_time_ms".into(), u64::from(audio.duration_ms).into());
-    item.insert("is_song".into(), true.into());
-    item.insert("remember_bookmark".into(), false.into());
+    // Podcasts and audiobooks go to their own sections and resume where
+    // they were left; the keys are iTunes 12.8's.
+    match t.media {
+        MediaKind::Podcast | MediaKind::Audiobook if t.video_kind.is_none() => {
+            let flag = if t.media == MediaKind::Podcast {
+                "is_podcast"
+            } else {
+                "is_audio_book"
+            };
+            item.insert("is_song".into(), false.into());
+            item.insert(flag.into(), true.into());
+            item.insert("media_kind".into(), u64::from(t.media.media_kind()).into());
+            item.insert("remember_bookmark".into(), true.into());
+            if let Some(d) = t.description.as_deref().filter(|d| !d.is_empty()) {
+                item.insert("description".into(), d.into());
+            }
+        }
+        _ => {
+            item.insert("is_song".into(), true.into());
+            item.insert("remember_bookmark".into(), false.into());
+        }
+    }
     item.insert("date_created".into(), Value::Date(Date::from(now)));
     item.insert("date_modified".into(), Value::Date(Date::from(now)));
     // Always present; 0 without a registered cover.
@@ -472,6 +492,37 @@ mod tests {
 
     fn get<'a>(v: &'a Value, path: &[&str]) -> &'a Value {
         path.iter().fold(v, |v, k| &v.as_dictionary().unwrap()[*k])
+    }
+
+    #[test]
+    fn podcasts_and_audiobooks_are_marked() {
+        let audio = Audio {
+            format: 502,
+            kind: "AAC audio file",
+            bit_rate: 64,
+            sample_rate: 44_100,
+            duration_ms: 1000,
+        };
+        let t = Track {
+            persistent_id: 1,
+            title: Some("Episode".into()),
+            media: MediaKind::Podcast,
+            ..Track::default()
+        };
+        let op = insert_track(&t, &audio, None, SystemTime::UNIX_EPOCH);
+        let item = op.as_dictionary().unwrap()["item"].as_dictionary().unwrap();
+        assert_eq!(item["is_song"].as_boolean(), Some(false));
+        assert_eq!(item["is_podcast"].as_boolean(), Some(true));
+        assert_eq!(item["remember_bookmark"].as_boolean(), Some(true));
+        assert_eq!(item["media_kind"].as_unsigned_integer(), Some(4));
+        let book = Track {
+            media: MediaKind::Audiobook,
+            ..t
+        };
+        let op = insert_track(&book, &audio, None, SystemTime::UNIX_EPOCH);
+        let item = op.as_dictionary().unwrap()["item"].as_dictionary().unwrap();
+        assert_eq!(item["is_audio_book"].as_boolean(), Some(true));
+        assert_eq!(item["media_kind"].as_unsigned_integer(), Some(8));
     }
 
     #[test]

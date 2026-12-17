@@ -6,7 +6,7 @@ use bettertunes_core::sync::{
     self, Action, AlbumRef, Conversion, Plan, PlaylistRef, Remap, Selection, Skip, AAC_RATES,
 };
 use bettertunes_core::transcode::{self, Encoder};
-use bettertunes_core::Library;
+use bettertunes_core::{Library, MediaKind};
 use bettertunes_device::{find_devices, ipod, model_name};
 use clap::{Args, Subcommand};
 use std::collections::BTreeMap;
@@ -121,6 +121,19 @@ struct SelectArgs {
     album: Vec<String>,
     #[arg(long, value_name = "NAME")]
     genre: Vec<String>,
+    /// Every track of a kind: podcasts, audiobooks, voice-memos (into the
+    /// device's Voice Memos) or ringtones (into its tones).
+    #[arg(long, value_name = "KIND", value_parser = parse_kind)]
+    kind: Vec<MediaKind>,
+}
+
+fn parse_kind(s: &str) -> Result<MediaKind, String> {
+    match MediaKind::parse(s) {
+        Some(MediaKind::Music) | None => {
+            Err("expected podcasts, audiobooks, voice-memos or ringtones".into())
+        }
+        Some(k) => Ok(k),
+    }
 }
 
 impl SelectArgs {
@@ -131,6 +144,7 @@ impl SelectArgs {
             && self.artist.is_empty()
             && self.album.is_empty()
             && self.genre.is_empty()
+            && self.kind.is_empty()
     }
 }
 
@@ -419,6 +433,14 @@ pub(crate) fn describe_selection(s: &Selection) -> String {
         s.albums.iter().map(|a| a.album.as_str()).collect(),
     );
     part("genres", s.genres.iter().map(String::as_str).collect());
+    if !s.kinds.is_empty() {
+        let kinds: Vec<String> = s
+            .kinds
+            .iter()
+            .map(|k| format!("all {}s", k.label().to_lowercase()))
+            .collect();
+        parts.push(kinds.join(", "));
+    }
     parts.join("; ")
 }
 
@@ -497,10 +519,24 @@ fn apply_selection(lib: &Library, sel: &mut Selection, args: &SelectArgs) -> boo
             ok = unknown("genre", name);
         }
     }
+    for &kind in &args.kind {
+        if args.remove {
+            sel.kinds.remove(&kind);
+        } else {
+            if !lib.tracks.iter().any(|t| t.media == kind) {
+                eprintln!(
+                    "bt: the library has no {}s yet; they'll be synced when it does",
+                    kind.label().to_lowercase()
+                );
+            }
+            sel.kinds.insert(kind);
+        }
+    }
     if !args.playlist.is_empty()
         || !args.artist.is_empty()
         || !args.album.is_empty()
         || !args.genre.is_empty()
+        || !args.kind.is_empty()
     {
         // Naming items means syncing just those.
         sel.everything = sel.everything && args.all;
@@ -668,6 +704,31 @@ fn summary(
             out,
             "            {n} {}",
             if n == 1 { "playlist" } else { "playlists" }
+        )?;
+    }
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    for i in plan.items.iter().filter(|i| i.track.video_kind.is_none()) {
+        if i.track.media != MediaKind::Music {
+            *kinds.entry(i.track.media.label()).or_default() += 1;
+        }
+    }
+    for (label, n) in [
+        ("Voice memo", plan.memos.len()),
+        ("Ringtone", plan.ringtones.len()),
+    ] {
+        if n > 0 {
+            kinds.insert(label, n);
+        }
+    }
+    if !kinds.is_empty() {
+        let list: Vec<String> = kinds
+            .iter()
+            .map(|(k, n)| format!("{n} {}", k.to_lowercase()))
+            .collect();
+        writeln!(
+            out,
+            "Kinds:      {} (voice memos go into Voice Memos, ringtones into the tones)",
+            list.join(", ")
         )?;
     }
     if !plan.skipped.is_empty() {
@@ -853,6 +914,24 @@ fn run_sync(
                 for line in lines {
                     writeln!(out, "{line}")?;
                 }
+                if crate::classic::find(&profile.id).is_none() {
+                    let plan =
+                        sync::plan(lib, &profile.selection, profile.conversion, remap, false);
+                    if !plan.memos.is_empty() {
+                        writeln!(
+                            out,
+                            "{} voice memos go into Voice Memos (those there already are left).",
+                            plan.memos.len()
+                        )?;
+                    }
+                    if !plan.ringtones.is_empty() {
+                        writeln!(
+                            out,
+                            "{} ringtones go into the device's tones.",
+                            plan.ringtones.len()
+                        )?;
+                    }
+                }
                 Ok(ExitCode::SUCCESS)
             }
             Err(e) => {
@@ -909,6 +988,20 @@ fn run_sync(
                 r.kept,
                 r.removed
             )?;
+            if r.memos + r.kept_memos > 0 {
+                writeln!(
+                    out,
+                    "Voice memos: added {}, {} were there already.",
+                    r.memos, r.kept_memos
+                )?;
+            }
+            if r.ringtones + r.kept_ringtones + r.removed_ringtones > 0 {
+                writeln!(
+                    out,
+                    "Ringtones: added {}, kept {}, removed {}.",
+                    r.ringtones, r.kept_ringtones, r.removed_ringtones
+                )?;
+            }
             for f in &r.failed {
                 writeln!(out, "    not synced: {f}")?;
             }

@@ -25,6 +25,7 @@ mod progress;
 mod pull;
 mod push;
 mod sync;
+mod tones;
 mod tui;
 mod watch;
 
@@ -477,7 +478,10 @@ pub(crate) fn open_library(path: Option<PathBuf>) -> Option<(Library, PathBuf)> 
     if path.is_none() {
         if let Some(server) = Settings::load().unwrap_or_default().navidrome {
             return match navidrome::open(&server) {
-                Ok(lib) => Some((lib, PathBuf::from(&server.url))),
+                Ok(mut lib) => {
+                    lib.classify();
+                    Some((lib, PathBuf::from(&server.url)))
+                }
                 Err(e) => {
                     eprintln!("bt: {e}");
                     None
@@ -632,6 +636,18 @@ fn report(
                 )?;
             }
             writeln!(out, "Playlists: {playlists}")?;
+            let mut kinds = std::collections::BTreeMap::new();
+            for t in &lib.tracks {
+                let label = match t.video_kind {
+                    Some(v) => v.label(),
+                    None => t.media.label(),
+                };
+                *kinds.entry(label).or_insert(0usize) += 1;
+            }
+            if kinds.len() > 1 {
+                let list: Vec<String> = kinds.iter().map(|(k, n)| format!("{k}: {n}")).collect();
+                writeln!(out, "Kinds:     {}", list.join(", "))?;
+            }
         }
         Command::Tracks { local } => {
             for t in lib.tracks.iter().filter(|t| !local || t.location.is_some()) {

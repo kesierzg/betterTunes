@@ -1200,6 +1200,41 @@ fn import_memos(
     files: &[PathBuf],
     label: Option<&str>,
 ) -> Result<usize, String> {
+    let files: Vec<MemoFile> = files
+        .iter()
+        .map(|f| MemoFile {
+            path: f.clone(),
+            label: label.map(str::to_owned),
+            pid: None,
+        })
+        .collect();
+    add_memos(afc, db, existing, &files).map(|(added, _)| added)
+}
+
+/// A recording to put in Voice Memos: its file, the label to show (else
+/// one taken from the file's name), and the library's ID for it.
+pub(crate) struct MemoFile {
+    pub path: PathBuf,
+    pub label: Option<String>,
+    pub pid: Option<u64>,
+}
+
+/// Puts the library's voice memos into the device's Voice Memos (iOS 5
+/// and later), leaving the ones already there: returns how many were added
+/// and how many were there.
+pub(crate) fn sync_memos(device: &Device, files: &[MemoFile]) -> Result<(usize, usize), String> {
+    let mut afc = afc_of(device)?;
+    let db = format!("{RECORDINGS}/Recordings.db");
+    let (memos, _) = load_memos(&mut afc)?;
+    add_memos(&mut afc, &db, &memos, files)
+}
+
+fn add_memos(
+    afc: &mut Afc,
+    db: &str,
+    existing: &[Memo],
+    files: &[MemoFile],
+) -> Result<(usize, usize), String> {
     if afc.file_info(db).map_err(fail)?.is_none() {
         return Err(
             "the device has no Voice Memos database yet: record one memo on it first".into(),
@@ -1260,8 +1295,29 @@ fn import_memos(
             .collect();
         let _ = existing;
         let taken: HashSet<&str> = listed.iter().map(String::as_str).collect();
+        // Memos the library put there before, by its ID.
+        let synced: HashSet<i64> = if cols.contains("ZITUNESPERSISTENTID") {
+            conn.prepare("SELECT ZITUNESPERSISTENTID FROM ZRECORDING")
+                .map_err(fail)?
+                .query_map([], |r| r.get::<_, Option<i64>>(0))
+                .map_err(fail)?
+                .filter_map(|p| p.ok().flatten())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut added = 0;
-        for f in files {
+        let mut there = 0;
+        for MemoFile {
+            path: f,
+            label,
+            pid,
+        } in files
+        {
+            if pid.is_some_and(|p| synced.contains(&((p & i64::MAX as u64) as i64))) {
+                there += 1;
+                continue;
+            }
             let meta = std::fs::metadata(f).map_err(fail)?;
             // A recording's own name ("20251019 000921.m4a") dates it best.
             let file_name = f
@@ -1287,6 +1343,11 @@ fn import_memos(
                     .map_err(fail)?
                     .and_then(|i| i.get("st_size")?.parse().ok()))
             };
+            // The same recording already listed: nothing to do.
+            if taken.contains(name.as_str()) && size_of(afc, &name)? == Some(meta.len()) {
+                there += 1;
+                continue;
+            }
             // The same recording already there but not listed (dropped from
             // the list) is listed again rather than copied twice.
             let already =
@@ -1304,7 +1365,7 @@ fn import_memos(
             // An exported memo's name starts with its date; the rest is its
             // label. A bare recording name ("20251019 000921") has none.
             let label = label
-                .map(str::to_owned)
+                .clone()
                 .or_else(|| f.file_stem().map(|s| s.to_string_lossy().into_owned()))
                 .map(|s| strip_date_prefix(&s).to_owned())
                 .filter(|s| !s.is_empty() && date_from_name(&format!("{s}.m4a")).is_none());
@@ -1329,11 +1390,17 @@ fn import_memos(
             // iOS 10 numbers recordings like their rows.
             fields.push(("ZRECORDINGID", max.into()));
             if cols.contains("ZITUNESPERSISTENTID") {
-                let mut b = [0u8; 8];
-                openssl_free_random(&mut b);
+                let id = pid.map_or_else(
+                    || {
+                        let mut b = [0u8; 8];
+                        openssl_free_random(&mut b);
+                        u64::from_le_bytes(b)
+                    },
+                    |p| p,
+                );
                 fields.push((
                     "ZITUNESPERSISTENTID",
-                    (i64::from_le_bytes(b) & i64::MAX).into(),
+                    ((id & i64::MAX as u64) as i64).into(),
                 ));
             }
             fields.retain(|(c, _)| cols.contains(*c));
@@ -1349,6 +1416,9 @@ fn import_memos(
             )
             .map_err(fail)?;
             added += 1;
+        }
+        if added == 0 {
+            return Ok((0, there));
         }
         conn.execute(
             "UPDATE Z_PRIMARYKEY SET Z_MAX = ?1 WHERE Z_NAME = 'Recording'",
@@ -1369,7 +1439,7 @@ fn import_memos(
             }
         }
         afc.write_file(db, &bytes[..]).map_err(fail)?;
-        Ok(added)
+        Ok((added, there))
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result

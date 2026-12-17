@@ -1575,7 +1575,7 @@ impl<'a> App<'a> {
                     note(
                         f,
                         title,
-                        "Podcasts aren't synced yet: the library's podcasts aren't read, and devices get them as songs at most. Planned.".into(),
+                        "Podcasts and audiobooks sync as their own kinds: choose them with `bt sync select --kind podcasts` (or audiobooks). Choosing them here isn't built yet.".into(),
                     );
                     return;
                 }
@@ -2123,7 +2123,7 @@ mod tests {
         let s = screen(&mut app, 120, 16);
         assert!(s.contains("isn't connected"), "{s}");
         press(&mut app, &[KeyCode::Right]);
-        assert!(screen(&mut app, 120, 16).contains("Podcasts aren't synced yet"));
+        assert!(screen(&mut app, 120, 16).contains("Podcasts and audiobooks sync"));
         // Apps and details, as if read from the device.
         press(&mut app, &[KeyCode::Tab]);
         app.devices[0].connected = true;

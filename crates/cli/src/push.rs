@@ -17,7 +17,7 @@ use bettertunes_core::itunesdb::{media, Database, DbPlaylist, DbTrack};
 use bettertunes_core::profile::{self, Profile};
 use bettertunes_core::sync::{self, Action, Remap, Skip};
 use bettertunes_core::transcode::{self, Encoder};
-use bettertunes_core::{hash58, par_map, text, Library, Track, VideoKind};
+use bettertunes_core::{hash58, par_map, text, Library, MediaKind, Track, VideoKind};
 use bettertunes_device::afc::{self, Afc};
 use bettertunes_device::{notify, Device};
 use std::collections::{HashMap, HashSet};
@@ -89,6 +89,13 @@ pub struct Report {
     /// Songs that couldn't be converted or copied, with why.
     pub failed: Vec<String>,
     pub warnings: Vec<String>,
+    /// Voice memos added to Voice Memos, and ones already there.
+    pub memos: usize,
+    pub kept_memos: usize,
+    /// Ringtones added, already there, and taken off.
+    pub ringtones: usize,
+    pub kept_ringtones: usize,
+    pub removed_ringtones: usize,
 }
 
 /// Syncs whichever device the profile is for: a classic iPod mounted here,
@@ -110,6 +117,86 @@ pub fn sync(
     };
     report.failed.extend(not_downloaded);
     Ok(report)
+}
+
+/// Voice memos into Voice Memos (iOS 5 and later) and ringtones into the
+/// device's tones, after the music. What fails is added to the report.
+fn put_extras(
+    device: &Device,
+    major: u32,
+    lib: &Library,
+    profile: &Profile,
+    remap: &Remap,
+    progress: &(dyn Fn(Event) + Sync),
+    report: &mut Report,
+) {
+    let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, true);
+    if !plan.memos.is_empty() {
+        if major >= 5 {
+            progress(Event::Step("Adding voice memos"));
+            let files: Vec<crate::media::MemoFile> = plan
+                .memos
+                .iter()
+                .map(|i| crate::media::MemoFile {
+                    path: remap.apply(i.track.location.as_ref().expect("planned memos have files")),
+                    label: i.track.title.clone(),
+                    pid: Some(i.track.persistent_id),
+                })
+                .collect();
+            match crate::media::sync_memos(device, &files) {
+                Ok((added, there)) => {
+                    report.memos = added;
+                    report.kept_memos = there;
+                }
+                Err(e) if e.contains("no Voice Memos database") => report.warnings.push(format!(
+                    "{} voice memos weren't sent: the device has no Voice Memos list yet \
+                     (record one memo on it first; iPads before iOS 12 have no Voice Memos)",
+                    files.len()
+                )),
+                Err(e) => report.failed.push(format!("voice memos: {e}")),
+            }
+        } else {
+            report.warnings.push(format!(
+                "{} voice memos weren't sent: putting them into Voice Memos needs iOS 5 or later",
+                plan.memos.len()
+            ));
+        }
+    }
+    // Tones are only touched when some are chosen: then, with
+    // remove-others, the library's other tones on the device come off.
+    if !plan.ringtones.is_empty() {
+        let library: HashSet<u64> = lib.tracks.iter().map(|t| t.persistent_id).collect();
+        progress(Event::Step("Adding ringtones"));
+        match crate::tones::sync(
+            device,
+            &plan.ringtones,
+            &library,
+            profile.remove_others,
+            remap,
+        ) {
+            Ok(o) => {
+                report.ringtones = o.added;
+                report.kept_ringtones = o.kept;
+                report.removed_ringtones = o.removed;
+                if o.added + o.removed > 0 {
+                    report.warnings.push(
+                        "the device may only list changed ringtones in Settings › Sounds after a restart"
+                            .into(),
+                    );
+                }
+            }
+            Err(e) => report.failed.push(format!("ringtones: {e}")),
+        }
+    }
+    for (t, skip) in &plan.skipped {
+        if matches!(skip, sync::Skip::ToneNotAac) {
+            report.failed.push(format!(
+                "{}: {}",
+                crate::sync::track_name(t),
+                skip.describe()
+            ));
+        }
+    }
 }
 
 pub fn run(
@@ -155,13 +242,23 @@ pub fn run(
         .next()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    if major >= 5 {
-        // iOS 5 and later keep their library behind the sync service.
-        return crate::phone::run(device, &version, lib, profile, remap, progress);
-    }
-    if (2..=4).contains(&major) {
-        // The database is written to the device, compressed and signed.
-        return crate::iphone3::run(device, &version, lib, profile, remap, progress);
+    if major >= 2 {
+        let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, false);
+        let extras = !plan.memos.is_empty() || !plan.ringtones.is_empty();
+        // Only memos or ringtones chosen: the music is left as it is.
+        let mut report = if plan.items.is_empty() && extras {
+            Report::default()
+        } else if major >= 5 {
+            // iOS 5 and later keep their library behind the sync service.
+            crate::phone::run(device, &version, lib, profile, remap, progress)?
+        } else {
+            // The database is written to the device, compressed and signed.
+            crate::iphone3::run(device, &version, lib, profile, remap, progress)?
+        };
+        if extras {
+            put_extras(device, major, lib, profile, remap, progress, &mut report);
+        }
+        return Ok(report);
     }
     if major != 1 {
         return Err(format!("syncing iOS {version} isn't supported"));
@@ -169,7 +266,9 @@ pub fn run(
     let guid = firewire_guid(&device.udid).ok_or("device UDID isn't 40 hex digits")?;
 
     progress(Event::Step("Checking song files"));
-    let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, true);
+    let mut plan = sync::plan(lib, &profile.selection, profile.conversion, remap, true);
+    plan.skip_memos();
+    plan.skip_ringtones();
     if plan.items.is_empty() {
         return Err("nothing chosen to sync".into());
     }
@@ -861,7 +960,12 @@ pub(crate) fn db_track(
         // iPhone OS 1.x and classic iPods have no Home Videos; those count
         // as movies.
         media_type: match (video, t.video_kind_or_guess()) {
-            (false, _) => media::AUDIO,
+            // Voice memos, where they get here (classic iPods), are audio.
+            (false, _) => match t.media {
+                MediaKind::Podcast => media::PODCAST,
+                MediaKind::Audiobook => media::AUDIOBOOK,
+                _ => media::AUDIO,
+            },
             (true, VideoKind::MusicVideo) => media::MUSIC_VIDEO,
             (true, VideoKind::TvShow) => media::TV_SHOW,
             (true, VideoKind::Movie | VideoKind::HomeVideo) => media::MOVIE,

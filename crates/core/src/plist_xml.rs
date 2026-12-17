@@ -115,7 +115,22 @@ fn parse_track(d: &Dictionary) -> Track {
         episode_id: string(d, "Episode"),
         description: None,
         remote_id: None,
+        media: if flag(d, "Podcast") || flag(d, "iTunesU") {
+            crate::MediaKind::Podcast
+        } else if flag(d, "Audiobook") {
+            crate::MediaKind::Audiobook
+        } else if flag(d, "Ringtone") || flag(d, "Tone") {
+            crate::MediaKind::Ringtone
+        } else if flag(d, "Voice Memo") {
+            crate::MediaKind::VoiceMemo
+        } else {
+            crate::MediaKind::Music
+        },
     }
+}
+
+fn flag(d: &Dictionary, key: &str) -> bool {
+    d.get(key).and_then(Value::as_boolean) == Some(true)
 }
 
 #[cfg(test)]

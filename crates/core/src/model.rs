@@ -50,6 +50,79 @@ pub struct Track {
     /// The track's ID on a Navidrome / Subsonic server, for a library read
     /// from one: its file is downloaded to `location` when needed.
     pub remote_id: Option<String>,
+    /// Song, podcast episode, audiobook, voice memo or ringtone (see
+    /// [`MediaKind`]); videos are told by [`Track::video_kind`].
+    pub media: MediaKind,
+}
+
+/// What an audio track is, which decides where it goes on a device: songs
+/// into Music, podcasts and audiobooks into their own sections (and they
+/// resume where they were left), voice memos into Voice Memos, ringtones
+/// into the device's tones.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaKind {
+    #[default]
+    Music,
+    Podcast,
+    Audiobook,
+    VoiceMemo,
+    Ringtone,
+}
+
+impl MediaKind {
+    /// iTunes' media kind bit (also the iPod database's media type).
+    pub fn media_kind(self) -> u32 {
+        match self {
+            MediaKind::Music => 0x01,
+            MediaKind::Podcast => 0x04,
+            MediaKind::Audiobook => 0x08,
+            MediaKind::Ringtone => 0x4000,
+            MediaKind::VoiceMemo => 0x10_0000,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MediaKind::Music => "Song",
+            MediaKind::Podcast => "Podcast",
+            MediaKind::Audiobook => "Audiobook",
+            MediaKind::VoiceMemo => "Voice memo",
+            MediaKind::Ringtone => "Ringtone",
+        }
+    }
+
+    /// Played from where it was left, as iTunes marks podcasts and
+    /// audiobooks.
+    pub fn remembers_position(self) -> bool {
+        matches!(self, MediaKind::Podcast | MediaKind::Audiobook)
+    }
+
+    /// As typed on the command line.
+    pub fn parse(s: &str) -> Option<MediaKind> {
+        Some(
+            match s.to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
+                "music" | "song" | "songs" => MediaKind::Music,
+                "podcast" | "podcasts" => MediaKind::Podcast,
+                "audiobook" | "audiobooks" | "audio-book" | "audio-books" => MediaKind::Audiobook,
+                "voice-memo" | "voice-memos" | "memo" | "memos" => MediaKind::VoiceMemo,
+                "ringtone" | "ringtones" | "tone" | "tones" => MediaKind::Ringtone,
+                _ => return None,
+            },
+        )
+    }
 }
 
 /// The kinds of video devices file separately (Videos app sections).
@@ -104,6 +177,40 @@ impl VideoKind {
 }
 
 impl Track {
+    /// Works out what an audio track is where its library didn't say: from
+    /// what iTunes does with each kind (voice memos get the genre "Voice
+    /// Memo"; ringtones are .m4r files in "Tones"; audiobooks are .m4b
+    /// files or "audiobook" kinds; podcasts live in "Podcasts" or carry
+    /// the genre "Podcast").
+    pub fn classify(&mut self) {
+        if self.media != MediaKind::Music || self.video_kind.is_some() {
+            return;
+        }
+        let genre = self.genre.as_deref().unwrap_or("").to_ascii_lowercase();
+        let kind = self.kind.as_deref().unwrap_or("").to_ascii_lowercase();
+        let path = self
+            .location
+            .as_deref()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let in_folder = |name: &str| path.contains(&format!("/{name}/"));
+        self.media = if genre == "voice memo" || in_folder("voice memos") {
+            MediaKind::VoiceMemo
+        } else if path.ends_with(".m4r") || in_folder("tones") || kind.contains("ringtone") {
+            MediaKind::Ringtone
+        } else if path.ends_with(".m4b")
+            || kind.contains("audiobook")
+            || kind.contains("audio book")
+            || in_folder("audiobooks")
+        {
+            MediaKind::Audiobook
+        } else if genre == "podcast" || genre == "podcasts" || in_folder("podcasts") {
+            MediaKind::Podcast
+        } else {
+            MediaKind::Music
+        };
+    }
+
     /// What this video is, guessing from the artist when the kind isn't
     /// known, as iTunes does for a video file dropped into it.
     pub fn video_kind_or_guess(&self) -> VideoKind {

@@ -328,6 +328,8 @@ fn plan_for<'a>(
         );
     }
     let mut plan = sync::plan(lib, &profile.selection, profile.conversion, remap, check);
+    // Classic iPods have no Voice Memos list or ringtones of their own.
+    plan.memos_as_music();
     let hi_res = lossless_to_16_bit(&mut plan, remap);
     if hi_res > 0 {
         notes.push(format!(
