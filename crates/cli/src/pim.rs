@@ -239,12 +239,11 @@ fn add_contacts(
         return Ok(());
     }
     let ids = session
-        .send(&contacts::to_records(&new, "bettertunes-"))
+        .send_linked(device, &records, &contacts::to_records(&new, "bettertunes-"), &computer_anchor())
         .map_err(fail)?;
-    session.finish().map_err(fail)?;
     writeln!(
         out,
-        "Added {} contacts ({} records taken by the device).",
+        "Added {} contacts ({} records with their numbers, addresses and so on).",
         new.len(),
         ids.len()
     )
@@ -361,8 +360,9 @@ fn add_events(
     if existing.is_none() {
         send.insert(calendar_id, calendars::calendar_record(&target));
     }
-    session.send(&send).map_err(fail)?;
-    session.finish().map_err(fail)?;
+    session
+        .send_linked(device, &records, &send, &computer_anchor())
+        .map_err(fail)?;
     writeln!(out, "Added {} events to \"{target}\".", new.len()).map_err(fail)
 }
 
@@ -452,15 +452,27 @@ fn add_bookmarks(
         session.cancel("Cancelled").map_err(fail)?;
         return Ok(());
     }
+    // New items go after what's there.
+    let after = |parent: Option<&str>| {
+        records
+            .values()
+            .filter(|r| {
+                let p = r.get("parent").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_string());
+                p == parent
+            })
+            .count()
+    };
     let send = match &existing {
-        Some(id) => bookmarks::to_records(&new, Some(id), "bettertunes-bookmark-"),
+        Some(id) => bookmarks::to_records(&new, Some(id), after(Some(id)), "bettertunes-bookmark-"),
         None => bookmarks::to_records(
             &[bookmarks::Node::Folder(folder.to_owned(), new)],
             None,
+            after(None),
             "bettertunes-bookmark-",
         ),
     };
-    session.send(&send).map_err(fail)?;
-    session.finish().map_err(fail)?;
+    session
+        .send_linked(device, &records, &send, &computer_anchor())
+        .map_err(fail)?;
     writeln!(out, "Added {count} bookmarks to \"{folder}\".").map_err(fail)
 }

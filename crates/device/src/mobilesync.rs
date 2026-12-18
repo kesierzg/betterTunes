@@ -25,6 +25,35 @@ pub const CONTACTS: &str = "com.apple.Contacts";
 pub const CALENDARS: &str = "com.apple.Calendars";
 pub const BOOKMARKS: &str = "com.apple.Bookmarks";
 
+/// Where the device keeps a record sent as `id` without a remap: under
+/// that ID, or else under a new one (not in `before`, not taken by another
+/// record) holding the same plain fields.
+fn find_new(
+    id: &str,
+    sent: &Dictionary,
+    before: &Records,
+    now: &Records,
+    taken: &BTreeMap<String, String>,
+) -> Option<String> {
+    if now.contains_key(id) {
+        return Some(id.to_owned());
+    }
+    now.iter()
+        .filter(|(n, _)| !before.contains_key(*n) && !taken.values().any(|t| t == *n))
+        .find(|(_, r)| same_fields(sent, r))
+        .map(|(n, _)| n.clone())
+}
+
+/// Whether `device` has every plain (non-list) field of `sent`.
+fn same_fields(sent: &Dictionary, device: &Dictionary) -> bool {
+    sent.iter()
+        .filter(|(_, v)| !matches!(v, Value::Array(_)))
+        .all(|(k, v)| device.get(k) == Some(v))
+}
+
+/// Relationships from a record to the one it belongs to.
+const LINKS: [&str; 5] = ["contact", "calendar", "owner", "parent", "main event"];
+
 /// The key naming a record's entity.
 pub const ENTITY_NAME: &str = "com.apple.syncservices.RecordEntityName";
 const EMPTY: &str = "___EmptyParameterString___";
@@ -70,6 +99,17 @@ impl Session {
         device_anchor: Option<&str>,
         computer_anchor: &str,
     ) -> Result<Session> {
+        Self::start_with_version(device, class, class_version(class), device_anchor, computer_anchor)
+    }
+
+    /// [`Session::start`] with the data class version given.
+    pub fn start_with_version(
+        device: &Device,
+        class: &str,
+        version: u64,
+        device_anchor: Option<&str>,
+        computer_anchor: &str,
+    ) -> Result<Session> {
         let mut stream = device.start_service(SERVICE)?;
         handshake(&mut stream)?;
         write_array(
@@ -79,7 +119,7 @@ impl Session {
                 class.into(),
                 device_anchor.unwrap_or("---").into(),
                 computer_anchor.into(),
-                Value::Integer(class_version(class).into()),
+                Value::Integer(version.into()),
                 EMPTY.into(),
             ],
         )?;
@@ -214,6 +254,9 @@ impl Session {
             ],
         )?;
         let reply = read_array(&mut self.stream)?;
+        if std::env::var_os("BT_DEBUG_SYNC").is_some() {
+            eprintln!("device reply: {reply:?}");
+        }
         match name(&reply) {
             Some("SDMessageRemapRecordIdentifiers") => {}
             Some("SDMessageCancelSession") => {
@@ -248,6 +291,113 @@ impl Session {
         }
         disconnect(&mut self.stream);
         Ok(())
+    }
+
+    /// Sends new records that link to each other (a contact's phone
+    /// numbers, a calendar's events, a folder's bookmarks), then finishes.
+    ///
+    /// iPhone OS 1.x stores a record only once what it links to is on the
+    /// device under the device's own ID: a phone number sent beside its new
+    /// contact is dropped, an event beside its new calendar lands in the
+    /// default one. So records go in rounds, each in its own session: first
+    /// those whose links (`contact`, `calendar`, `owner`, `parent`, ...)
+    /// point at nothing new, then the ones linking to those, with the IDs
+    /// the device gave them. The lists on the other side (`phone numbers`,
+    /// `children`, ...) are left out: the device fills them in. A device
+    /// that files a record under an ID of its own without saying so (1.x
+    /// does with contacts) has it found among the records that weren't
+    /// there before, by its fields. `known` is what the device had (from
+    /// [`Session::records`]). Returns the device's ID for every record sent.
+    pub fn send_linked(
+        self,
+        device: &Device,
+        known: &Records,
+        records: &Records,
+        computer_anchor: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut known = known.clone();
+        let mut unresolved: Vec<String> = Vec::new();
+        let new: std::collections::HashSet<&String> = records.keys().collect();
+        let mut ids: BTreeMap<String, String> = BTreeMap::new();
+        let mut pending: Vec<&String> = records.keys().collect();
+        let class = self.class.clone();
+        let mut session = Some(self);
+        while !pending.is_empty() {
+            // Each round after the first has a session of its own, which
+            // first finds where the last round's records went.
+            let mut s = match session.take() {
+                Some(s) => s,
+                None => {
+                    let mut s = Session::start(device, &class, None, computer_anchor)?;
+                    let now = s.records(true)?;
+                    for id in unresolved.drain(..) {
+                        let found = find_new(&id, &records[&id], &known, &now, &ids);
+                        if std::env::var_os("BT_DEBUG_SYNC").is_some() {
+                            eprintln!("{id} is now {found:?}");
+                        }
+                        if let Some(found) = found {
+                            ids.insert(id, found);
+                        }
+                    }
+                    known = now;
+                    s
+                }
+            };
+            let mut round = Records::new();
+            let mut later = Vec::new();
+            for id in pending {
+                let record = &records[id];
+                let mut out = Dictionary::new();
+                let mut ready = true;
+                for (key, value) in record {
+                    let Value::Array(items) = value else {
+                        out.insert(key.clone(), value.clone());
+                        continue;
+                    };
+                    let refs: Vec<&str> = items.iter().filter_map(Value::as_string).collect();
+                    let links_new = refs.iter().any(|r| new.iter().any(|n| n.as_str() == *r));
+                    if !links_new {
+                        out.insert(key.clone(), value.clone());
+                    } else if LINKS.contains(&key.as_str()) {
+                        if refs.iter().all(|r| ids.contains_key(*r)) {
+                            let mapped = refs.iter().map(|r| Value::from(ids[*r].clone())).collect();
+                            out.insert(key.clone(), Value::Array(mapped));
+                        } else {
+                            ready = false;
+                        }
+                    }
+                    // Other lists naming new records are the device's to fill.
+                }
+                if ready {
+                    round.insert(id.clone(), out);
+                } else {
+                    later.push(id);
+                }
+            }
+            if round.is_empty() {
+                let _ = s.cancel("Records link to each other in a loop");
+                return Err(Error::protocol("records link to each other in a loop"));
+            }
+            if std::env::var_os("BT_DEBUG_SYNC").is_some() {
+                eprintln!("round: {round:?}");
+            }
+            let remap = s.send(&round)?;
+            for id in round.keys() {
+                match remap.get(id) {
+                    Some(given) => {
+                        ids.insert(id.clone(), given.clone());
+                    }
+                    None => {
+                        // Kept under the ID sent, or renamed silently.
+                        ids.insert(id.clone(), id.clone());
+                        unresolved.push(id.clone());
+                    }
+                }
+            }
+            s.finish()?;
+            pending = later;
+        }
+        Ok(ids)
     }
 
     /// Ends the sync without changing anything on the device.

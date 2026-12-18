@@ -62,6 +62,15 @@ pub fn from_records(records: &BTreeMap<String, Dictionary>) -> Vec<Node> {
         let parent = ids(r, "parent").into_iter().next().filter(|p| records.contains_key(p));
         children.entry(parent).or_default().push(id.clone());
     }
+    let position = |id: &String| {
+        records[id]
+            .get("position")
+            .and_then(|p| p.as_unsigned_integer().or_else(|| p.as_real().map(|f| f as u64)))
+            .unwrap_or(u64::MAX)
+    };
+    for list in children.values_mut() {
+        list.sort_by_key(position);
+    }
     for (id, r) in records {
         let order = ids(r, "children");
         if order.is_empty() {
@@ -103,19 +112,28 @@ pub fn from_records(records: &BTreeMap<String, Dictionary>) -> Vec<Node> {
 }
 
 /// Records for `nodes`, inside the folder `parent` (an existing record ID,
-/// or None for the top level). New records get IDs `<prefix>1`, ...
-pub fn to_records(nodes: &[Node], parent: Option<&str>, prefix: &str) -> BTreeMap<String, Dictionary> {
+/// or None for the top level), placed from `first_position` on. New
+/// records get IDs `<prefix>1`, ... Every record needs a position: a
+/// device on iPhone OS 1.x crashes on one without.
+pub fn to_records(
+    nodes: &[Node],
+    parent: Option<&str>,
+    first_position: usize,
+    prefix: &str,
+) -> BTreeMap<String, Dictionary> {
     fn add(
         nodes: &[Node],
         parent: Option<&str>,
+        first_position: usize,
         prefix: &str,
         n: &mut usize,
         out: &mut BTreeMap<String, Dictionary>,
     ) {
-        for node in nodes {
+        for (i, node) in nodes.iter().enumerate() {
             *n += 1;
             let id = format!("{prefix}{n}");
             let mut r = Dictionary::new();
+            r.insert("position".into(), Value::Integer(((first_position + i) as u64).into()));
             if let Some(p) = parent {
                 r.insert("parent".into(), Value::Array(vec![p.into()]));
             }
@@ -124,7 +142,7 @@ pub fn to_records(nodes: &[Node], parent: Option<&str>, prefix: &str) -> BTreeMa
                     r.insert(ENTITY.into(), FOLDER.into());
                     r.insert("name".into(), title.as_str().into());
                     out.insert(id.clone(), r);
-                    add(children, Some(&id), prefix, n, out);
+                    add(children, Some(&id), 0, prefix, n, out);
                 }
                 Node::Link { title, url } => {
                     r.insert(ENTITY.into(), BOOKMARK.into());
@@ -136,7 +154,7 @@ pub fn to_records(nodes: &[Node], parent: Option<&str>, prefix: &str) -> BTreeMa
         }
     }
     let mut out = BTreeMap::new();
-    add(nodes, parent, prefix, &mut 0, &mut out);
+    add(nodes, parent, first_position, prefix, &mut 0, &mut out);
     out
 }
 
@@ -396,7 +414,8 @@ mod tests {
             Node::Folder("News".into(), vec![Node::Link { title: "A".into(), url: "http://a".into() }]),
             Node::Link { title: "B".into(), url: "http://b".into() },
         ];
-        let records = to_records(&nodes, None, "new-");
+        let records = to_records(&nodes, None, 0, "new-");
+        assert_eq!(records["new-3"].get("position"), Some(&Value::Integer(1u64.into())));
         assert_eq!(records.len(), 3);
         assert_eq!(records["new-2"].get("parent"), Some(&Value::Array(vec!["new-1".into()])));
         assert_eq!(from_records(&records), nodes);

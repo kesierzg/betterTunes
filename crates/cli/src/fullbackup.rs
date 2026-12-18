@@ -247,13 +247,16 @@ pub fn describe(dir: &Path, out: &mut impl Write) {
         .and_then(Value::as_date)
         .map(|d| d.to_xml_format())
         .unwrap_or_default();
+    // iPhone OS 1.x has no product name ("iPhone OS").
+    let os = match info.get("Product Name").and_then(Value::as_string) {
+        Some(name) => format!("{name} {}", get("Product Version")),
+        None => format!("iPhone OS {}", get("Product Version")),
+    };
     let _ = writeln!(
         out,
-        "Backup of \"{}\" ({}, {} {}), made {date}",
+        "Backup of \"{}\" ({}, {os}), made {date}",
         get("Device Name"),
         get("Product Type"),
-        get("Product Name"),
-        get("Product Version"),
     );
 }
 
