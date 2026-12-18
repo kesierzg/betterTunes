@@ -73,6 +73,18 @@ enum PhotosCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// iPhone OS 1.x (no camera, no Camera Roll): replace the synced
+    /// photos with these, as iTunes does. Each folder becomes an album
+    /// (its subfolders included); every photo is in the Photo Library.
+    /// JPEG and PNG.
+    Sync {
+        paths: Vec<PathBuf>,
+        /// Take all synced photos off instead.
+        #[arg(long, conflicts_with = "paths")]
+        clear: bool,
+        #[arg(long)]
+        yes: bool,
+    },
     /// List the Camera Roll and the albums.
     List,
     /// Copy the device's new photos to a folder whenever it's connected,
@@ -336,6 +348,15 @@ pub fn photos(args: PhotosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     };
     let result = match args.command {
         PhotosCommand::List => list_photos(&device, out),
+        PhotosCommand::Sync { paths, clear, yes } => {
+            if crate::photodb::applies(&device) {
+                crate::photodb::sync(&device, &paths, clear, yes, out)
+            } else {
+                Err("`bt photos sync` is for iPhone OS 1.x; on later versions, \
+                     `bt photos import` puts photos into the Camera Roll"
+                    .into())
+            }
+        }
         PhotosCommand::Export { dir, album } => export_photos(&device, &dir, album.as_deref(), out),
         PhotosCommand::Import { paths, yes } => import_photos(&device, &paths, yes, out),
         PhotosCommand::MoveToCameraRoll { album, yes } => move_album(&device, &album, yes, out),
@@ -400,6 +421,16 @@ fn auto_photos(
 
 fn list_photos(device: &Device, out: &mut impl Write) -> Result<(), String> {
     let mut afc = afc_of(device)?;
+    if crate::photodb::applies(device) {
+        let albums = crate::photodb::albums(&mut afc)?;
+        if albums.is_empty() {
+            writeln!(out, "No synced photos (`bt photos sync FOLDER` puts some on).").map_err(fail)?;
+        }
+        for (title, count) in albums {
+            writeln!(out, "{title} (synced album): {count}").map_err(fail)?;
+        }
+        return Ok(());
+    }
     let lib = library_of(device, &mut afc)?;
     writeln!(
         out,

@@ -22,6 +22,7 @@ mod jailbreak;
 mod media;
 mod navidrome;
 mod phone;
+mod photodb;
 mod pim;
 mod progress;
 mod pull;

@@ -16,7 +16,8 @@
 //!     mhii                     one per image: ID, song dbid, original size
 //!       mhod 2  mhni           one per format: offset, size, padding, w, h
 //!         mhod 3               ithmb file name, ":F3005_1.ithmb"
-//!   mhsd 2  mhla               albums (empty)
+//!   mhsd 2  mhla               albums (empty for covers)
+//!     mhba                     photos: title (mhod 1), then one mhia per image
 //!   mhsd 3  mhlf               files
 //!     mhif                     one per format: image size
 //! ```
@@ -124,7 +125,26 @@ impl Format {
         let x = self.inset + (inner_w - fitted.width()) / 2;
         let y = self.inset + (inner_h - fitted.height()) / 2;
         imageops::overlay(&mut canvas, &fitted, i64::from(x), i64::from(y));
+        self.pack(&canvas)
+    }
 
+    /// Renders a photo: filling the format, cropped, or (`crop` false)
+    /// whole inside it with black around. Returns the pixels and the
+    /// picture's size inside them.
+    pub fn render_photo(&self, photo: &DynamicImage, crop: bool) -> (Vec<u8>, u32, u32) {
+        let (w, h) = (self.width, self.height);
+        let fitted = if crop {
+            photo.resize_to_fill(w, h, FilterType::Triangle).to_rgba8()
+        } else {
+            photo.resize(w, h, FilterType::Triangle).to_rgba8()
+        };
+        let mut canvas = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 255]));
+        let (fw, fh) = (fitted.width(), fitted.height());
+        imageops::overlay(&mut canvas, &fitted, i64::from((w - fw) / 2), i64::from((h - fh) / 2));
+        (self.pack(&canvas), fw, fh)
+    }
+
+    fn pack(&self, canvas: &RgbaImage) -> Vec<u8> {
         let mut out = vec![0u8; self.image_size() as usize];
         for (x, y, &Rgba([r, g, b, _])) in canvas.enumerate_pixels() {
             let at = if self.twiddled {
@@ -595,10 +615,75 @@ pub fn build_with(
     file_index: u32,
     flag: u8,
 ) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
-    let mut files: Vec<(String, Vec<u8>)> = formats
+    let entries: Vec<Entry> = images
         .iter()
-        .map(|f| (f.file_name_at(file_index), Vec::new()))
+        .zip(rendered)
+        .map(|(image, pixels)| Entry {
+            id: image.id,
+            song: image.song,
+            source_size: image.source_size,
+            date: 0,
+            renders: formats
+                .iter()
+                .zip(pixels)
+                .map(|(f, data)| Render {
+                    data,
+                    padding: (f.inset as u16, f.inset as u16),
+                    size: (f.width as u16, f.height as u16),
+                })
+                .collect(),
+        })
         .collect();
+    let (db, mut files) = write_db(formats, &entries, &[], file_index, flag, u64::MAX);
+    // Covers keep one (possibly empty) file per format.
+    for f in formats {
+        let name = f.file_name_at(file_index);
+        if !files.iter().any(|(n, _)| *n == name) {
+            files.push((name, Vec::new()));
+        }
+    }
+    let order = |n: &str| formats.iter().position(|f| f.file_name_at(file_index) == n);
+    files.sort_by_key(|(n, _)| order(n));
+    (db, files)
+}
+
+/// One image of a database: its pixels in each format.
+struct Entry<'a> {
+    id: u32,
+    song: u64,
+    source_size: u32,
+    /// Seconds since 1904 (photos), or 0.
+    date: u32,
+    renders: Vec<Render<'a>>,
+}
+
+/// Pixels in one format, with the picture's size inside them and the
+/// margins around it (vertical, horizontal).
+struct Render<'a> {
+    data: &'a [u8],
+    padding: (u16, u16),
+    size: (u16, u16),
+}
+
+/// An album of a photo database: its title and its images' IDs.
+pub struct Album {
+    pub title: String,
+    pub images: Vec<u32>,
+}
+
+/// Writes an ArtworkDB or Photo Database. `albums[0]`, if any, is the
+/// master album ("Photo Library"). A format's images move on to its next
+/// ithmb file (`_2`, `_3`, ...) once one would pass `file_limit` bytes.
+fn write_db(
+    formats: &[Format],
+    images: &[Entry],
+    albums: &[Album],
+    file_index: u32,
+    flag: u8,
+    file_limit: u64,
+) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut current: Vec<u32> = vec![file_index; formats.len()];
     let mut b = Vec::new();
     let put = |b: &mut Vec<u8>, v: &[u8]| b.extend_from_slice(v);
     let le32 = |v: u32| v.to_le_bytes();
@@ -615,7 +700,8 @@ pub fn build_with(
     put(&mut b, &le32(2));
     put(&mut b, &le32(3));
     put(&mut b, &le32(0));
-    let next_id = images.iter().map(|i| i.id + 1).max().unwrap_or(100);
+    let last_image = images.iter().map(|i| i.id + 1).max().unwrap_or(100);
+    let next_id = last_image + albums.len() as u32;
     put(&mut b, &le32(next_id));
     b.resize(132, 0);
     b[0x30] = flag;
@@ -639,7 +725,7 @@ pub fn build_with(
     };
     let s = mhsd(&mut b, 1);
     list(&mut b, b"mhli", images.len() as u32);
-    for (image, pixels) in images.iter().zip(rendered) {
+    for image in images {
         let start = b.len();
         put(&mut b, b"mhii");
         put(&mut b, &le32(152));
@@ -647,13 +733,33 @@ pub fn build_with(
         put(&mut b, &le32(formats.len() as u32));
         put(&mut b, &le32(image.id));
         put(&mut b, &image.song.to_le_bytes());
-        b.resize(start + 0x30, 0);
+        b.resize(start + 0x28, 0);
+        put(&mut b, &le32(image.date));
+        put(&mut b, &le32(image.date));
         put(&mut b, &le32(image.source_size));
         b.resize(start + 152, 0);
-        for (f, (format, data)) in formats.iter().zip(pixels).enumerate() {
-            let ithmb = &mut files[f].1;
+        for (f, (format, render)) in formats.iter().zip(&image.renders).enumerate() {
+            let mut name = format.file_name_at(current[f]);
+            let at = match files.iter().position(|(n, _)| *n == name) {
+                Some(at) => at,
+                None => {
+                    files.push((name.clone(), Vec::new()));
+                    files.len() - 1
+                }
+            };
+            let at = if !files[at].1.is_empty()
+                && files[at].1.len() as u64 + u64::from(format.slot()) > file_limit
+            {
+                current[f] += 1;
+                name = format.file_name_at(current[f]);
+                files.push((name.clone(), Vec::new()));
+                files.len() - 1
+            } else {
+                at
+            };
+            let ithmb = &mut files[at].1;
             let offset = ithmb.len() as u32;
-            ithmb.extend_from_slice(data);
+            ithmb.extend_from_slice(render.data);
             ithmb.resize((offset + format.slot()) as usize, 0);
 
             let container = b.len();
@@ -670,29 +776,20 @@ pub fn build_with(
             put(&mut b, &le32(format.id));
             put(&mut b, &le32(offset));
             put(&mut b, &le32(format.image_size()));
-            let pad = format.inset as u16;
-            for v in [pad, pad, format.height as u16, format.width as u16] {
+            let (vpad, hpad) = render.padding;
+            let (w, h) = render.size;
+            for v in [vpad, hpad, h, w] {
                 put(&mut b, &v.to_le_bytes());
             }
             put(&mut b, &le32(0));
             put(&mut b, &le32(format.image_size()));
             b.resize(mhni + 76, 0);
             // File name, UTF-16LE.
-            let name: Vec<u8> = format!(":{}", format.file_name_at(file_index))
+            let name: Vec<u8> = format!(":{name}")
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect();
-            let m = b.len();
-            put(&mut b, b"mhod");
-            put(&mut b, &le32(24));
-            put(&mut b, &le32(0));
-            put(&mut b, &3u16.to_le_bytes());
-            b.resize(m + 24, 0);
-            put(&mut b, &le32(name.len() as u32));
-            put(&mut b, &[2, 0, 0, 0]); // UTF-16LE
-            put(&mut b, &le32(0));
-            put(&mut b, &name);
-            close(&mut b, m);
+            string_mhod(&mut b, 3, &name, 2);
             close(&mut b, mhni);
             close(&mut b, container);
         }
@@ -701,7 +798,36 @@ pub fn build_with(
     close(&mut b, s);
 
     let s = mhsd(&mut b, 2);
-    list(&mut b, b"mhla", 0);
+    list(&mut b, b"mhla", albums.len() as u32);
+    for (i, album) in albums.iter().enumerate() {
+        let id = last_image + i as u32;
+        let start = b.len();
+        put(&mut b, b"mhba");
+        put(&mut b, &le32(148));
+        put(&mut b, &le32(0));
+        put(&mut b, &le32(1)); // the title
+        put(&mut b, &le32(album.images.len() as u32));
+        put(&mut b, &le32(id));
+        b.resize(start + 30, 0);
+        b.push(if i == 0 { 1 } else { 2 }); // master album, or a normal one
+        b.resize(start + 36, 0);
+        put(&mut b, &le32(3)); // seconds per slide
+        put(&mut b, &le32(1)); // transition
+        b.resize(start + 60, 0);
+        put(&mut b, &le32(if i == 0 { 0 } else { id - 1 }));
+        b.resize(start + 148, 0);
+        string_mhod(&mut b, 1, album.title.as_bytes(), 1);
+        for &image in &album.images {
+            let mhia = b.len();
+            put(&mut b, b"mhia");
+            put(&mut b, &le32(40));
+            put(&mut b, &le32(40));
+            put(&mut b, &le32(0));
+            put(&mut b, &le32(image));
+            b.resize(mhia + 40, 0);
+        }
+        close(&mut b, start);
+    }
     close(&mut b, s);
 
     let s = mhsd(&mut b, 3);
@@ -719,6 +845,69 @@ pub fn build_with(
     close(&mut b, s);
     close(&mut b, 0);
     (b, files)
+}
+
+/// A string mhod (1: album title, 3: file name), padded to 4 bytes with
+/// the padding noted at 0x0f. Encoding 1 is UTF-8, 2 UTF-16LE.
+fn string_mhod(b: &mut Vec<u8>, kind: u16, text: &[u8], encoding: u8) {
+    let m = b.len();
+    b.extend_from_slice(b"mhod");
+    b.extend_from_slice(&24u32.to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(&kind.to_le_bytes());
+    b.resize(m + 24, 0);
+    b.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    b.extend_from_slice(&[encoding, 0, 0, 0]);
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b.extend_from_slice(text);
+    let pad = (4 - text.len() % 4) % 4;
+    b.resize(b.len() + pad, 0);
+    b[m + 15] = pad as u8;
+    let len = (b.len() - m) as u32;
+    b[m + 8..m + 12].copy_from_slice(&len.to_le_bytes());
+}
+
+/// A photo for a Photo Database, rendered in each of the device's photo
+/// formats ([`Format::render_photo`]).
+pub struct Photo {
+    pub id: u32,
+    pub source_size: u32,
+    /// Seconds since 1904.
+    pub date: u32,
+    /// Per format: pixels, the picture's width and height inside them.
+    pub rendered: Vec<(Vec<u8>, u32, u32)>,
+}
+
+/// Builds a Photo Database (iPhone OS 1.x keeps synced photos this way,
+/// in `/Photos`) and its ithmb files, as the ArtworkDB with albums: the
+/// first album is the whole library. ithmb files are split at 500 MB.
+pub fn build_photos(
+    formats: &[Format],
+    photos: &[Photo],
+    albums: &[Album],
+) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+    let entries: Vec<Entry> = photos
+        .iter()
+        .map(|p| Entry {
+            id: p.id,
+            song: 0,
+            source_size: p.source_size,
+            date: p.date,
+            renders: formats
+                .iter()
+                .zip(&p.rendered)
+                .map(|(f, (data, w, h))| Render {
+                    data,
+                    padding: (
+                        ((f.height - h) / 2) as u16,
+                        ((f.width - w) / 2) as u16,
+                    ),
+                    size: (*w as u16, *h as u16),
+                })
+                .collect(),
+        })
+        .collect();
+    write_db(formats, &entries, albums, 1, 1, 500_000_000)
 }
 
 /// The ID the next image in an ArtworkDB gets.
@@ -945,6 +1134,72 @@ mod tests {
                 .as_slice()
         });
         assert!(name);
+    }
+
+    #[test]
+    fn builds_a_photo_database_with_albums() {
+        let mut full = format(3008, 0, 0, false);
+        (full.width, full.height) = (64, 48);
+        let mut thumb = format(3004, 16, 0, false);
+        thumb.background = [255, 255, 255, 255];
+        let formats = [full.clone(), thumb.clone()];
+        let tall = DynamicImage::ImageRgba8(RgbaImage::from_pixel(30, 60, Rgba([0, 255, 0, 255])));
+        let (px, w, h) = full.render_photo(&tall, false);
+        assert_eq!((w, h), (24, 48));
+        let at = |x: u32, y: u32| u16::from_le_bytes(px[(y * 128 + x * 2) as usize..][..2].try_into().unwrap());
+        assert_eq!(at(0, 10), 0x8000); // black bars at the sides
+        assert_eq!(at(32, 10), rgb555(0, 255, 0));
+        assert_eq!(thumb.render_photo(&tall, true).1, 16);
+        let photo = |id| Photo {
+            id,
+            source_size: 5,
+            date: 7,
+            rendered: formats.iter().map(|f| f.render_photo(&tall, f.id == 3004)).collect(),
+        };
+        let photos = [photo(100), photo(101), photo(102)];
+        let albums = [
+            Album { title: "Photo Library".into(), images: vec![100, 101, 102] },
+            Album { title: "Trip".into(), images: vec![101] },
+        ];
+        let (db, files) = build_photos(&formats, &photos, &albums);
+        let u32_at = |at: usize| u32::from_le_bytes(db[at..at + 4].try_into().unwrap());
+        assert_eq!(u32_at(8) as usize, db.len());
+        assert_eq!(u32_at(0x1c), 105); // after 3 images and 2 albums
+        let all = |tag: &[u8]| -> Vec<usize> {
+            db.windows(4).enumerate().filter(|(_, w)| *w == tag).map(|(i, _)| i).collect()
+        };
+        let mhba = all(b"mhba");
+        assert_eq!(mhba.len(), 2);
+        assert_eq!((u32_at(mhba[0] + 16), db[mhba[0] + 30]), (3, 1));
+        assert_eq!((u32_at(mhba[1] + 16), db[mhba[1] + 30], u32_at(mhba[1] + 20)), (1, 2, 104));
+        assert_eq!(all(b"mhia").len(), 4);
+        assert!(db.windows(4).any(|w| w == b"Trip"));
+        // Margins and the picture's size go into each mhni.
+        let mhni = all(b"mhni")[0];
+        let u16_at = |at: usize| u16::from_le_bytes(db[at..at + 2].try_into().unwrap());
+        assert_eq!((u16_at(mhni + 28), u16_at(mhni + 30), u16_at(mhni + 32), u16_at(mhni + 34)), (0, 20, 48, 24));
+        let mhla = all(b"mhla")[0];
+        assert_eq!(u32_at(mhla + 8), 2);
+        // Every mhod string is padded to 4 bytes.
+        let mhod_title = mhba[1] + 148;
+        assert_eq!(u32_at(mhod_title + 8), 24 + 12 + 4);
+        assert_eq!(files.len(), 2);
+        // Files split once they'd pass the limit.
+        let entries: Vec<Entry> = photos
+            .iter()
+            .map(|p| Entry {
+                id: p.id,
+                song: 0,
+                source_size: 0,
+                date: 0,
+                renders: p.rendered.iter().map(|(d, w, h)| Render { data: d, padding: (0, 0), size: (*w as u16, *h as u16) }).collect(),
+            })
+            .collect();
+        let (db, files) = write_db(&formats, &entries, &[], 1, 1, 2 * 8192);
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["F3008_1.ithmb", "F3004_1.ithmb", "F3008_2.ithmb"]);
+        assert!(db.windows(28).any(|w| w
+            == ":F3008_2.ithmb".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>().as_slice()));
     }
 
     #[test]

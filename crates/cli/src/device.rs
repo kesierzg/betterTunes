@@ -448,7 +448,7 @@ pub(crate) fn confirm(prompt: &str) -> Result<bool, String> {
     ask(prompt, false).map_err(|e| e.to_string())
 }
 
-fn ask(prompt: &str, default: bool) -> io::Result<bool> {
+pub(crate) fn ask(prompt: &str, default: bool) -> io::Result<bool> {
     let answer = ask_opt(prompt, default)?;
     if answer.is_none() {
         eprintln!("bt: no terminal to ask in; pass --yes to go ahead");
