@@ -18,14 +18,14 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 
 | | Works | Tested on |
 |---|---|---|
-| **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes | iPhone OS 1.1.2 |
+| **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes. Also synced photo albums, contacts, calendars, bookmarks, and full backup and restore (backup tested) | iPhone OS 1.1.2 |
 | **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; unticked songs and playlists removed; play counts back with `bt pull`. The device must have been synced by iTunes once | iPhone OS 3.1.3: songs play with their covers |
 | **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; unticked songs and playlists removed; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 8.4.1, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video; hi-res lossless made 16-bit | iPod 3G (firmware 2.3) over USB, with a database iTunes 12.8 wrote |
 | **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
 | **Voice memos** | Copy off, add, delete | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
 | **Apps** | List, install, remove; back up as .ipa and app data; put data back | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
-| **Backups** | Whole device in iTunes' format (iOS 4+), and restore; or only some parts: apps, photos, memos, music the library lacks, jailbreak sources, packages and tweak preferences | Not yet run on a device |
+| **Backups** | Whole device in iTunes' format (every iPhone OS version), and restore; or only some parts: apps, photos, memos, music the library lacks, jailbreak sources, packages and tweak preferences | Full backup of iPhone OS 1.1.2; the rest not yet run on a device |
 | **Wi-Fi** | Everything above, for devices on the same network | iOS 6.1.3 |
 | **Device info** | What iMazing shows: model, hardware IDs (ECID, die ID, board serials), phone and SIM, security and MDM, accessibility, storage by kind, battery wear; with afc2, the jailbreak's tool, packages and sources. `--raw` prints everything the device answers | Not yet run on a device |
 
@@ -133,14 +133,16 @@ bt clones [--script FILE]          # find "Name 1" playlist copies in the librar
 
 # Photos and voice memos
 bt photos list | export DIR [--album NAME] | import DIR | move-to-camera-roll NAME
+bt photos sync FOLDER... | --clear # iPhone OS 1.x: synced albums, as iTunes does
 bt photos auto FOLDER              # copy new photos there whenever it's connected
 bt watch [--install]               # act when a device is connected (at login)
 bt memos list | export DIR | import [--label TEXT] FILES | delete NAME
 
-# Books, contacts, calendars
+# Books, contacts, calendars, bookmarks
 bt books list | add BOOK.epub DOC.pdf | remove NAME
 bt contacts list | export FILE.vcf | add FILE.vcf
 bt calendars list | export FILE.ics [--calendar NAME] | add FILE.ics [--calendar NAME]
+bt bookmarks list | export FILE.html | add FILE.html [--folder NAME]
 
 # Apps
 bt apps list [--system]
@@ -227,6 +229,13 @@ checks. Songs and covers already on the device are kept, so later syncs copy
 only what changed. Symbols the device's fonts lack (✮ ☁ ☾, emoji) are swapped
 for look-alikes on the device only. The device's clock is set as iTunes
 would.
+
+Photos go on as iTunes 7 put them, since the device has no camera or Camera
+Roll: `bt photos sync` renders each photo in the four sizes the device asks
+for (640x480 and 160x120 whole, 79x79 and 55x55 cropped) into
+`Photos/Thumbs`, listed with their albums in `Photos/Photo Database`. Each
+folder given becomes an album. Backups use the device's older backup
+service (see Backups).
 
 Current macOS doesn't recognise this device at all. betterTunes then drives it
 over USB itself ("USB (direct)"): it switches it to its usbmux configuration,
@@ -421,11 +430,16 @@ betterTunes' data folder in `backups/<udid>/<time>`:
 
 - **full** is what iTunes backs up: settings, app data, messages, call
   history, photos and so on, through the device's own backup service
-  (iPhone OS 4 and later). It's written in iTunes' layout, one folder per
-  device, and later runs update it rather than starting over (`--fresh`
-  starts over). iTunes or Finder can restore it, and `bt device
-  full-restore` puts it back, asking whether to back the device up first.
-  A device with a backup password set makes encrypted backups.
+  (mobilebackup2 on iPhone OS 4 and later). It's written in iTunes' layout,
+  one folder per device, and later runs update it rather than starting
+  over (`--fresh` starts over). iTunes or Finder can restore it, and `bt
+  device full-restore` puts it back, asking whether to back the device up
+  first. A device with a backup password set makes encrypted backups.
+  Before iPhone OS 4 the older mobilebackup service is used, in iTunes 7
+  and 8's layout: the device sends everything each time (on 1.x a few
+  hundred KB of settings, contacts, calendars, messages and keychain), with
+  a manifest it signs, and a restore sends the files and that manifest
+  back.
 - **apps**, **app-data**, **photos** and **memos** are what `bt apps
   backup`, `bt photos export` and `bt memos export` save.
 - **music** copies only the songs the library doesn't have (matched by the
@@ -492,8 +506,6 @@ Next:
 3. iPod classic and later nanos (signed databases)
 4. Linux and older macOS, tested
 5. What's on a device compared with the library
-6. Voice memos and podcasts into their own places on the device
-7. Faster USB transfers
 
 Later: a desktop app on top of `core`. After 1.0, maybe non-Apple devices
 (Pocket PC, Nokia and Sony Ericsson phones).
