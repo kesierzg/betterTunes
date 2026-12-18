@@ -1,10 +1,11 @@
 //! `bt device full-backup` and `full-restore`: whole-device backups in
-//! iTunes' format, through the device's backup service (iPhone OS 4 and
-//! later).
+//! iTunes' format, through the device's backup service: mobilebackup2 on
+//! iPhone OS 4 and later, the older mobilebackup before.
 
 use bettertunes_core::profile;
 use bettertunes_device::afc::{self, Afc};
 use bettertunes_device::backup::{self, Progress, RestoreOptions, Session};
+use bettertunes_device::backup1;
 use bettertunes_device::Device;
 use plist::{Dictionary, Value};
 use std::io::{self, Write};
@@ -47,10 +48,7 @@ pub fn run_backup(
     };
     let firmware = firmware(device)?;
     if major(&firmware) < 4 {
-        return Err(format!(
-            "full backups need iPhone OS 4 or later (this device has {firmware}); \
-             `bt device backup` and `bt apps backup` still work"
-        ));
+        return run_backup_old(device, &base, out);
     }
     let mut lockdown = device.session().map_err(|e| e.to_string())?;
     let encrypted = backup::will_encrypt(&mut lockdown).unwrap_or(false);
@@ -97,6 +95,38 @@ pub fn run_backup(
     Ok(())
 }
 
+/// Before iPhone OS 4: the device sends everything each time (settings,
+/// contacts, calendars, messages, app data; a few hundred KB on 1.x), so
+/// every backup is full. The last one is replaced only once the new one
+/// has fully arrived.
+fn run_backup_old(device: &Device, base: &Path, out: &mut impl Write) -> Result<(), String> {
+    let dir = base.join(&device.udid);
+    let _ = writeln!(out, "Backup of {} to {}", device.udid, dir.display());
+    std::fs::create_dir_all(base).map_err(|e| e.to_string())?;
+    let mut afc = Afc::new(
+        device
+            .start_service(afc::SERVICE)
+            .map_err(|e| e.to_string())?,
+    );
+    let info = info_plist(device, &mut afc).map_err(|e| e.to_string())?;
+    let lock = crate::push::begin(device, &mut afc).map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let result = backup1::backup(device, &dir, show_progress("Backing up"));
+    eprintln!();
+    let _ = crate::push::end(device, &mut afc, lock);
+    let done = result.map_err(|e| e.to_string())?;
+    plist::to_file_xml(dir.join("Info.plist"), &Value::Dictionary(info))
+        .map_err(|e| e.to_string())?;
+    let _ = writeln!(
+        out,
+        "Backed up {} files ({:.1} KB) in {:.0} s.",
+        done.files,
+        done.bytes as f64 / 1e3,
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 pub struct RestoreArgs {
     pub base: Option<PathBuf>,
     /// UDID of the device the backup was made from; this device's own by
@@ -116,6 +146,17 @@ pub fn run_restore(device: &Device, args: RestoreArgs, out: &mut impl Write) -> 
         return Err(format!("no backup of {source} in {}", base.display()));
     }
     describe(&dir, out);
+    let old_device = major(&firmware(device)?) < 4;
+    if backup1::is_backup(&dir) != old_device {
+        return Err(if old_device {
+            "this backup is from iPhone OS 4 or later; this device needs one made before 4".into()
+        } else {
+            "this backup is from before iPhone OS 4; this device needs one made on 4 or later".into()
+        });
+    }
+    if old_device {
+        return run_restore_old(device, &dir, &args.options, out);
+    }
     let mut afc = Afc::new(
         device
             .start_service(afc::SERVICE)
@@ -143,6 +184,50 @@ pub fn run_restore(device: &Device, args: RestoreArgs, out: &mut impl Write) -> 
         done.bytes as f64 / 1e6,
         started.elapsed().as_secs_f64(),
         if args.options.reboot {
+            " The device restarts now."
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+fn run_restore_old(
+    device: &Device,
+    dir: &Path,
+    options: &RestoreOptions,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    // Checked before anything is sent: every file the manifest lists.
+    let files = backup1::open(dir).map_err(|e| e.to_string())?.files.len();
+    if options.system_files || options.remove_not_restored || options.password.is_some() {
+        let _ = writeln!(
+            out,
+            "(--system, --remove-others and --password don't apply before iPhone OS 4.)"
+        );
+    }
+    let mut afc = Afc::new(
+        device
+            .start_service(afc::SERVICE)
+            .map_err(|e| e.to_string())?,
+    );
+    let lock = crate::push::begin(device, &mut afc).map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let flags = backup1::RestoreFlags {
+        notify_springboard: options.reboot,
+        preserve_settings: options.preserve_settings,
+    };
+    let result = backup1::restore(device, dir, flags, show_progress("Restoring"));
+    eprintln!();
+    let _ = crate::push::end(device, &mut afc, lock);
+    let done = result.map_err(|e| e.to_string())?;
+    let _ = writeln!(
+        out,
+        "Restored {} of {files} files ({:.1} KB) in {:.0} s.{}",
+        done.files,
+        done.bytes as f64 / 1e3,
+        started.elapsed().as_secs_f64(),
+        if options.reboot {
             " The device restarts now."
         } else {
             ""

@@ -50,7 +50,8 @@ enum DeviceCommand {
     Backup,
     /// Back up the whole device as iTunes does (settings, app data,
     /// messages, photos, ...; not the music or apps themselves), in
-    /// iTunes' format. Later runs update the same backup. iPhone OS 4+.
+    /// iTunes' format. Later runs update the same backup (before iPhone OS
+    /// 4, each run makes a new one: the device always sends everything).
     FullBackup {
         /// Folder holding backups, one per device (default: betterTunes'
         /// backups/full). iTunes' is ~/Library/Application
