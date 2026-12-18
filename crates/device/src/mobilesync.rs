@@ -1,4 +1,4 @@
-//! Contacts and calendars, through the device's `com.apple.mobilesync`
+//! Contacts, calendars and Safari bookmarks, through the device's `com.apple.mobilesync`
 //! service, as iTunes syncs them (the device side of Apple's old Sync
 //! Services).
 //!
@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 pub const SERVICE: &str = "com.apple.mobilesync";
 pub const CONTACTS: &str = "com.apple.Contacts";
 pub const CALENDARS: &str = "com.apple.Calendars";
+pub const BOOKMARKS: &str = "com.apple.Bookmarks";
 
 /// The key naming a record's entity.
 pub const ENTITY_NAME: &str = "com.apple.syncservices.RecordEntityName";
@@ -32,6 +33,8 @@ const EMPTY: &str = "___EmptyParameterString___";
 fn class_version(class: &str) -> u64 {
     match class {
         CALENDARS => 107,
+        // Not seen from iTunes yet: a guess.
+        BOOKMARKS => 102,
         _ => 106,
     }
 }
@@ -313,6 +316,7 @@ fn describe_class(class: &str) -> &str {
     match class {
         CONTACTS => "contacts",
         CALENDARS => "calendars",
+        BOOKMARKS => "bookmarks",
         other => other,
     }
 }

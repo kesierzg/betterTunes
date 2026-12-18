@@ -108,6 +108,9 @@ enum Command {
     /// Calendars: list them, save events as an .ics file, add events from
     /// .ics files to a calendar on the device
     Calendars(pim::CalendarsArgs),
+    /// Safari bookmarks: list them, save them as a bookmarks HTML file,
+    /// add bookmarks from a browser's exported file
+    Bookmarks(pim::BookmarksArgs),
     /// Apps: list, install and remove them, back up apps (IPA) and their
     /// data, put data back.
     Apps(apps::AppsArgs),
@@ -253,6 +256,7 @@ fn main() -> ExitCode {
         Command::Contacts(args) => pim::contacts_cmd(args, out),
         Command::Books(args) => books::run(args, out),
         Command::Calendars(args) => pim::calendars_cmd(args, out),
+        Command::Bookmarks(args) => pim::bookmarks_cmd(args, out),
         Command::Apps(args) => apps::run(args, out),
         Command::Jailbreak(args) => jailbreak::run(args, out),
         Command::Files(args) => files::run(args, out),
@@ -748,6 +752,7 @@ fn report(
         | Command::Contacts(_)
         | Command::Books(_)
         | Command::Calendars(_)
+        | Command::Bookmarks(_)
         | Command::Apps(_)
         | Command::Jailbreak(_)
         | Command::Files(_)

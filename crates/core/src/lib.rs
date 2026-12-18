@@ -4,6 +4,7 @@
 pub mod artwork;
 pub mod atc;
 mod bytes;
+pub mod bookmarks;
 pub mod calendars;
 mod chunks;
 pub mod clones;

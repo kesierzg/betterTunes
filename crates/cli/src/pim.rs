@@ -1,6 +1,7 @@
-//! `bt contacts` and `bt calendars`: the device's contacts and calendar
-//! events, through its sync service (see `bettertunes_device::mobilesync`),
-//! to and from vCard and iCalendar files.
+//! `bt contacts`, `bt calendars` and `bt bookmarks`: the device's
+//! contacts, calendar events and Safari bookmarks, through its sync service
+//! (see `bettertunes_device::mobilesync`), to and from vCard, iCalendar
+//! and bookmarks HTML files.
 //!
 //! Reading changes nothing on the device (the sync is cancelled). Adding
 //! first saves everything the device has to a file in betterTunes' data
@@ -9,7 +10,7 @@
 //! changed or removed. Devices that sync contacts or calendars with iCloud
 //! refuse.
 
-use bettertunes_core::{calendars, contacts, profile};
+use bettertunes_core::{bookmarks, calendars, contacts, profile};
 use bettertunes_device::mobilesync::{self, Records, Session};
 use bettertunes_device::Device;
 use clap::{Args, Subcommand};
@@ -72,6 +73,35 @@ enum CalendarsCommand {
         files: Vec<PathBuf>,
         #[arg(long)]
         calendar: Option<String>,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Print the device's records as they come (for checking fields).
+    Raw,
+}
+
+#[derive(Args)]
+pub struct BookmarksArgs {
+    #[arg(short, long, global = true)]
+    device: Option<String>,
+    #[command(subcommand)]
+    command: BookmarksCommand,
+}
+
+#[derive(Subcommand)]
+enum BookmarksCommand {
+    /// List Safari's bookmarks, in their folders.
+    List,
+    /// Save the bookmarks as a bookmarks HTML file, which every browser
+    /// imports.
+    Export { file: PathBuf },
+    /// Add the bookmarks in a browser's exported HTML file to a folder on
+    /// the device (made if it isn't there; default "Imported"). Links it
+    /// already has are left out; nothing there is changed or removed.
+    Add {
+        files: Vec<PathBuf>,
+        #[arg(long, default_value = "Imported")]
+        folder: String,
         #[arg(long)]
         yes: bool,
     },
@@ -334,4 +364,103 @@ fn add_events(
     session.send(&send).map_err(fail)?;
     session.finish().map_err(fail)?;
     writeln!(out, "Added {} events to \"{target}\".", new.len()).map_err(fail)
+}
+
+pub fn bookmarks_cmd(args: BookmarksArgs, out: &mut impl Write) -> io::Result<ExitCode> {
+    let Some(device) = crate::device::pick(args.device.as_deref()) else {
+        return Ok(ExitCode::FAILURE);
+    };
+    run_result((|| match args.command {
+        BookmarksCommand::Raw => print_raw(&read_all(&device, mobilesync::BOOKMARKS)?, out),
+        BookmarksCommand::List => {
+            let tree = bookmarks::from_records(&read_all(&device, mobilesync::BOOKMARKS)?);
+            fn show(nodes: &[bookmarks::Node], depth: usize, out: &mut impl Write) -> Result<(), String> {
+                for n in nodes {
+                    let pad = "  ".repeat(depth);
+                    match n {
+                        bookmarks::Node::Folder(name, children) => {
+                            writeln!(out, "{pad}{name}/").map_err(fail)?;
+                            show(children, depth + 1, out)?;
+                        }
+                        bookmarks::Node::Link { title, url } => {
+                            writeln!(out, "{pad}{title}  {url}").map_err(fail)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            show(&tree, 0, out)?;
+            let count: usize = tree.iter().map(bookmarks::Node::count).sum();
+            writeln!(out, "{count} bookmarks").map_err(fail)
+        }
+        BookmarksCommand::Export { file } => {
+            let tree = bookmarks::from_records(&read_all(&device, mobilesync::BOOKMARKS)?);
+            std::fs::write(&file, bookmarks::to_html(&tree, "Bookmarks")).map_err(fail)?;
+            let count: usize = tree.iter().map(bookmarks::Node::count).sum();
+            writeln!(out, "Saved {count} bookmarks to {}.", file.display()).map_err(fail)
+        }
+        BookmarksCommand::Add { files, folder, yes } => add_bookmarks(&device, &files, &folder, yes, out),
+    })())
+}
+
+fn add_bookmarks(
+    device: &Device,
+    files: &[PathBuf],
+    folder: &str,
+    yes: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let mut new = Vec::new();
+    for f in files {
+        let text = std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let found = bookmarks::parse_html(&text);
+        if found.iter().map(bookmarks::Node::count).sum::<usize>() == 0 {
+            return Err(format!("{}: no bookmarks in it", f.display()));
+        }
+        new.extend(found);
+    }
+    let mut session =
+        Session::start(device, mobilesync::BOOKMARKS, None, &computer_anchor()).map_err(fail)?;
+    let records = session.records(true).map_err(fail)?;
+    let there = bookmarks::from_records(&records);
+    let copy = safety_copy(device, "bookmarks.html")?;
+    std::fs::write(&copy, bookmarks::to_html(&there, "Device bookmarks")).map_err(fail)?;
+    let had: usize = there.iter().map(bookmarks::Node::count).sum();
+    writeln!(out, "The device's {had} bookmarks are saved in {}.", copy.display()).map_err(fail)?;
+    let mut known = Vec::new();
+    there.iter().for_each(|n| n.urls(&mut known));
+    let mut known: HashSet<String> = known.into_iter().collect();
+    let before: usize = new.iter().map(bookmarks::Node::count).sum();
+    let new = bookmarks::without(new, &mut known);
+    let count: usize = new.iter().map(bookmarks::Node::count).sum();
+    if count == 0 {
+        session.cancel("Nothing to add").map_err(fail)?;
+        return writeln!(out, "The device has all {before} bookmarks already.").map_err(fail);
+    }
+    let existing = bookmarks::top_folders(&records)
+        .into_iter()
+        .find(|(_, name)| name == folder)
+        .map(|(id, _)| id);
+    writeln!(
+        out,
+        "{count} bookmarks to add to \"{folder}\"{} ({} already there).",
+        if existing.is_some() { "" } else { ", a new folder" },
+        before - count
+    )
+    .map_err(fail)?;
+    if !yes && !crate::device::confirm("Add them to the device?")? {
+        session.cancel("Cancelled").map_err(fail)?;
+        return Ok(());
+    }
+    let send = match &existing {
+        Some(id) => bookmarks::to_records(&new, Some(id), "bettertunes-bookmark-"),
+        None => bookmarks::to_records(
+            &[bookmarks::Node::Folder(folder.to_owned(), new)],
+            None,
+            "bettertunes-bookmark-",
+        ),
+    };
+    session.send(&send).map_err(fail)?;
+    session.finish().map_err(fail)?;
+    writeln!(out, "Added {count} bookmarks to \"{folder}\".").map_err(fail)
 }
