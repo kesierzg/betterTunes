@@ -38,3 +38,5 @@ implemented:
 
 - compatiblity with itunes library files
 - compatiblity with ipod and iphones no matter firmware
+- [done on iOS 6] jailbreak over SSH  (bt jailbreak ssh / setup / restore --ssh: afc2 + AppSync installed with dpkg, packages installed without a restart for tethered jailbreaks; tested on an iOS 6 iPhone SE)
+- [done on iOS 6] home screen layout  (bt apps layout save/load/copy: springboardservices, or IconState.plist over SSH; tested 4S -> SE)

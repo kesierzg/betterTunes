@@ -150,6 +150,7 @@ bt apps install a.ipa b.ipa
 bt apps uninstall NAME
 bt apps backup DIR [NAME ...] [--data-only | --no-data]
 bt apps restore-data NAME DIR
+bt apps layout save FILE | load FILE | copy --from UDID   # home screen pages, dock, folders
 
 # Backups
 bt backup [PART ...]               # full, apps, app-data, photos, memos, music, jailbreak
@@ -158,7 +159,9 @@ bt device full-backup [--into DIR] [--full]
 bt device full-restore [--from DIR] [--source UDID]   # asks about a backup first
 bt jailbreak list [--all]
 bt jailbreak backup DIR [--only sources,packages,prefs] [--packages ...] [--prefs ...]
-bt jailbreak restore DIR
+bt jailbreak restore DIR [--ssh]   # --ssh: install now with dpkg and respring (tethered)
+bt jailbreak setup DIR|FILE.deb    # afc2 and AppSync Unified over SSH
+bt jailbreak ssh [COMMAND]         # a root shell or command over USB
 
 # Files
 bt files ls [-R] [PATH]            # --root: whole filesystem (afc2); --app ID: an app's files
@@ -458,7 +461,26 @@ betterTunes' data folder in `backups/<udid>/<time>`:
 `bt jailbreak restore` adds the backup's repositories that the device's
 lists lack, copies preferences back, and puts packages in Cydia's
 AutoInstall folder, which Cydia installs from when the device starts. Then
-it restarts the device.
+it restarts the device. Cydia 1.1 keeps its sources in its preferences
+(`CydiaSources`) and writes `sources.list` from there, so both are merged;
+close Cydia first.
+
+A device with a tethered jailbreak doesn't come back from a restart on its
+own. `bt jailbreak restore --ssh` installs the packages right away with
+dpkg over SSH (OpenSSH on the device, reached over USB with no network) and
+resprings instead. `bt jailbreak setup` installs afc2 and AppSync Unified
+the same way, from a jailbreak backup or .deb files; where lockdownd no
+longer starts services the old way (iOS 6 put on newer hardware), it makes
+afc2 an XPC service like afc. The root password is asked by ssh (or taken
+from `BT_SSH_PASSWORD`). On such devices, when the installation service
+doesn't start, `bt apps install` and `restore-data` use SSH too: IPA
+Installer Console (`installipa`) installs, and data goes into the app's
+folder.
+
+`bt apps layout` saves, loads or copies the home screen layout through
+SpringBoard's service, as iTunes arranges it, leaving out apps the device
+doesn't have. The layout it had is saved first. When that service doesn't
+start, the layout file is written over SSH and SpringBoard restarted.
 
 ### Bringing changes back
 
