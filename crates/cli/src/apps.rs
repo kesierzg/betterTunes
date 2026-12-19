@@ -13,8 +13,11 @@
 
 use bettertunes_device::afc::Afc;
 use bettertunes_device::apps::{self, App, Installer, STAGING};
+use bettertunes_device::springboard;
 use bettertunes_device::Device;
 use clap::{Args, Subcommand};
+use plist::Value;
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -64,6 +67,34 @@ enum AppsCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// The home screen layout (pages, dock, folders): save it, arrange the
+    /// device from a saved one, or copy another connected device's.
+    Layout {
+        #[command(subcommand)]
+        command: LayoutCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum LayoutCommand {
+    /// Save the device's home screen layout to a file (a plist).
+    Save { file: PathBuf },
+    /// Arrange the device's home screen as a saved layout. Apps the device
+    /// doesn't have are left out; its apps the layout doesn't mention go
+    /// at the end. The current layout is saved first.
+    Load {
+        file: PathBuf,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Arrange the device's home screen like another connected device's
+    /// (`--from`, UDID or its start), as `load` does.
+    Copy {
+        #[arg(long)]
+        from: String,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 fn fail(e: impl std::fmt::Display) -> String {
@@ -85,6 +116,7 @@ pub fn run(args: AppsArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             no_data,
         } => backup(&device, &dir, &apps, !data_only, !no_data, out),
         AppsCommand::RestoreData { app, dir, yes } => restore_data(&device, &app, &dir, yes, out),
+        AppsCommand::Layout { command } => layout(&device, command, out),
     };
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
@@ -312,6 +344,180 @@ fn restore_data_over_ssh(
         }
         code => Err(format!("couldn't put the data back ({code})")),
     }
+}
+
+fn layout(device: &Device, command: LayoutCommand, out: &mut impl Write) -> Result<(), String> {
+    let (pages, yes, source) = match command {
+        LayoutCommand::Save { file } => {
+            let pages = springboard::icon_state(device).map_err(fail)?;
+            plist::to_file_xml(&file, &Value::Array(pages.clone())).map_err(fail)?;
+            writeln!(
+                out,
+                "Saved {} pages, {} apps, to {}.",
+                pages.len(),
+                springboard::apps_in(&pages).len(),
+                file.display()
+            )
+            .map_err(fail)?;
+            return Ok(());
+        }
+        LayoutCommand::Load { file, yes } => {
+            let pages = match plist::from_file::<_, Value>(&file).map_err(fail)? {
+                Value::Array(p) => p,
+                _ => return Err(format!("{}: not a saved layout", file.display())),
+            };
+            (pages, yes, file.display().to_string())
+        }
+        LayoutCommand::Copy { from, yes } => {
+            let other = bettertunes_device::find_devices(|_| {})
+                .into_iter()
+                .find(|d| d.udid.starts_with(&from) && d.udid != device.udid)
+                .ok_or_else(|| format!("no other device {from} connected"))?;
+            let pages = springboard::icon_state(&other).map_err(fail)?;
+            (pages, yes, format!("device {}", other.udid))
+        }
+    };
+    let current = springboard::icon_state(device).map_err(fail)?;
+    let have: HashSet<String> = springboard::apps_in(&current).into_iter().collect();
+    let wanted = springboard::apps_in(&pages);
+    let arranged = only_apps(&pages, &have);
+    let kept = springboard::apps_in(&arranged).len();
+    let missing = wanted.len() - kept;
+    let extra = have.len().saturating_sub(kept);
+    writeln!(
+        out,
+        "Arrange the home screen like {source}: {kept} apps placed{}{}.",
+        if missing > 0 { format!(", {missing} it doesn't have left out") } else { String::new() },
+        if extra > 0 { format!(", {extra} of its own at the end") } else { String::new() },
+    )
+    .map_err(fail)?;
+    if !confirm("Go ahead?", yes)? {
+        writeln!(out, "Nothing changed.").map_err(fail)?;
+        return Ok(());
+    }
+    // The layout as it was, to go back to with `load`.
+    let dir = bettertunes_core::profile::data_dir()
+        .map_err(fail)?
+        .join("backups")
+        .join(&device.udid);
+    std::fs::create_dir_all(&dir).map_err(fail)?;
+    let saved = dir.join(format!("layout-{}.plist", crate::device::timestamp()));
+    plist::to_file_xml(&saved, &Value::Array(current)).map_err(fail)?;
+    match springboard::set_icon_state(device, &arranged) {
+        Err(e) if service_failed(&e.to_string()) && crate::ssh::available(device) => {
+            writeln!(out, "SpringBoard's service doesn't start; writing its layout file over SSH.")
+                .map_err(fail)?;
+            layout_over_ssh(device, &arranged)?;
+        }
+        other => other.map_err(fail)?,
+    }
+    writeln!(out, "Done. The layout it had is saved in {}.", saved.display()).map_err(fail)?;
+    Ok(())
+}
+
+/// SpringBoard's own layout file (iOS 4 to 6): the dock as `buttonBar`,
+/// pages as `iconLists`, each a list of bundle IDs and folders.
+fn icon_state_file(pages: &[Value]) -> Value {
+    fn items(list: &[Value]) -> Vec<Value> {
+        list.iter()
+            .filter_map(|item| {
+                let d = item.as_dictionary()?;
+                if let Some(Value::Array(lists)) = d.get("iconLists") {
+                    let mut f = plist::Dictionary::new();
+                    f.insert(
+                        "displayName".into(),
+                        d.get("displayName").cloned().unwrap_or_else(|| "".into()),
+                    );
+                    f.insert("listType".into(), "folder".into());
+                    f.insert(
+                        "iconLists".into(),
+                        Value::Array(
+                            lists
+                                .iter()
+                                .map(|l| Value::Array(items(l.as_array().map(Vec::as_slice).unwrap_or_default())))
+                                .collect(),
+                        ),
+                    );
+                    return Some(Value::Dictionary(f));
+                }
+                springboard::apps_in(std::slice::from_ref(item))
+                    .into_iter()
+                    .next()
+                    .map(Value::from)
+            })
+            .collect()
+    }
+    let list = |p: &Value| Value::Array(items(p.as_array().map(Vec::as_slice).unwrap_or_default()));
+    let mut d = plist::Dictionary::new();
+    d.insert(
+        "buttonBar".into(),
+        pages.first().map(list).unwrap_or_else(|| Value::Array(Vec::new())),
+    );
+    d.insert(
+        "iconLists".into(),
+        Value::Array(pages.iter().skip(1).map(list).collect()),
+    );
+    Value::Dictionary(d)
+}
+
+/// Arranges the home screen by writing SpringBoard's layout file over SSH
+/// and respringing, for a device whose SpringBoard service doesn't start.
+fn layout_over_ssh(device: &Device, pages: &[Value]) -> Result<(), String> {
+    let mut data = Vec::new();
+    icon_state_file(pages).to_writer_xml(&mut data).map_err(fail)?;
+    let mut tar = bettertunes_core::dpkg::Tar::new(Vec::new());
+    tar.append("IconState.plist", bettertunes_core::dpkg::TarKind::File(&data), 0o644, (501, 501), 0)
+        .map_err(fail)?;
+    let archive = tar.finish().map_err(fail)?;
+    let script = "set -e\n\
+                  d=/var/mobile/Library/SpringBoard; cd $d\n\
+                  tar xf -\n\
+                  chown mobile:mobile IconState.plist; chmod 644 IconState.plist\n\
+                  rm -f DesiredIconState.plist\n\
+                  killall -9 SpringBoard\n";
+    match crate::ssh::run(device, script, Some(archive))? {
+        0 => Ok(()),
+        code => Err(format!("couldn't write the layout ({code})")),
+    }
+}
+
+/// The layout with only the apps in `have`; folders and pages left empty
+/// are dropped (the dock stays, even empty).
+fn only_apps(pages: &[Value], have: &HashSet<String>) -> Vec<Value> {
+    fn keep(items: &[Value], have: &HashSet<String>) -> Vec<Value> {
+        items
+            .iter()
+            .filter_map(|item| {
+                let d = item.as_dictionary()?;
+                if let Some(Value::Array(lists)) = d.get("iconLists") {
+                    let lists: Vec<Value> = lists
+                        .iter()
+                        .filter_map(|l| {
+                            let kept = keep(l.as_array()?, have);
+                            (!kept.is_empty()).then_some(Value::Array(kept))
+                        })
+                        .collect();
+                    if lists.is_empty() {
+                        return None;
+                    }
+                    let mut d = d.clone();
+                    d.insert("iconLists".into(), Value::Array(lists));
+                    return Some(Value::Dictionary(d));
+                }
+                let id = springboard::apps_in(std::slice::from_ref(item));
+                id.first().filter(|id| have.contains(*id))?;
+                Some(item.clone())
+            })
+            .collect()
+    }
+    pages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, page)| {
+            let kept = keep(page.as_array().map(Vec::as_slice).unwrap_or_default(), have);
+            (i == 0 || !kept.is_empty()).then_some(Value::Array(kept))
+        })
+        .collect()
 }
 
 pub(crate) fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
@@ -691,6 +897,56 @@ fn restore_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_file_has_dock_pages_and_folders() {
+        let app = |id: &str| {
+            let mut d = plist::Dictionary::new();
+            d.insert("bundleIdentifier".into(), id.into());
+            Value::Dictionary(d)
+        };
+        let mut folder = plist::Dictionary::new();
+        folder.insert("displayName".into(), "Social".into());
+        folder.insert("listType".into(), "folder".into());
+        folder.insert("iconLists".into(), Value::Array(vec![Value::Array(vec![app("c")])]));
+        let pages = vec![
+            Value::Array(vec![app("a")]),
+            Value::Array(vec![app("b"), Value::Dictionary(folder)]),
+        ];
+        let f = icon_state_file(&pages);
+        let d = f.as_dictionary().unwrap();
+        assert_eq!(d["buttonBar"], Value::Array(vec!["a".into()]));
+        let page = d["iconLists"].as_array().unwrap()[0].as_array().unwrap();
+        assert_eq!(page[0], Value::from("b"));
+        let f = page[1].as_dictionary().unwrap();
+        assert_eq!(f["displayName"], Value::from("Social"));
+        assert_eq!(f["iconLists"], Value::Array(vec![Value::Array(vec!["c".into()])]));
+    }
+
+    #[test]
+    fn layout_drops_missing_apps_and_empty_folders() {
+        let app = |id: &str| {
+            let mut d = plist::Dictionary::new();
+            d.insert("bundleIdentifier".into(), id.into());
+            Value::Dictionary(d)
+        };
+        let folder = |apps: Vec<Value>| {
+            let mut d = plist::Dictionary::new();
+            d.insert("listType".into(), "folder".into());
+            d.insert("iconLists".into(), Value::Array(vec![Value::Array(apps)]));
+            Value::Dictionary(d)
+        };
+        let pages = vec![
+            Value::Array(vec![app("gone")]),
+            Value::Array(vec![app("a"), folder(vec![app("gone2")])]),
+            Value::Array(vec![app("gone3")]),
+            Value::Array(vec![folder(vec![app("b"), app("gone4")])]),
+        ];
+        let have: HashSet<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
+        let kept = only_apps(&pages, &have);
+        assert_eq!(kept.len(), 3, "dock, page with a, page with the folder");
+        assert_eq!(springboard::apps_in(&kept), ["a", "b"]);
+    }
 
     fn app(id: &str, name: &str) -> App {
         App {

@@ -18,6 +18,7 @@ pub mod mobilesync;
 pub mod notify;
 pub mod pair;
 pub mod relay;
+pub mod springboard;
 pub mod usb;
 pub mod usbmux;
 pub mod wifi;
