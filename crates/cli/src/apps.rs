@@ -231,10 +231,13 @@ fn install_over_ssh(device: &Device, ipa: &Path, out: &mut impl Write) -> Result
     write!(out, "  Copying {} over SSH and installing with installipa...", size(len)).map_err(fail)?;
     out.flush().map_err(fail)?;
     let archive = crate::ssh::tar(&[("app.ipa".into(), ipa)])?;
+    // installipa's exit status says nothing (1 after a good install with
+    // -q): its "installed ... successfully" line does.
     let script = format!(
         "{NEED_INSTALLIPA}\
          d=/tmp/bt-ipa.$$; rm -rf $d; mkdir -p $d && cd $d && tar xf - || exit 1\n\
-         installipa -f -q app.ipa; status=$?\n\
+         out=$(installipa -f app.ipa 2>&1); echo \"$out\" | grep -E 'rror|ailed' >&2\n\
+         echo \"$out\" | grep -q 'successfully'; status=$?\n\
          cd / && rm -rf $d\n\
          exit $status\n"
     );
