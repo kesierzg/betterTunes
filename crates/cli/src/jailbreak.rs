@@ -127,6 +127,9 @@ const MANIFEST: &str = "Backup.plist";
 const SOURCE_FILES: &[(&str, &str)] = &[
     ("Cydia", "@/etc/apt/sources.list.d/cydia.list"),
     ("Cydia", "@/var/lib/cydia/metadata.plist"),
+    // Cydia 1.1 keeps its sources in its preferences ("CydiaSources") and
+    // writes sources.list from there each time it starts.
+    ("Cydia", "/var/mobile/Library/Preferences/com.saurik.Cydia.plist"),
     (
         "Cydia",
         "/var/mobile/Library/Caches/com.saurik.Cydia/sources.list",
@@ -434,14 +437,24 @@ fn repos_in(afc: &mut Afc, path: &str) -> Vec<String> {
     repos_in_data(path, &data)
 }
 
+/// The key Cydia keeps its sources under in this file: "CydiaSources" in
+/// its preferences (Cydia 1.1), "Sources" in metadata.plist (older).
+fn cydia_sources_key(path: &str) -> &'static str {
+    if path.ends_with("com.saurik.Cydia.plist") {
+        "CydiaSources"
+    } else {
+        "Sources"
+    }
+}
+
 pub(crate) fn repos_in_data(path: &str, data: &[u8]) -> Vec<String> {
     if path.ends_with(".plist") {
         plist::from_bytes::<Value>(data)
             .map(|v| {
-                // Only Cydia's "Sources", not every link in its metadata.
+                // Only Cydia's sources, not every link in its metadata.
                 let v = v
                     .as_dictionary()
-                    .and_then(|d| d.get("Sources"))
+                    .and_then(|d| d.get(cydia_sources_key(path)))
                     .cloned()
                     .unwrap_or(v);
                 dpkg::repo_urls_in_plist(&v)
@@ -863,7 +876,8 @@ fn write(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 /// Puts a backup back. Sources: the backup's repositories missing from the
-/// device's lists are added (Cydia's through its metadata.plist). Prefs:
+/// device's lists are added (Cydia's through its preferences or
+/// metadata.plist, which it writes sources.list from). Prefs:
 /// copied over. Packages: queued in Cydia's AutoInstall folder, which
 /// Cydia installs from when the device starts.
 pub fn restore(
@@ -1000,8 +1014,8 @@ pub fn restore(
 
     for (_, path, data, missing) in &added_repos {
         let current = afc.read_file(path).ok();
-        let merged = if path.ends_with("metadata.plist") {
-            merge_cydia_metadata(current.as_deref(), data)?
+        let merged = if path.ends_with("metadata.plist") || path.ends_with("com.saurik.Cydia.plist") {
+            merge_cydia_metadata(current.as_deref(), data, cydia_sources_key(path))?
         } else {
             merge_list(current.as_deref().unwrap_or_default(), data, missing)
         };
@@ -1337,20 +1351,21 @@ fn merge_list(current: &[u8], backup: &[u8], missing: &[String]) -> Vec<u8> {
     merged.into_bytes()
 }
 
-/// Cydia's metadata.plist with the backup's sources added to "Sources".
-fn merge_cydia_metadata(current: Option<&[u8]>, backup: &[u8]) -> Result<Vec<u8>, String> {
+/// Cydia's metadata.plist or preferences with the backup's sources added
+/// under `key`; everything else in the device's file stays.
+fn merge_cydia_metadata(current: Option<&[u8]>, backup: &[u8], key: &str) -> Result<Vec<u8>, String> {
     let mut current: Dictionary = match current {
         Some(data) => plist::from_bytes(data).map_err(fail)?,
         None => Dictionary::new(),
     };
     let backup: Dictionary = plist::from_bytes(backup).map_err(fail)?;
     let theirs = backup
-        .get("Sources")
+        .get(key)
         .and_then(Value::as_dictionary)
         .cloned()
         .unwrap_or_default();
     let mut ours = current
-        .get("Sources")
+        .get(key)
         .and_then(Value::as_dictionary)
         .cloned()
         .unwrap_or_default();
@@ -1359,7 +1374,7 @@ fn merge_cydia_metadata(current: Option<&[u8]>, backup: &[u8]) -> Result<Vec<u8>
             ours.insert(k, v);
         }
     }
-    current.insert("Sources".into(), Value::Dictionary(ours));
+    current.insert(key.into(), Value::Dictionary(ours));
     let mut out = Vec::new();
     plist::to_writer_binary(&mut out, &Value::Dictionary(current)).map_err(fail)?;
     Ok(out)
@@ -1480,7 +1495,7 @@ mod tests {
             plist::to_writer_xml(&mut v, d).unwrap();
             v
         };
-        let merged = merge_cydia_metadata(Some(&enc(&a)), &enc(&b)).unwrap();
+        let merged = merge_cydia_metadata(Some(&enc(&a)), &enc(&b), "Sources").unwrap();
         let merged: Dictionary = plist::from_bytes(&merged).unwrap();
         assert_eq!(merged.get("Other"), Some(&Value::Boolean(true)));
         assert_eq!(
