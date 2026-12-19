@@ -48,6 +48,21 @@ pub fn available(device: &Device) -> bool {
 /// opens a shell). The script's output goes to this terminal. Returns its
 /// exit status.
 pub fn run(device: &Device, script: &str, input: Option<Vec<u8>>) -> Result<i32, String> {
+    session(device, script, input, false).map(|(code, _)| code)
+}
+
+/// Runs `script` like [`run`], with nothing on its input, and returns what
+/// it printed (its errors still go to this terminal) with its exit status.
+pub fn output(device: &Device, script: &str) -> Result<(i32, Vec<u8>), String> {
+    session(device, script, Some(Vec::new()), true)
+}
+
+fn session(
+    device: &Device,
+    script: &str,
+    input: Option<Vec<u8>>,
+    capture: bool,
+) -> Result<(i32, Vec<u8>), String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("local port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -80,7 +95,17 @@ pub fn run(device: &Device, script: &str, input: Option<Vec<u8>>) -> Result<i32,
     if input.is_some() {
         cmd.stdin(Stdio::piped());
     }
+    if capture {
+        cmd.stdout(Stdio::piped());
+    }
     let mut child = cmd.spawn().map_err(|e| format!("can't run ssh: {e}"))?;
+    let reader = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
     let mut stdin = child.stdin.take();
     let feeder = std::thread::spawn(move || {
         if let (Some(s), Some(input)) = (stdin.as_mut(), input) {
@@ -120,13 +145,14 @@ pub fn run(device: &Device, script: &str, input: Option<Vec<u8>>) -> Result<i32,
         let _ = to_ssh.shutdown(Shutdown::Both);
     });
     let status = child.wait().map_err(|e| e.to_string())?;
+    let printed = reader.and_then(|r| r.join().ok()).unwrap_or_default();
     let _ = feeder.join();
     let _ = down.join();
     // The upload half ends when ssh's socket closes, which it has.
     let _ = up.join();
     match status.code() {
         Some(255) => Err("ssh couldn't log in to the device (wrong password, or SSH refused)".into()),
-        Some(code) => Ok(code),
+        Some(code) => Ok((code, printed)),
         None => Err("ssh was stopped".into()),
     }
 }

@@ -1183,22 +1183,123 @@ fn setup(device: &Device, from: &[PathBuf], yes: bool, out: &mut impl Write) -> 
         return Err("dpkg couldn't install the packages (see its messages above)".into());
     }
     // lockdownd takes a moment to come back.
+    if wait_for_afc2(device, 40) {
+        writeln!(out, "Done: afc2 works.").map_err(fail)?;
+        return Ok(());
+    }
+    if afc2_as_xpc_service(device, out)? && wait_for_afc2(device, 30) {
+        writeln!(out, "Done: afc2 works.").map_err(fail)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Installed, but afc2 doesn't answer yet; respring the device (or unplug and replug it)."
+    )
+    .map_err(fail)?;
+    Ok(())
+}
+
+fn wait_for_afc2(device: &Device, seconds: u64) -> bool {
     let start = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
         if root_fs(device).is_ok() {
-            writeln!(out, "Done: afc2 works.").map_err(fail)?;
-            return Ok(());
+            return true;
         }
-        if start.elapsed() > std::time::Duration::from_secs(40) {
-            writeln!(
-                out,
-                "Installed, but afc2 doesn't answer yet; respring the device (or unplug and replug it)."
-            )
-            .map_err(fail)?;
-            return Ok(());
+        if start.elapsed() > std::time::Duration::from_secs(seconds) {
+            return false;
         }
     }
+}
+
+const LOCKDOWN_SERVICES: &str = "/System/Library/Lockdown/Services.plist";
+const AFC2_JOB: &str = "/Library/LaunchDaemons/com.apple.afc2d.plist";
+
+/// afc2 as an XPC service. The afc2 package lists afc2 with lockdownd as a
+/// program to start; where lockdownd starts that kind of service no more
+/// (a device whose lockdownd and afcd are newer than the rest, as on iOS 6
+/// put on newer hardware) but its own afc runs as an XPC service, afc2 is
+/// made one too: a launchd job running afcd on the whole filesystem under
+/// its own service name, and lockdownd's entry pointing at it. The
+/// original list stays next to it as Services.plist.bt-orig. Returns
+/// whether it changed anything.
+fn afc2_as_xpc_service(device: &Device, out: &mut impl Write) -> Result<bool, String> {
+    let (code, raw) = crate::ssh::output(device, &format!("cat {LOCKDOWN_SERVICES}"))?;
+    if code != 0 {
+        return Ok(false);
+    }
+    let Ok(Value::Dictionary(mut services)) = Value::from_reader(std::io::Cursor::new(&raw)) else {
+        return Ok(false);
+    };
+    let xpc_name = |d: &Dictionary, key: &str| {
+        d.get(key)
+            .and_then(Value::as_dictionary)
+            .and_then(|e| e.get("XPCServiceName"))
+            .and_then(Value::as_string)
+            .map(str::to_owned)
+    };
+    if xpc_name(&services, "com.apple.afc").is_none() || xpc_name(&services, "com.apple.afc2").is_some() {
+        return Ok(false);
+    }
+    let (_, names) = crate::ssh::output(device, "grep -a -c -- --service-name /usr/libexec/afcd")?;
+    if String::from_utf8_lossy(&names).trim().parse::<u32>().unwrap_or(0) == 0 {
+        return Ok(false);
+    }
+    writeln!(
+        out,
+        "afc2 doesn't start the old way here; making it an XPC service like afc."
+    )
+    .map_err(fail)?;
+    let mut entry = Dictionary::new();
+    entry.insert("AllowUnactivatedService".into(), true.into());
+    entry.insert("Label".into(), "com.apple.afc2".into());
+    entry.insert("XPCServiceName".into(), "com.apple.afc2d".into());
+    services.insert("com.apple.afc2".into(), entry.into());
+    let mut list = Vec::new();
+    let value = Value::Dictionary(services);
+    if raw.starts_with(b"bplist") {
+        value.to_writer_binary(&mut list).map_err(fail)?;
+    } else {
+        value.to_writer_xml(&mut list).map_err(fail)?;
+    }
+    let mut job = Dictionary::new();
+    job.insert("Label".into(), "com.apple.afc2d".into());
+    job.insert("EnableTransactions".into(), true.into());
+    let mut mach = Dictionary::new();
+    mach.insert("com.apple.afc2d".into(), true.into());
+    job.insert("MachServices".into(), mach.into());
+    job.insert(
+        "ProgramArguments".into(),
+        Value::Array(
+            ["/usr/libexec/afcd", "--xpc", "-N", "com.apple.afc2d", "-S", "-d", "/"]
+                .iter()
+                .map(|&a| a.into())
+                .collect(),
+        ),
+    );
+    let mut job_xml = Vec::new();
+    Value::Dictionary(job).to_writer_xml(&mut job_xml).map_err(fail)?;
+
+    let mut tar = dpkg::Tar::new(Vec::new());
+    tar.append("Services.plist", TarKind::File(&list), 0o644, (0, 0), 0)
+        .map_err(fail)?;
+    tar.append("afc2d.plist", TarKind::File(&job_xml), 0o644, (0, 0), 0)
+        .map_err(fail)?;
+    let archive = tar.finish().map_err(fail)?;
+    let script = format!(
+        "set -e\n\
+         d=/tmp/bt-afc2; rm -rf $d; mkdir -p $d; cd $d; tar xf -\n\
+         chown root:wheel Services.plist afc2d.plist; chmod 644 Services.plist afc2d.plist\n\
+         [ -e {LOCKDOWN_SERVICES}.bt-orig ] || cp -p {LOCKDOWN_SERVICES} {LOCKDOWN_SERVICES}.bt-orig\n\
+         launchctl unload {AFC2_JOB} 2>/dev/null || true\n\
+         cp Services.plist {LOCKDOWN_SERVICES}\n\
+         cp afc2d.plist {AFC2_JOB}\n\
+         cd /; rm -rf $d\n\
+         launchctl load {AFC2_JOB}\n\
+         killall -9 lockdownd\n"
+    );
+    let code = crate::ssh::run(device, &script, Some(archive))?;
+    Ok(code == 0)
 }
 
 /// A device path from the backup, moved under this device's jailbreak root
