@@ -744,6 +744,12 @@ pub fn backup(
     Ok(())
 }
 
+/// Whether the file list has anything inside `path`.
+fn is_parent(listed: &[&str], path: &str) -> bool {
+    let prefix = format!("{}/", path.trim_end_matches('/'));
+    listed.iter().any(|p| p.starts_with(&prefix))
+}
+
 /// Packs an installed package into a .deb from its files on the device.
 /// Returns how it went, in words.
 fn repack(afc: &mut Afc, root: &str, p: &Package, dest: &Path) -> Result<String, String> {
@@ -764,6 +770,7 @@ fn repack(afc: &mut Afc, root: &str, p: &Package, dest: &Path) -> Result<String,
     let mut tar = dpkg::tar_gz(io::BufWriter::new(file));
     let mut missing = 0;
     let mut files = 0;
+    let listed: Vec<&str> = list.lines().map(str::trim).collect();
     for path in list.lines().map(str::trim) {
         if path.is_empty() || path == "/." || !path.starts_with('/') {
             continue;
@@ -780,6 +787,12 @@ fn repack(afc: &mut Afc, root: &str, p: &Package, dest: &Path) -> Result<String,
         let name = format!(".{path}");
         match st.get("st_ifmt").map(String::as_str) {
             Some("S_IFDIR") => tar
+                .append(&format!("{name}/"), TarKind::Dir, 0o755, owner, mtime)
+                .map_err(fail)?,
+            // A folder the jailbreak moved elsewhere and left a link to
+            // (Cydia's stashing of /Applications, /usr/include...): in the
+            // package it's a folder, as dpkg and the other packages know it.
+            Some("S_IFLNK") if is_parent(&listed, path) => tar
                 .append(&format!("{name}/"), TarKind::Dir, 0o755, owner, mtime)
                 .map_err(fail)?,
             Some("S_IFLNK") => {
@@ -1089,7 +1102,11 @@ fn finish_over_ssh(
          status=0\n",
     );
     if !packages.is_empty() {
-        script.push_str("dpkg -i *.deb || status=1\n");
+        // A second pass for packages that had to wait for another one to be
+        // configured first (pre-dependencies).
+        script.push_str(
+            "dpkg -i *.deb || { dpkg --configure -a; dpkg -i --skip-same-version *.deb; } || status=1\n",
+        );
     }
     for p in new_prefs {
         script.push_str(&format!("chown mobile:mobile {}\n", crate::ssh::quote(p)));
@@ -1445,6 +1462,14 @@ fn owner_fix_deb(paths: &[String]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stashed_folders_are_parents_in_the_list() {
+        let listed = ["/.", "/Applications", "/Applications/a.app", "/usr/bin/x"];
+        assert!(is_parent(&listed, "/Applications"));
+        assert!(!is_parent(&listed, "/usr/bin/x"));
+        assert!(!is_parent(&listed, "/Applications/a.app"));
+    }
 
     #[test]
     fn merges_source_lists() {
