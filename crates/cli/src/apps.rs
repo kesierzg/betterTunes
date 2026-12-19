@@ -172,8 +172,26 @@ fn install(device: &Device, ipas: &[PathBuf], out: &mut impl Write) -> Result<()
     Ok(())
 }
 
-/// Copies one IPA to the device's staging folder and installs it.
+/// Copies one IPA to the device's staging folder and installs it. A
+/// jailbroken device whose installation service doesn't start (iOS 6 on
+/// newer hardware) but that has SSH installs it with IPA Installer
+/// Console (`installipa`) instead.
 pub(crate) fn install_one(device: &Device, ipa: &Path, out: &mut impl Write) -> Result<(), String> {
+    match install_staged(device, ipa, out) {
+        Err(e) if service_failed(&e) && crate::ssh::available(device) => {
+            writeln!(out, "\n  The installation service doesn't start; using SSH.").map_err(fail)?;
+            install_over_ssh(device, ipa, out)
+        }
+        other => other,
+    }
+}
+
+/// Whether an error says a service on the device didn't start.
+fn service_failed(e: &str) -> bool {
+    e.contains("StartService") || e.contains("CheckinTimeout")
+}
+
+fn install_staged(device: &Device, ipa: &Path, out: &mut impl Write) -> Result<(), String> {
     let mut afc = Afc::new(
         device
             .start_service(bettertunes_device::afc::SERVICE)
@@ -202,6 +220,95 @@ pub(crate) fn install_one(device: &Device, ipa: &Path, out: &mut impl Write) -> 
     })();
     let _ = afc.remove(&staged);
     result
+}
+
+/// Shell lines that stop when IPA Installer Console isn't on the device.
+const NEED_INSTALLIPA: &str = "command -v installipa >/dev/null || \
+     { echo 'IPA Installer Console (com.autopear.installipa) is needed on the device: install it from Cydia' >&2; exit 3; }\n";
+
+fn install_over_ssh(device: &Device, ipa: &Path, out: &mut impl Write) -> Result<(), String> {
+    let len = std::fs::metadata(ipa).map_err(fail)?.len();
+    write!(out, "  Copying {} over SSH and installing with installipa...", size(len)).map_err(fail)?;
+    out.flush().map_err(fail)?;
+    let archive = crate::ssh::tar(&[("app.ipa".into(), ipa)])?;
+    let script = format!(
+        "{NEED_INSTALLIPA}\
+         d=/tmp/bt-ipa.$$; rm -rf $d; mkdir -p $d && cd $d && tar xf - || exit 1\n\
+         installipa -f -q app.ipa; status=$?\n\
+         cd / && rm -rf $d\n\
+         exit $status\n"
+    );
+    match crate::ssh::run(device, &script, Some(archive))? {
+        0 => Ok(()),
+        code => Err(format!("installipa failed ({code})")),
+    }
+}
+
+/// `restore-data` over SSH: the folder unpacked into the app's container
+/// (found with installipa), owned by mobile.
+fn restore_data_over_ssh(
+    device: &Device,
+    wanted: &str,
+    dir: &Path,
+    yes: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    // A bundle ID as given, or the one the backup's metadata names.
+    let id = if wanted.contains('.') && !wanted.contains(' ') {
+        wanted.to_owned()
+    } else {
+        plist::from_file::<_, plist::Dictionary>(dir.join("iTunesMetadata.plist"))
+            .ok()
+            .and_then(|d| d.get("softwareVersionBundleId").and_then(|v| v.as_string()).map(str::to_owned))
+            .ok_or("give the app's bundle ID (the installation service doesn't start here, so names can't be looked up)")?
+    };
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        return Err(format!("{id}: not a bundle ID"));
+    }
+    if !confirm(
+        &format!(
+            "Copy {} into {id}'s data, replacing files of the same name? Close the app first",
+            dir.display()
+        ),
+        yes,
+    )? {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, base, out);
+                } else {
+                    let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().into_owned();
+                    out.push((rel, p));
+                }
+            }
+        }
+    }
+    walk(dir, dir, &mut files);
+    let mut tar = bettertunes_core::dpkg::Tar::new(Vec::new());
+    for (rel, path) in &files {
+        let data = std::fs::read(path).map_err(fail)?;
+        tar.append(rel, bettertunes_core::dpkg::TarKind::File(&data), 0o644, (501, 501), 0)
+            .map_err(fail)?;
+    }
+    let archive = tar.finish().map_err(fail)?;
+    let script = format!(
+        "{NEED_INSTALLIPA}\
+         c=$(installipa -i {id} 2>/dev/null | sed -n 's/^Data: //p')\n\
+         [ -n \"$c\" ] && [ -d \"$c\" ] || {{ echo '{id} is not installed' >&2; exit 4; }}\n\
+         cd \"$c\" && tar xf - && chown -R mobile:mobile \"$c\"\n",
+    );
+    match crate::ssh::run(device, &script, Some(archive))? {
+        0 => {
+            writeln!(out, "Put back {} files into {id}'s data.", files.len()).map_err(fail)?;
+            Ok(())
+        }
+        code => Err(format!("couldn't put the data back ({code})")),
+    }
 }
 
 pub(crate) fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
@@ -510,10 +617,14 @@ fn restore_data(
     yes: bool,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    let all = Installer::connect(device)
-        .map_err(fail)?
-        .list(false)
-        .map_err(fail)?;
+    let listed = Installer::connect(device).and_then(|mut i| i.list(false));
+    let all = match listed {
+        Ok(all) => all,
+        Err(e) if service_failed(&e.to_string()) && crate::ssh::available(device) => {
+            return restore_data_over_ssh(device, wanted, dir, yes, out);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let a = *choose(&all, &[wanted.to_owned()])?
         .first()
         .ok_or("no such app")?;
