@@ -100,6 +100,24 @@ impl From<plist::Error> for Error {
 pub trait Stream: Read + Write + Send {}
 impl<T: Read + Write + Send> Stream for T {}
 
+/// One half of a direct USB connection shared by a reader and a writer.
+struct SharedConnection(std::sync::Arc<usb::Connection>);
+
+impl Read for SharedConnection {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for SharedConnection {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(data)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
 /// An iPhone, iPod touch or iPad.
 pub struct Device {
     pub udid: String,
@@ -160,6 +178,30 @@ impl Device {
                 )?;
                 stream.set_nodelay(true)?;
                 Box::new(stream)
+            }
+        })
+    }
+
+    /// Opens a connection to `port` as a reading half and a writing half,
+    /// so that bytes can be copied both ways at once from two threads (to
+    /// forward a local port to the device, e.g. to its SSH server).
+    pub fn connect_split(&self, port: u16) -> Result<(Box<dyn Read + Send>, Box<dyn Write + Send>)> {
+        Ok(match &self.link {
+            Link::Usbmuxd(d) => {
+                let s = usbmux::Client::connect()?.connect_to(d, port)?;
+                (Box::new(s.try_clone()?), Box::new(s))
+            }
+            Link::Direct(mux) => {
+                let c = std::sync::Arc::new(mux.connect(port)?);
+                (Box::new(SharedConnection(c.clone())), Box::new(SharedConnection(c)))
+            }
+            Link::Wifi(ip, _) => {
+                let s = std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::new(*ip, port),
+                    std::time::Duration::from_secs(10),
+                )?;
+                s.set_nodelay(true)?;
+                (Box::new(s.try_clone()?), Box::new(s))
             }
         })
     }

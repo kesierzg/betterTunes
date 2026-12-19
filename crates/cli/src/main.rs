@@ -27,6 +27,7 @@ mod pim;
 mod progress;
 mod pull;
 mod push;
+mod ssh;
 mod sync;
 mod tones;
 mod tui;
@@ -201,6 +202,9 @@ enum SortBy {
 }
 
 fn main() -> ExitCode {
+    if ssh::askpass() {
+        return ExitCode::SUCCESS;
+    }
     let cli = Cli::parse();
     bettertunes_device::set_fast_transfers(
         Settings::load()

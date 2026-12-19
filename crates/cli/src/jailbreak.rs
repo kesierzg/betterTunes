@@ -2,6 +2,12 @@
 //! package manager sources (Cydia, Sileo, Zebra, Installer), installed
 //! packages as .deb files, and tweak preferences.
 //!
+//! A device with an SSH server but no afc2 is set up over SSH first
+//! (`setup` installs afc2 and AppSync Unified with dpkg). With `--ssh`,
+//! restore installs packages right away and resprings instead of
+//! restarting, for devices that can't be restarted on their own (a
+//! tethered jailbreak).
+//!
 //! Packages come from the package managers' download caches when the same
 //! version is there; otherwise they're packed again from the installed
 //! files, as `dpkg-repack` does. AFC doesn't report permissions, so those
@@ -52,11 +58,45 @@ enum JailbreakCommand {
         dir: PathBuf,
         #[command(flatten)]
         choice: ChoiceArgs,
-        /// Don't restart the device afterwards.
+        /// Don't restart (or respring) the device afterwards.
         #[arg(long)]
         no_restart: bool,
+        /// Install packages now over SSH with dpkg and respring, instead
+        /// of queueing them for Cydia and restarting. For a tethered
+        /// jailbreak, which doesn't come back from a restart by itself.
+        #[arg(long)]
+        ssh: bool,
+    },
+    /// Install afc2 and AppSync Unified over SSH, on a jailbroken device
+    /// that has OpenSSH but not those. afc2 gives betterTunes the whole
+    /// filesystem (for jailbreak backups and restores), AppSync lets apps
+    /// backed up from another device install. The packages come from a
+    /// jailbreak backup of another device (`backup ... --packages all`) or
+    /// from .deb files. The device isn't restarted: only the daemons that
+    /// load them are. Asks for the device's root password (`alpine` unless
+    /// changed; or set BT_SSH_PASSWORD).
+    Setup {
+        /// Jailbreak backup folders or .deb files to take the packages from.
+        #[arg(required = true)]
+        from: Vec<PathBuf>,
+        /// Install without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Run a command as root on the device over SSH through USB (no
+    /// network needed), or open a shell without one. Asks for the root
+    /// password (or set BT_SSH_PASSWORD).
+    Ssh {
+        /// The command; a shell when left out.
+        command: Vec<String>,
     },
 }
+
+/// The packages `setup` installs: afc2, and AppSync Unified.
+const SETUP_PACKAGES: &[(&str, &str)] = &[
+    ("com.saurik.afc2d", "afc2"),
+    ("ai.akemi.appsyncunified", "AppSync Unified"),
+];
 
 #[derive(Args, Clone, Default)]
 pub struct ChoiceArgs {
@@ -166,7 +206,18 @@ pub fn run(args: JailbreakArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             dir,
             choice,
             no_restart,
-        } => restore(&device, &dir, &choice, !no_restart, out),
+            ssh,
+        } => restore(&device, &dir, &choice, !no_restart, ssh, out),
+        JailbreakCommand::Setup { from, yes } => setup(&device, &from, yes, out),
+        JailbreakCommand::Ssh { command } => {
+            return Ok(match crate::ssh::run(&device, &command.join(" "), None) {
+                Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+                Err(e) => {
+                    eprintln!("bt: {e}");
+                    ExitCode::FAILURE
+                }
+            });
+        }
     };
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
@@ -820,8 +871,12 @@ pub fn restore(
     dir: &Path,
     choice: &ChoiceArgs,
     restart: bool,
+    over_ssh: bool,
     out: &mut impl Write,
 ) -> Result<(), String> {
+    if over_ssh && !crate::ssh::available(device) {
+        return Err("the device doesn't answer on its SSH port (install OpenSSH on it)".into());
+    }
     let manifest: Dictionary = plist::from_file(dir.join(MANIFEST))
         .map_err(|e| format!("{}: not a jailbreak backup ({e})", dir.display()))?;
     let (want_sources, want_packages, want_prefs) = parts(choice)?;
@@ -920,7 +975,9 @@ pub fn restore(
         )
         .map_err(fail)?;
     }
-    if !packages.is_empty() {
+    if !packages.is_empty() && over_ssh {
+        writeln!(out, "Packages: {} installed now over SSH", packages.len()).map_err(fail)?;
+    } else if !packages.is_empty() {
         writeln!(
             out,
             "Packages: {} queued for Cydia to install at the next start ({AUTO_INSTALL})",
@@ -950,7 +1007,7 @@ pub fn restore(
         };
         afc.write_file(path, &merged[..]).map_err(fail)?;
     }
-    if !packages.is_empty() {
+    if !packages.is_empty() && !over_ssh {
         ensure_dirs(&mut afc, AUTO_INSTALL)?;
         for (id, file) in &packages {
             let local = dir.join("packages").join(file);
@@ -967,6 +1024,9 @@ pub fn restore(
         }
         let data = std::fs::read(dir.join("prefs").join(name)).map_err(fail)?;
         afc.write_file(&path, &data[..]).map_err(fail)?;
+    }
+    if over_ssh {
+        return finish_over_ssh(device, dir, &packages, &new_prefs, restart, out);
     }
     // Files afc2 makes belong to root; preferences have to be mobile's, so
     // a tiny package fixes their owner when Cydia installs it.
@@ -991,6 +1051,154 @@ pub fn restore(
         .map_err(fail)?;
     }
     Ok(())
+}
+
+/// The rest of a restore over SSH: the packages installed with dpkg, the
+/// new preference files given to mobile, then a respring (no restart).
+fn finish_over_ssh(
+    device: &Device,
+    dir: &Path,
+    packages: &[(String, String)],
+    new_prefs: &[String],
+    respring: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let paths: Vec<(String, PathBuf)> = packages
+        .iter()
+        .enumerate()
+        .map(|(i, (_, file))| (format!("{:03}.deb", i + 1), dir.join("packages").join(file)))
+        .collect();
+    let files: Vec<(String, &Path)> = paths.iter().map(|(n, p)| (n.clone(), p.as_path())).collect();
+    let archive = crate::ssh::tar(&files)?;
+    let mut script = String::from(
+        "d=/tmp/bt-restore; rm -rf $d; mkdir -p $d && cd $d && tar xf - || exit 1\n\
+         status=0\n",
+    );
+    if !packages.is_empty() {
+        script.push_str("dpkg -i *.deb || status=1\n");
+    }
+    for p in new_prefs {
+        script.push_str(&format!("chown mobile:mobile {}\n", crate::ssh::quote(p)));
+    }
+    script.push_str("cd / && rm -rf $d\n");
+    if !packages.is_empty() {
+        // Apps among the packages show up on the home screen.
+        script.push_str("su mobile -c uicache 2>/dev/null\n");
+    }
+    if respring {
+        script.push_str("killall -9 backboardd SpringBoard 2>/dev/null\n");
+    }
+    script.push_str("exit $status\n");
+    writeln!(out, "Connecting over SSH...").map_err(fail)?;
+    let code = crate::ssh::run(device, &script, Some(archive))?;
+    if code != 0 {
+        return Err(
+            "dpkg couldn't install every package (see its messages above); \
+             preferences and sources were put back"
+                .into(),
+        );
+    }
+    writeln!(
+        out,
+        "Done.{}",
+        if respring { " The device resprings." } else { " Respring the device for the changes to load." }
+    )
+    .map_err(fail)?;
+    Ok(())
+}
+
+/// `setup`: afc2 and AppSync Unified installed over SSH.
+fn setup(device: &Device, from: &[PathBuf], yes: bool, out: &mut impl Write) -> Result<(), String> {
+    let mut debs: Vec<(String, PathBuf)> = Vec::new();
+    for path in from {
+        if path.is_dir() {
+            let manifest: Dictionary = plist::from_file(path.join(MANIFEST))
+                .map_err(|e| format!("{}: not a jailbreak backup ({e})", path.display()))?;
+            for v in manifest.get("Packages").and_then(Value::as_array).into_iter().flatten() {
+                let Some(d) = v.as_dictionary() else { continue };
+                let get = |k: &str| d.get(k).and_then(Value::as_string).unwrap_or("");
+                if let Some((id, _)) = SETUP_PACKAGES.iter().find(|(id, _)| *id == get("ID")) {
+                    if !debs.iter().any(|(have, _)| have == id) {
+                        debs.push((id.to_string(), path.join("packages").join(get("File"))));
+                    }
+                }
+            }
+        } else {
+            // Named id_version_arch.deb, as package managers save them.
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with(".deb") || !path.is_file() {
+                return Err(format!("{}: not a .deb file or backup folder", path.display()));
+            }
+            let id = name.split('_').next().unwrap_or(name).trim_end_matches(".deb").to_owned();
+            debs.retain(|(have, _)| *have != id);
+            debs.push((id, path.clone()));
+        }
+    }
+    let missing: Vec<&str> = SETUP_PACKAGES
+        .iter()
+        .filter(|(id, _)| !debs.iter().any(|(have, _)| have == id))
+        .map(|(_, name)| *name)
+        .collect();
+    if debs.is_empty() {
+        return Err("no afc2 or AppSync Unified package there (a jailbreak backup made with \
+                    `--packages all`, or their .deb files)"
+            .into());
+    }
+    if !crate::ssh::available(device) {
+        return Err("the device doesn't answer on its SSH port (install OpenSSH on it from Cydia)".into());
+    }
+    for (id, path) in &debs {
+        writeln!(out, "Install {id} from {}", path.display()).map_err(fail)?;
+    }
+    if !missing.is_empty() {
+        writeln!(out, "Not found, not installed: {}", missing.join(", ")).map_err(fail)?;
+    }
+    writeln!(
+        out,
+        "Over SSH as root; the device isn't restarted, only lockdownd and installd."
+    )
+    .map_err(fail)?;
+    if !yes && !crate::device::confirm("Go ahead?")? {
+        writeln!(out, "Nothing changed.").map_err(fail)?;
+        return Ok(());
+    }
+    let files: Vec<(String, &Path)> = debs
+        .iter()
+        .enumerate()
+        .map(|(i, (_, p))| (format!("{}.deb", i + 1), p.as_path()))
+        .collect();
+    let archive = crate::ssh::tar(&files)?;
+    // lockdownd reads its list of services (afc2's included) when it
+    // starts, installd loads AppSync when it starts; launchd starts both
+    // again once stopped.
+    let script = "d=/tmp/bt-setup; rm -rf $d; mkdir -p $d && cd $d && tar xf - || exit 1\n\
+                  dpkg -i *.deb; status=$?\n\
+                  cd / && rm -rf $d\n\
+                  launchctl stop com.apple.mobile.installd\n\
+                  launchctl stop com.apple.mobile.lockdown\n\
+                  exit $status\n";
+    writeln!(out, "Connecting over SSH...").map_err(fail)?;
+    let code = crate::ssh::run(device, script, Some(archive))?;
+    if code != 0 {
+        return Err("dpkg couldn't install the packages (see its messages above)".into());
+    }
+    // lockdownd takes a moment to come back.
+    let start = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        if root_fs(device).is_ok() {
+            writeln!(out, "Done: afc2 works.").map_err(fail)?;
+            return Ok(());
+        }
+        if start.elapsed() > std::time::Duration::from_secs(40) {
+            writeln!(
+                out,
+                "Installed, but afc2 doesn't answer yet; respring the device (or unplug and replug it)."
+            )
+            .map_err(fail)?;
+            return Ok(());
+        }
+    }
 }
 
 /// A device path from the backup, moved under this device's jailbreak root
