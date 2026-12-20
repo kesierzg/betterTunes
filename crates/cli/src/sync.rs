@@ -32,8 +32,9 @@ enum SyncCommand {
     List,
     /// Choose what goes on the device. With no options, asks interactively.
     Select(SelectArgs),
-    /// Videos to sync straight from files and folders, without adding them
-    /// to iTunes.
+    /// Videos and songs to sync straight from files and folders, without
+    /// adding them to iTunes (`bt sync music ...` is the same list).
+    #[command(alias = "music", alias = "files")]
     Videos {
         #[command(subcommand)]
         action: VideosCommand,
@@ -81,8 +82,9 @@ enum SyncCommand {
 
 #[derive(Subcommand)]
 enum VideosCommand {
-    /// Add video files or folders (searched with their subfolders). What
-    /// each video is comes from its tags and name ("Show.S01E08.Title.mp4"
+    /// Add video or song files, or folders (searched with their
+    /// subfolders). Songs are described by their tags. What each video is
+    /// comes from its tags and name ("Show.S01E08.Title.mp4"
     /// is a TV episode); `--as` says it for everything under the paths.
     Add {
         paths: Vec<PathBuf>,
@@ -254,7 +256,7 @@ pub(crate) fn describe_others(profile: &Profile) -> &'static str {
     }
 }
 
-fn save(profile: &Profile) -> io::Result<()> {
+pub(crate) fn save(profile: &Profile) -> io::Result<()> {
     profile.save().map_err(io::Error::other)
 }
 
@@ -1056,8 +1058,8 @@ fn videos(
         VideosCommand::Add { paths: new, kind } => {
             for p in new {
                 let p = std::path::absolute(p)?;
-                if !p.is_dir() && !bettertunes_core::videos::is_video(&p) {
-                    eprintln!("bt: {} isn't a folder or a video file", p.display());
+                if !p.is_dir() && !bettertunes_core::videos::is_video(&p) && !bettertunes_core::videos::is_audio(&p) {
+                    eprintln!("bt: {} isn't a folder, a video or a song", p.display());
                     return Ok(ExitCode::FAILURE);
                 }
                 match kind {

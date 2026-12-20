@@ -1,5 +1,6 @@
-//! Videos synced straight from files and folders, without adding them to
-//! the iTunes library first.
+//! Videos (and songs) synced straight from files and folders, without
+//! adding them to the iTunes library first: home videos and TV rips, or
+//! songs that were only on an old phone (`bt restore` adds those).
 //!
 //! They become tracks like the library's, with IDs in a range of their own
 //! (top 16 bits `B7B7`), made from the file's path so a video keeps its ID,
@@ -27,6 +28,14 @@ pub const EXTENSIONS: [&str; 14] = [
     "ogv",
 ];
 
+pub const AUDIO_EXTENSIONS: [&str; 9] = ["m4a", "m4b", "mp3", "aac", "aif", "aiff", "wav", "flac", "caf"];
+
+pub fn is_audio(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
 /// Whether a track ID belongs to a video from outside the library.
 pub fn is_extra(id: u64) -> bool {
     id >> 48 == EXTRA_ID_TAG >> 48
@@ -36,6 +45,8 @@ pub fn is_extra(id: u64) -> bool {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Probe {
     duration_ms: u32,
+    #[serde(default)]
+    bit_rate: u32,
     #[serde(default)]
     tags: BTreeMap<String, String>,
 }
@@ -89,7 +100,7 @@ fn collect(path: &Path, out: &mut Vec<PathBuf>) {
                 collect(&e.path(), out);
             }
         }
-    } else if is_video(path) {
+    } else if is_video(path) || is_audio(path) {
         out.push(path.to_path_buf());
     }
 }
@@ -118,14 +129,20 @@ fn track(
         cache.lock().unwrap().insert(key, p.clone());
         Some(p)
     });
+    let audio = is_audio(path);
     let mut t = Track {
         persistent_id: id_for(path),
-        kind: Some("Video file".into()),
+        kind: Some(if audio { "Audio file" } else { "Video file" }.into()),
         size: Some(meta.len()),
         duration_ms: probe.as_ref().map(|p| p.duration_ms).filter(|&d| d > 0),
+        bit_rate: probe.as_ref().map(|p| p.bit_rate).filter(|&b| b > 0),
         location: Some(path.to_path_buf()),
         ..Track::default()
     };
+    if audio {
+        describe_song(&mut t, path, probe.map(|p| p.tags).unwrap_or_default());
+        return Some(t);
+    }
     describe(
         &mut t,
         path,
@@ -133,6 +150,38 @@ fn track(
         probe.map(|p| p.tags).unwrap_or_default(),
     );
     Some(t)
+}
+
+/// A song's titles and numbers, from its tags (else its file name).
+fn describe_song(t: &mut Track, path: &Path, tags: BTreeMap<String, String>) {
+    let tag = |k: &str| {
+        tags.get(k)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    // "3/12": number and count.
+    let pair = |k: &str| {
+        let v = tag(k)?;
+        let mut it = v.split('/');
+        let n = it.next()?.trim().parse::<u16>().ok();
+        let of = it.next().and_then(|c| c.trim().parse::<u16>().ok());
+        Some((n, of))
+    };
+    t.title = tag("title").or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()));
+    t.artist = tag("artist");
+    t.album = tag("album");
+    t.album_artist = tag("album_artist");
+    t.genre = tag("genre");
+    t.composer = tag("composer");
+    t.year = tag("date").and_then(|d| d.get(..4)?.parse().ok());
+    if let Some((n, of)) = pair("track") {
+        t.track_number = n;
+        t.track_count = of;
+    }
+    if let Some((n, of)) = pair("disc") {
+        t.disc_number = n;
+        t.disc_count = of;
+    }
 }
 
 /// Fills in what the video is and its titles.
@@ -362,7 +411,7 @@ fn probe(path: &Path) -> Option<Probe> {
             "-v",
             "error",
             "-show_entries",
-            "format=duration:format_tags",
+            "format=duration,bit_rate:format_tags",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -386,6 +435,8 @@ fn parse_probe(text: &str) -> Probe {
                 .trim()
                 .parse::<f64>()
                 .map_or(0, |s| (s * 1000.0) as u32);
+        } else if key == "bit_rate" {
+            p.bit_rate = value.trim().parse::<u32>().map_or(0, |b| b / 1000);
         } else if let Some(tag) = key.strip_prefix("TAG:") {
             p.tags.insert(tag.to_ascii_lowercase(), value.to_owned());
         }
@@ -484,6 +535,21 @@ mod tests {
         assert_eq!(t.video_kind, Some(VideoKind::MusicVideo));
         // "2012" alone is a title, not a year.
         assert_eq!(described("/m/2012.mp4", &[]).title.as_deref(), Some("2012"));
+    }
+
+    #[test]
+    fn songs_from_their_tags() {
+        let mut t = Track::default();
+        let tags = [("title", "Song"), ("artist", "Someone"), ("album", "Record"), ("track", "3/12"), ("disc", "1/2"), ("date", "2004-05-01")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        describe_song(&mut t, Path::new("/x/Someone - Song.m4a"), tags);
+        assert_eq!(t.title.as_deref(), Some("Song"));
+        assert_eq!((t.track_number, t.track_count, t.disc_number), (Some(3), Some(12), Some(1)));
+        assert_eq!(t.year, Some(2004));
+        assert_eq!(t.video_kind, None);
+        assert!(is_audio(Path::new("a.MP3")) && !is_audio(Path::new("a.mp4")));
     }
 
     #[test]

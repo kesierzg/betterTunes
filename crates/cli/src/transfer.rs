@@ -24,7 +24,7 @@ pub struct RestoreArgs {
     /// A folder made by `bt backup` (or `bt transfer`).
     dir: PathBuf,
     /// What to put back (asked when left out): jailbreak, apps, app-data,
-    /// photos, memos, contacts, calendars, bookmarks, settings, layout.
+    /// photos, memos, music, contacts, calendars, bookmarks, settings, layout.
     #[arg(value_name = "PART")]
     parts: Vec<String>,
     /// UDID (or its start) of the device; needed only when several are
@@ -48,7 +48,7 @@ pub struct TransferArgs {
     #[arg(long)]
     to: String,
     /// What to move (asked when left out): jailbreak, apps, app-data,
-    /// photos, memos, contacts, calendars, bookmarks, settings, layout.
+    /// photos, memos, music, contacts, calendars, bookmarks, settings, layout.
     #[arg(value_name = "PART")]
     parts: Vec<String>,
     /// Folder for the copy taken on the way (default: betterTunes'
@@ -70,6 +70,7 @@ const ORDER: &[(&str, &str)] = &[
     ("app-data", "apps"),
     ("photos", "photos"),
     ("memos", "memos"),
+    ("music", "music"),
     ("contacts", "contacts.vcf"),
     ("calendars", "calendars.ics"),
     ("bookmarks", "bookmarks.html"),
@@ -242,6 +243,7 @@ fn restore(
             "apps" | "app-data" => restore_apps(device, &dir.join("apps"), apps, part == "apps", source, out),
             "photos" => crate::media::import_photos(device, &[dir.join("photos")], true, out),
             "memos" => restore_memos(device, &dir.join("memos"), out),
+            "music" => restore_music(device, &dir.join("music"), out),
             "contacts" => crate::pim::add_contacts(device, &[dir.join("contacts.vcf")], true, out),
             "calendars" => crate::pim::add_events(device, &[dir.join("calendars.ics")], None, true, out),
             "bookmarks" => crate::pim::add_bookmarks(device, &[dir.join("bookmarks.html")], "Imported", true, out),
@@ -322,6 +324,30 @@ fn restore_apps(
         return Err(format!("{problems} apps or data folders didn't go in"));
     }
     Ok(())
+}
+
+/// Songs that were only on the old phone: their folder added to this
+/// device's sync, so they go on with the next `bt sync run` (as songs from
+/// files, beside the library's).
+fn restore_music(device: &Device, dir: &Path, out: &mut impl Write) -> Result<(), String> {
+    let songs = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| e.ok())
+        .filter(|e| bettertunes_core::videos::is_audio(&e.path()))
+        .count();
+    let dir = std::path::absolute(dir).map_err(fail)?;
+    let mut profile = crate::sync::resolve(Some(&device.udid), false)
+        .ok_or("couldn't set up syncing for this device")?;
+    if !profile.selection.videos.contains(&dir) {
+        profile.selection.videos.push(dir.clone());
+    }
+    crate::sync::save(&profile).map_err(fail)?;
+    writeln!(
+        out,
+        "{songs} songs added to this device's sync from {}: they go on with `bt sync run`.",
+        dir.display()
+    )
+    .map_err(fail)
 }
 
 fn restore_memos(device: &Device, dir: &Path, out: &mut impl Write) -> Result<(), String> {
