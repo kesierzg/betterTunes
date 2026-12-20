@@ -11,6 +11,7 @@ mod apps;
 mod backupall;
 mod books;
 mod classic;
+mod decrypt;
 mod device;
 mod deviceinfo;
 mod devicemusic;

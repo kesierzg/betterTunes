@@ -155,6 +155,7 @@ bt apps layout save FILE | load FILE | copy --from UDID   # home screen pages, d
 # Backups
 bt backup [PART ...]               # full, apps, app-data, photos, memos, music, jailbreak
                                    # (or sources, packages, prefs); asks when none given
+bt apps decrypt A.ipa B.ipa [--out DIR]   # App Store apps, for a device with another Apple ID
 bt device full-backup [--into DIR] [--full]
 bt device full-restore [--from DIR] [--source UDID]   # asks about a backup first
 bt jailbreak list [--all]
@@ -486,6 +487,16 @@ start, the layout file is written over SSH and SpringBoard restarted.
 
 `bt pull` writes an AppleScript for iTunes. It runs the script where iTunes is
 installed (after asking), or saves it for the Mac that has iTunes. The
+App Store apps are encrypted for the Apple ID that bought them. Copied to
+another device (with AppSync), they quit as soon as they open, because
+that device has no key for them. `bt apps decrypt` makes IPA backups of them
+open anywhere. Where only some slices are encrypted (often armv7s beside a
+plain armv7, which newer phones pick), the encrypted ones are dropped,
+with no device needed. Otherwise it needs the jailbroken device where the
+app still opens, with SSH: a small helper copied there starts the app
+paused and reads its code back already decrypted. The new IPA is signed
+with `ldid` when it's installed here. Only 32-bit apps are handled.
+
 script sets values rather than adding to them, and betterTunes remembers what
 it already read, so running it twice is harmless.
 

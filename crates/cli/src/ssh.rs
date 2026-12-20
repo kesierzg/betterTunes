@@ -57,6 +57,11 @@ pub fn output(device: &Device, script: &str) -> Result<(i32, Vec<u8>), String> {
     session(device, script, Some(Vec::new()), true)
 }
 
+/// Runs `script` like [`output`], with `input` on its standard input.
+pub fn output_with(device: &Device, script: &str, input: Vec<u8>) -> Result<(i32, Vec<u8>), String> {
+    session(device, script, Some(input), true)
+}
+
 fn session(
     device: &Device,
     script: &str,

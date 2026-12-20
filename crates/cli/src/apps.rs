@@ -5,8 +5,8 @@
 //!   later firmware only hands out the app bundle through a jailbreak's
 //!   afc2, which betterTunes zips into an IPA. App Store apps stay
 //!   encrypted: they install anywhere with AppSync, but only launch where
-//!   the Apple ID that bought them is signed in. Decrypting them (Clutch,
-//!   bfdecrypt) runs on the device itself and isn't done here.
+//!   the Apple ID that bought them is signed in, unless `bt apps decrypt`
+//!   decrypts them on a device where they do (decrypt.rs).
 //! - Data backups copy the app's container (Documents, Library; not caches
 //!   or tmp), through house arrest, or afc2 where the device won't vend it
 //!   (iOS 8.3 and later, apps that don't share files).
@@ -67,6 +67,15 @@ enum AppsCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Decrypt App Store apps (IPA files from `backup`) so they launch on
+    /// a device whose Apple ID didn't buy them. Run it against a
+    /// jailbroken device with SSH where the apps are installed and open;
+    /// it writes "NAME (decrypted).ipa" beside each, or into --out.
+    Decrypt {
+        ipas: Vec<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// The home screen layout (pages, dock, folders): save it, arrange the
     /// device from a saved one, or copy another connected device's.
     Layout {
@@ -102,6 +111,10 @@ fn fail(e: impl std::fmt::Display) -> String {
 }
 
 pub fn run(args: AppsArgs, out: &mut impl Write) -> io::Result<ExitCode> {
+    // Decrypting connects to a device only when an app needs one.
+    if let AppsCommand::Decrypt { ipas, out: dir } = &args.command {
+        return Ok(finish(crate::decrypt::decrypt(args.device.as_deref(), ipas, dir.as_deref(), out)));
+    }
     let Some(device) = crate::device::pick(args.device.as_deref()) else {
         return Ok(ExitCode::FAILURE);
     };
@@ -116,13 +129,18 @@ pub fn run(args: AppsArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             no_data,
         } => backup(&device, &dir, &apps, !data_only, !no_data, out),
         AppsCommand::RestoreData { app, dir, yes } => restore_data(&device, &app, &dir, yes, out),
+        AppsCommand::Decrypt { .. } => unreachable!(),
         AppsCommand::Layout { command } => layout(&device, command, out),
     };
+    Ok(finish(result))
+}
+
+fn finish(result: Result<(), String>) -> ExitCode {
     match result {
-        Ok(()) => Ok(ExitCode::SUCCESS),
+        Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("bt: {e}");
-            Ok(ExitCode::FAILURE)
+            ExitCode::FAILURE
         }
     }
 }
