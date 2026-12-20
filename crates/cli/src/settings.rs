@@ -75,7 +75,8 @@ const GROUPS: &[Group] = &[
     Group {
         name: "sounds",
         what: "sounds and vibration",
-        prefs: &["com.apple.preferences.sounds.plist"],
+        // iOS 6 names it with a hyphen.
+        prefs: &["com.apple.preferences-sounds.plist", "com.apple.preferences.sounds.plist"],
         folders: &[],
     },
     Group {
