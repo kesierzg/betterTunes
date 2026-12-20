@@ -764,7 +764,27 @@ pub fn preview(
     let mut afc = Afc::new(device.start_service(afc::SERVICE).map_err(fail)?);
     let phone = phone_library(&mut afc)?;
     let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, false);
-    let mut lines = describe(&changes(&plan, &phone, lib, profile.remove_others));
+    let c = changes(&plan, &phone, lib, profile.remove_others);
+    let mut lines = describe(&c);
+    // Name the songs a sync would remove, and why a song still in the
+    // library isn't chosen (its file is missing, say).
+    if let Some(at) = lines.iter().position(|l| l.starts_with("Remove ") && l.ends_with("aren't chosen")) {
+        let mut names: Vec<String> = Vec::new();
+        for &id in c.removals.iter().take(20) {
+            let name = match lib.track(id) {
+                Some(t) => match plan.skipped.iter().find(|(s, _)| s.persistent_id == id) {
+                    Some((_, skip)) => format!("    - {}  ({})", track_name(t), skip.describe()),
+                    None => format!("    - {}", track_name(t)),
+                },
+                None => format!("    - {id:016X}"),
+            };
+            names.push(name);
+        }
+        if c.removals.len() > 20 {
+            names.push(format!("    ... and {} more", c.removals.len() - 20));
+        }
+        lines.splice(at + 1..at + 1, names);
+    }
     let played = phone.stats.values().filter(|s| s.plays_recent > 0).count();
     if played > 0 {
         lines.push(format!(
