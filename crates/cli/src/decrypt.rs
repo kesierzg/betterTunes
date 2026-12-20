@@ -277,7 +277,7 @@ fn sign(ldid: &Path, id: &str, original: &[u8], decrypted: Vec<u8>) -> Result<Ve
     result
 }
 
-fn which(name: &str) -> Option<PathBuf> {
+pub(crate) fn which(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")?
         .to_str()?
         .split(':')

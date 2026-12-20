@@ -154,7 +154,8 @@ bt apps layout save FILE | load FILE | copy --from UDID   # home screen pages, d
 
 # Backups
 bt backup [PART ...]               # full, apps, app-data, photos, memos, music, jailbreak,
-                                   # settings, layout, contacts, calendars, bookmarks
+                                   # settings, layout, contacts, calendars, bookmarks,
+                                   # messages, calls, notes, passwords
 bt restore DIR [PART ...]          # put a `bt backup` folder on a device, parts chosen
 bt transfer --from OLD --to NEW [PART ...]   # move to a new phone, apps decrypted on the way
                                    # (or sources, packages, prefs); asks when none given
@@ -450,10 +451,19 @@ the new one in an order where each has what it needs:
 2. **apps** and their data. App Store apps are decrypted on the old phone
    on the way (see `bt apps decrypt`), so they open with another Apple ID.
 3. **photos**, **memos**, **contacts**, **calendars** and **bookmarks**,
-   added to what the new phone has.
-4. **settings**: iOS settings (`bt jailbreak settings`), the new phone's
-   own saved first.
-5. **layout**: the home screen, last, once the apps are there.
+   added to what the new phone has; **music** that was only on the old
+   phone joins the new one's sync (`bt sync run` puts it on).
+4. **messages** (with attachments), **calls** (call history) and
+   **notes**: these replace the new phone's, which are saved first.
+5. **passwords**: Wi-Fi, Mail and accounts, apps' logins, from the
+   keychain. A helper asks the keychain service on each phone (its file is
+   encrypted to the phone), signed with `ldid` for just the groups needed.
+   Items meant for one device only stay. The copy is unencrypted, so
+   `bt transfer` deletes it at the end; `bt backup passwords` keeps it,
+   readable only by you.
+6. **settings**: iOS settings and known Wi-Fi networks (`bt jailbreak
+   settings`), the new phone's own saved first.
+7. **layout**: the home screen, last, once the apps are there.
 
 `bt restore DIR` is the second half alone, for a folder made earlier with
 `bt backup` (the old phone needn't be there then, but App Store apps that

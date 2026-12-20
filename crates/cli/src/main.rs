@@ -20,6 +20,7 @@ mod fullbackup;
 mod iphone3;
 mod itlp;
 mod jailbreak;
+mod keychain;
 mod media;
 mod navidrome;
 mod phone;

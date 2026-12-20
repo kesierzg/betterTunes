@@ -25,7 +25,7 @@ pub struct RestoreArgs {
     dir: PathBuf,
     /// What to put back (asked when left out): jailbreak, apps, app-data,
     /// photos, memos, music, contacts, calendars, bookmarks, messages,
-    /// calls, notes, settings, layout.
+    /// calls, notes, passwords, settings, layout.
     #[arg(value_name = "PART")]
     parts: Vec<String>,
     /// UDID (or its start) of the device; needed only when several are
@@ -50,7 +50,7 @@ pub struct TransferArgs {
     to: String,
     /// What to move (asked when left out): jailbreak, apps, app-data,
     /// photos, memos, music, contacts, calendars, bookmarks, messages,
-    /// calls, notes, settings, layout.
+    /// calls, notes, passwords, settings, layout.
     #[arg(value_name = "PART")]
     parts: Vec<String>,
     /// Folder for the copy taken on the way (default: betterTunes'
@@ -79,6 +79,7 @@ const ORDER: &[(&str, &str)] = &[
     ("messages", "messages"),
     ("calls", "calls"),
     ("notes", "notes"),
+    ("passwords", crate::keychain::FILE),
     ("settings", "settings"),
     ("layout", "layout.plist"),
 ];
@@ -130,6 +131,7 @@ fn choose(named: &[String], dir: Option<&Path>, yes: bool, verb: &str) -> Result
                 "calendar" | "events" => "calendars".to_owned(),
                 "sms" | "imessage" | "imessages" => "messages".to_owned(),
                 "call-history" | "phone" => "calls".to_owned(),
+                "keychain" | "wifi-passwords" => "passwords".to_owned(),
                 _ => p,
             };
             if !ORDER.iter().any(|(o, _)| *o == p) {
@@ -194,7 +196,14 @@ pub fn transfer_cmd(args: TransferArgs, library: Option<PathBuf>, out: &mut impl
         }
         let parts: Vec<String> = parts.into_iter().filter(|p| !failed.contains(p)).collect();
         writeln!(out, "\nPutting it on the new device").map_err(fail)?;
-        restore(&to, &base, &parts, &[], Some(&from.udid), args.yes, out)?;
+        let done = restore(&to, &base, &parts, &[], Some(&from.udid), args.yes, out);
+        // Passwords are kept unencrypted only as long as they're needed.
+        let passwords = base.join(crate::keychain::FILE);
+        if done.is_ok() && passwords.exists() {
+            let _ = std::fs::remove_file(&passwords);
+            writeln!(out, "Deleted the copy of the passwords.").map_err(fail)?;
+        }
+        done?;
         writeln!(out, "The copy stays in {} (delete it when you're happy).", base.display()).map_err(fail)
     })();
     Ok(finish(result))
@@ -257,6 +266,7 @@ fn restore(
             "messages" | "calls" | "notes" => {
                 crate::settings::load(device, &dir.join(part), &[part.clone()], true, out)
             }
+            "passwords" => crate::keychain::load(device, dir, out),
             "settings" => crate::settings::load(device, &dir.join("settings"), &[], true, out),
             "layout" => crate::apps::load_layout(device, &dir.join("layout.plist"), true, out),
             _ => unreachable!("checked in choose"),

@@ -19,6 +19,7 @@ pub struct BackupArgs {
     ///             sources / packages / prefs
     ///   settings  iOS settings (jailbreak: afc2)  layout    home screen
     ///   contacts  calendars  bookmarks  messages  calls  notes
+    ///   passwords (Wi-Fi, Mail, apps; saved unencrypted)
     #[arg(value_name = "PART", verbatim_doc_comment)]
     parts: Vec<String>,
     /// UDID (or its start) of the device; needed only when several are
@@ -62,7 +63,7 @@ impl BackupArgs {
     }
 }
 
-pub(crate) const PARTS: [(&str, &str); 15] = [
+pub(crate) const PARTS: [(&str, &str); 16] = [
     (
         "full",
         "Full backup (iTunes format: settings, app data, messages...)",
@@ -84,6 +85,10 @@ pub(crate) const PARTS: [(&str, &str); 15] = [
     ("messages", "Messages and attachments (afc2)"),
     ("calls", "Call history (afc2)"),
     ("notes", "Notes (afc2)"),
+    (
+        "passwords",
+        "Passwords: Wi-Fi, Mail, apps' logins (SSH; saved unencrypted)",
+    ),
     ("contacts", "Contacts"),
     ("calendars", "Calendars"),
     ("bookmarks", "Safari bookmarks"),
@@ -211,6 +216,7 @@ pub(crate) fn back_up(
             "messages" | "calls" | "notes" => {
                 crate::settings::save_to(device, &base.join(part), &[part.clone()], out)
             }
+            "passwords" => crate::keychain::save(device, base, out),
             "layout" => crate::apps::save_layout(device, &base.join("layout.plist"), out),
             "contacts" => crate::pim::export_contacts(device, &base.join("contacts.vcf"))
                 .map(|n| { let _ = writeln!(out, "Saved {n} contacts."); }),
@@ -259,7 +265,7 @@ fn label(part: &str) -> &str {
 
 /// The parts named (checked, in a fixed order), or asked for.
 fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
-    const ORDER: [&str; 18] = [
+    const ORDER: [&str; 19] = [
         "full",
         "apps",
         "app-data",
@@ -278,6 +284,7 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
         "messages",
         "calls",
         "notes",
+        "passwords",
     ];
     if !args.parts.is_empty() {
         let mut named: Vec<String> = Vec::new();
@@ -296,6 +303,7 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
                     "safari" => "bookmarks".to_owned(),
                     "sms" | "imessage" | "imessages" => "messages".to_owned(),
                     "call-history" | "phone" => "calls".to_owned(),
+                    "keychain" | "wifi-passwords" => "passwords".to_owned(),
                     other => other.to_owned(),
                 };
                 if !ORDER.contains(&p.as_str()) {
@@ -325,7 +333,7 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
     let labels: Vec<&str> = PARTS.iter().map(|(_, l)| *l).collect();
     let defaults = [
         false, true, true, true, true, false, false, false, true, true, true, true, true, true,
-        true,
+        true, false,
     ];
     let picked = dialoguer::MultiSelect::with_theme(&dialoguer::theme::ColorfulTheme::default())
         .with_prompt("What to back up (space toggles, enter confirms)")
