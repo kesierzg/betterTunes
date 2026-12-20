@@ -349,7 +349,7 @@ fn restore_data_over_ssh(
 fn layout(device: &Device, command: LayoutCommand, out: &mut impl Write) -> Result<(), String> {
     let (pages, yes, source) = match command {
         LayoutCommand::Save { file } => {
-            let pages = springboard::icon_state(device).map_err(fail)?;
+            let pages = read_layout(device)?;
             plist::to_file_xml(&file, &Value::Array(pages.clone())).map_err(fail)?;
             writeln!(
                 out,
@@ -373,11 +373,11 @@ fn layout(device: &Device, command: LayoutCommand, out: &mut impl Write) -> Resu
                 .into_iter()
                 .find(|d| d.udid.starts_with(&from) && d.udid != device.udid)
                 .ok_or_else(|| format!("no other device {from} connected"))?;
-            let pages = springboard::icon_state(&other).map_err(fail)?;
+            let pages = read_layout(&other)?;
             (pages, yes, format!("device {}", other.udid))
         }
     };
-    let current = springboard::icon_state(device).map_err(fail)?;
+    let current = read_layout(device)?;
     let have: HashSet<String> = springboard::apps_in(&current).into_iter().collect();
     let wanted = springboard::apps_in(&pages);
     let arranged = only_apps(&pages, &have);
@@ -413,6 +413,61 @@ fn layout(device: &Device, command: LayoutCommand, out: &mut impl Write) -> Resu
     }
     writeln!(out, "Done. The layout it had is saved in {}.", saved.display()).map_err(fail)?;
     Ok(())
+}
+
+/// The layout through SpringBoard's service, or from its layout file over
+/// SSH when the service doesn't start.
+fn read_layout(device: &Device) -> Result<Vec<Value>, String> {
+    match springboard::icon_state(device) {
+        Err(e) if service_failed(&e.to_string()) && crate::ssh::available(device) => {
+            let (code, data) =
+                crate::ssh::output(device, "cat /var/mobile/Library/SpringBoard/IconState.plist")?;
+            if code != 0 {
+                return Err(format!("couldn't read the layout file ({code})"));
+            }
+            let file = Value::from_reader(std::io::Cursor::new(data)).map_err(fail)?;
+            Ok(pages_from_file(&file))
+        }
+        other => other.map_err(fail),
+    }
+}
+
+/// SpringBoard's layout file as the service's pages: apps as dictionaries
+/// with their bundle ID, folders kept.
+fn pages_from_file(file: &Value) -> Vec<Value> {
+    fn items(list: &[Value]) -> Vec<Value> {
+        list.iter()
+            .filter_map(|item| match item {
+                Value::String(id) => {
+                    let mut d = plist::Dictionary::new();
+                    d.insert("displayIdentifier".into(), id.as_str().into());
+                    d.insert("bundleIdentifier".into(), id.as_str().into());
+                    Some(Value::Dictionary(d))
+                }
+                Value::Dictionary(f) => {
+                    let mut f = f.clone();
+                    if let Some(Value::Array(lists)) = f.get("iconLists").cloned() {
+                        let lists = lists
+                            .iter()
+                            .map(|l| Value::Array(items(l.as_array().map(Vec::as_slice).unwrap_or_default())))
+                            .collect();
+                        f.insert("iconLists".into(), Value::Array(lists));
+                    }
+                    Some(Value::Dictionary(f))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    let Some(d) = file.as_dictionary() else {
+        return Vec::new();
+    };
+    let list = |v: Option<&Value>| Value::Array(items(v.and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()));
+    let mut pages = vec![list(d.get("buttonBar"))];
+    if let Some(Value::Array(lists)) = d.get("iconLists") {
+        pages.extend(lists.iter().map(|l| list(Some(l))));
+    }
+    pages
 }
 
 /// SpringBoard's own layout file (iOS 4 to 6): the dock as `buttonBar`,
@@ -914,6 +969,8 @@ mod tests {
             Value::Array(vec![app("b"), Value::Dictionary(folder)]),
         ];
         let f = icon_state_file(&pages);
+        // And back.
+        assert_eq!(springboard::apps_in(&pages_from_file(&f)), ["a", "b", "c"]);
         let d = f.as_dictionary().unwrap();
         assert_eq!(d["buttonBar"], Value::Array(vec!["a".into()]));
         let page = d["iconLists"].as_array().unwrap()[0].as_array().unwrap();
