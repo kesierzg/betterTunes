@@ -38,11 +38,24 @@ kern_return_t mach_vm_region(vm_map_t, uint64_t *, uint64_t *, vm_region_flavor_
 kern_return_t mach_vm_read_overwrite(vm_map_t, uint64_t, uint64_t, uint64_t, uint64_t *);
 
 static pid_t child = 0;
+static task_t child_task = MACH_PORT_NULL;
+
+/* A task started suspended doesn't act on SIGKILL until it's resumed:
+ * without task_resume it never exits and waitpid waits forever. The kill
+ * is already pending, so none of the app's code runs. */
+static void end_child(void) {
+    if (child <= 0)
+        return;
+    kill(child, SIGKILL);
+    if (child_task != MACH_PORT_NULL)
+        task_resume(child_task);
+    waitpid(child, NULL, 0);
+    child = 0;
+}
 
 static void die(const char *what) {
     fprintf(stderr, "bt-decrypt: %s\n", what);
-    if (child > 0)
-        kill(child, SIGKILL);
+    end_child();
     exit(1);
 }
 
@@ -98,6 +111,7 @@ int main(int argc, char **argv) {
     task_t task;
     if (task_for_pid(mach_task_self(), child, &task) != KERN_SUCCESS)
         die("task_for_pid refused (not root, or not signed with its entitlements)");
+    child_task = task;
 
     /* The main executable: the first MH_EXECUTE header in its memory. */
     uint64_t addr = 0, size = 0, base = 0;
@@ -164,8 +178,7 @@ int main(int argc, char **argv) {
     } else {
         fprintf(stderr, "bt-decrypt: not encrypted\n");
     }
-    kill(child, SIGKILL);
-    waitpid(child, NULL, 0);
+    end_child();
 
     for (uint64_t done = 0; done < slice_size;) {
         ssize_t n = write(1, mach + done, slice_size - done);
