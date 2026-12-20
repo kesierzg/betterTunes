@@ -16,7 +16,7 @@ use bettertunes_device::Device;
 use clap::{Args, Subcommand};
 use std::collections::HashSet;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Args)]
@@ -178,15 +178,40 @@ pub fn contacts_cmd(args: ContactsArgs, out: &mut impl Write) -> io::Result<Exit
             writeln!(out, "{} contacts", list.len()).map_err(fail)
         }
         ContactsCommand::Export { file } => {
-            let list = contacts::from_records(&read_all(&device, mobilesync::CONTACTS)?);
-            std::fs::write(&file, contacts::to_vcard(&list)).map_err(fail)?;
-            writeln!(out, "Saved {} contacts to {}.", list.len(), file.display()).map_err(fail)
+            let n = export_contacts(&device, &file)?;
+            writeln!(out, "Saved {n} contacts to {}.", file.display()).map_err(fail)
         }
         ContactsCommand::Add { files, yes } => add_contacts(&device, &files, yes, out),
     })())
 }
 
-fn add_contacts(
+/// The device's contacts into a vCard file; returns how many.
+pub(crate) fn export_contacts(device: &Device, file: &Path) -> Result<usize, String> {
+    let list = contacts::from_records(&read_all(device, mobilesync::CONTACTS)?);
+    std::fs::write(file, contacts::to_vcard(&list)).map_err(fail)?;
+    Ok(list.len())
+}
+
+/// The device's events (of one calendar, or all) into an .ics file;
+/// returns how many.
+pub(crate) fn export_events(device: &Device, file: &Path, calendar: Option<&str>) -> Result<usize, String> {
+    let mut events = calendars::from_records(&read_all(device, mobilesync::CALENDARS)?);
+    if let Some(c) = calendar {
+        events.retain(|e| e.calendar.as_deref() == Some(c));
+    }
+    let name = calendar.unwrap_or("Device calendars");
+    std::fs::write(file, calendars::to_ics(&events, name)).map_err(fail)?;
+    Ok(events.len())
+}
+
+/// Safari's bookmarks into a bookmarks HTML file; returns how many.
+pub(crate) fn export_bookmarks(device: &Device, file: &Path) -> Result<usize, String> {
+    let tree = bookmarks::from_records(&read_all(device, mobilesync::BOOKMARKS)?);
+    std::fs::write(file, bookmarks::to_html(&tree, "Bookmarks")).map_err(fail)?;
+    Ok(tree.iter().map(bookmarks::Node::count).sum())
+}
+
+pub(crate) fn add_contacts(
     device: &Device,
     files: &[PathBuf],
     yes: bool,
@@ -269,13 +294,8 @@ pub fn calendars_cmd(args: CalendarsArgs, out: &mut impl Write) -> io::Result<Ex
             writeln!(out, "{} events in all", events.len()).map_err(fail)
         }
         CalendarsCommand::Export { file, calendar } => {
-            let mut events = calendars::from_records(&read_all(&device, mobilesync::CALENDARS)?);
-            if let Some(c) = &calendar {
-                events.retain(|e| e.calendar.as_deref() == Some(c));
-            }
-            let name = calendar.as_deref().unwrap_or("Device calendars");
-            std::fs::write(&file, calendars::to_ics(&events, name)).map_err(fail)?;
-            writeln!(out, "Saved {} events to {}.", events.len(), file.display()).map_err(fail)
+            let n = export_events(&device, &file, calendar.as_deref())?;
+            writeln!(out, "Saved {n} events to {}.", file.display()).map_err(fail)
         }
         CalendarsCommand::Add {
             files,
@@ -293,7 +313,7 @@ fn event_key(e: &calendars::Event) -> (String, i64) {
     )
 }
 
-fn add_events(
+pub(crate) fn add_events(
     device: &Device,
     files: &[PathBuf],
     calendar: Option<String>,
@@ -394,16 +414,14 @@ pub fn bookmarks_cmd(args: BookmarksArgs, out: &mut impl Write) -> io::Result<Ex
             writeln!(out, "{count} bookmarks").map_err(fail)
         }
         BookmarksCommand::Export { file } => {
-            let tree = bookmarks::from_records(&read_all(&device, mobilesync::BOOKMARKS)?);
-            std::fs::write(&file, bookmarks::to_html(&tree, "Bookmarks")).map_err(fail)?;
-            let count: usize = tree.iter().map(bookmarks::Node::count).sum();
+            let count = export_bookmarks(&device, &file)?;
             writeln!(out, "Saved {count} bookmarks to {}.", file.display()).map_err(fail)
         }
         BookmarksCommand::Add { files, folder, yes } => add_bookmarks(&device, &files, &folder, yes, out),
     })())
 }
 
-fn add_bookmarks(
+pub(crate) fn add_bookmarks(
     device: &Device,
     files: &[PathBuf],
     folder: &str,

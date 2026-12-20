@@ -153,7 +153,10 @@ bt apps restore-data NAME DIR
 bt apps layout save FILE | load FILE | copy --from UDID   # home screen pages, dock, folders
 
 # Backups
-bt backup [PART ...]               # full, apps, app-data, photos, memos, music, jailbreak
+bt backup [PART ...]               # full, apps, app-data, photos, memos, music, jailbreak,
+                                   # settings, layout, contacts, calendars, bookmarks
+bt restore DIR [PART ...]          # put a `bt backup` folder on a device, parts chosen
+bt transfer --from OLD --to NEW [PART ...]   # move to a new phone, apps decrypted on the way
                                    # (or sources, packages, prefs); asks when none given
 bt apps decrypt A.ipa B.ipa [--out DIR]   # App Store apps, for a device with another Apple ID
 bt device full-backup [--into DIR] [--full]
@@ -432,6 +435,30 @@ of the place opened and can't climb out of an app's folder.
 
 `bt backup` saves the parts you pick into one folder, by default under
 betterTunes' data folder in `backups/<udid>/<time>`:
+### Moving to a new phone
+
+`bt transfer --from OLD --to NEW` does what restoring an iPhone from
+another one's backup does in iTunes, but you choose what goes (a list to
+tick, apps one by one), the phones can be on any firmware, and the
+jailbreak comes along. With both phones connected, it copies the chosen
+parts off the old one into a folder (kept afterwards), then puts them on
+the new one in an order where each has what it needs:
+
+1. **jailbreak**: sources, tweaks and their preferences (AppSync first,
+   so apps from the other phone install). Over SSH packages install with
+   dpkg and the phone resprings: a tethered phone is never restarted.
+2. **apps** and their data. App Store apps are decrypted on the old phone
+   on the way (see `bt apps decrypt`), so they open with another Apple ID.
+3. **photos**, **memos**, **contacts**, **calendars** and **bookmarks**,
+   added to what the new phone has.
+4. **settings**: iOS settings (`bt jailbreak settings`), the new phone's
+   own saved first.
+5. **layout**: the home screen, last, once the apps are there.
+
+`bt restore DIR` is the second half alone, for a folder made earlier with
+`bt backup` (the old phone needn't be there then, but App Store apps that
+are encrypted all through won't open on a phone with another Apple ID).
+
 
 - **full** is what iTunes backs up: settings, app data, messages, call
   history, photos and so on, through the device's own backup service

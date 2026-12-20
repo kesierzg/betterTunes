@@ -149,6 +149,15 @@ fn fail(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// The device's settings (of these groups; all when empty) saved into
+/// `dir`.
+pub(crate) fn save_to(device: &Device, dir: &Path, only: &[String], out: &mut impl Write) -> Result<(), String> {
+    let groups = chosen(only)?;
+    let mut afc = afc2(device)?;
+    let saved = save(device, &mut afc, dir, &groups, out)?;
+    writeln!(out, "Saved {saved} settings files.").map_err(fail)
+}
+
 pub fn run(device: &Device, command: SettingsCommand, out: &mut impl Write) -> Result<(), String> {
     match command {
         SettingsCommand::Save { dir, only } => {
@@ -254,7 +263,7 @@ fn is_wallpaper(name: &str) -> bool {
     name.contains("Background") && (name.ends_with(".cpbitmap") || name.ends_with(".jpg") || name.ends_with(".png"))
 }
 
-fn load(device: &Device, dir: &Path, only: &[String], yes: bool, out: &mut impl Write) -> Result<(), String> {
+pub(crate) fn load(device: &Device, dir: &Path, only: &[String], yes: bool, out: &mut impl Write) -> Result<(), String> {
     let manifest: Dictionary = plist::from_file(dir.join(MANIFEST))
         .map_err(|e| format!("{}: not a settings folder from `settings save` ({e})", dir.display()))?;
     let saved = manifest
@@ -380,8 +389,10 @@ fn chrono_stamp() -> String {
 }
 
 /// A cpbitmap's layout: rows of BGRA pixels, each row padded to a multiple
-/// of 8 pixels, then a trailer holding the width and height. Found by
-/// trying where in the trailer they are until the sizes add up to the
+/// of 8 pixels, then a trailer: on iOS 6 a small binary plist, its length,
+/// the width and height, and two more words (70 bytes for a 640x960
+/// wallpaper). The width and height are found by trying the words near the
+/// end until the pixels and a trailer that holds them add up to the
 /// file's length.
 #[derive(Debug, PartialEq)]
 struct Layout {
@@ -392,16 +403,16 @@ struct Layout {
 
 fn cpbitmap_layout(data: &[u8]) -> Option<Layout> {
     let le = |o: usize| data.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
-    for trailer in [20, 24, 28, 32] {
-        let start = data.len().checked_sub(trailer)?;
-        for at in (0..trailer - 4).step_by(4) {
-            let (Some(width), Some(height)) = (le(start + at), le(start + at + 4)) else { continue };
-            if !(16..=4096).contains(&width) || !(16..=4096).contains(&height) {
-                continue;
-            }
-            if width.div_ceil(8) * 8 * height * 4 + trailer == data.len() {
-                return Some(Layout { width, height, trailer });
-            }
+    for back in (8..=32).step_by(4) {
+        let at = data.len().checked_sub(back)?;
+        let (Some(width), Some(height)) = (le(at), le(at + 4)) else { continue };
+        if !(16..=4096).contains(&width) || !(16..=4096).contains(&height) {
+            continue;
+        }
+        let pixels = width.div_ceil(8) * 8 * height * 4;
+        let Some(trailer) = data.len().checked_sub(pixels) else { continue };
+        if (back..=1024).contains(&trailer) {
+            return Some(Layout { width, height, trailer });
         }
     }
     None
@@ -437,10 +448,14 @@ fn convert_cpbitmap(data: &[u8], template: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// As iOS 6 writes them: pixels, a 46-byte plist, then its length,
+    /// width, height, 0, 1 and a last word.
     fn bitmap(width: usize, height: usize, bgra: [u8; 4]) -> Vec<u8> {
         let stride = width.div_ceil(8) * 8;
         let mut d: Vec<u8> = (0..stride * height).flat_map(|_| bgra).collect();
-        for v in [width as u32, height as u32, 1, 0, 0] {
+        d.extend(b"bplist00");
+        d.extend([0u8; 38]);
+        for v in [46, width as u32, height as u32, 0, 1, 0xcba4_3291] {
             d.extend(v.to_le_bytes());
         }
         d
@@ -450,7 +465,7 @@ mod tests {
     fn reads_cpbitmap_sizes() {
         assert_eq!(
             cpbitmap_layout(&bitmap(20, 30, [0; 4])),
-            Some(Layout { width: 20, height: 30, trailer: 20 })
+            Some(Layout { width: 20, height: 30, trailer: 70 })
         );
         assert_eq!(cpbitmap_layout(b"not a bitmap at all, really not"), None);
     }
@@ -461,7 +476,7 @@ mod tests {
         let template = bitmap(32, 57, [0, 0, 0, 255]);
         let new = convert_cpbitmap(&old, &template).unwrap();
         assert_eq!(new.len(), template.len());
-        assert_eq!(cpbitmap_layout(&new), Some(Layout { width: 32, height: 57, trailer: 20 }));
+        assert_eq!(cpbitmap_layout(&new), Some(Layout { width: 32, height: 57, trailer: 70 }));
         // Blue, green, red kept in their places.
         assert_eq!(&new[..4], &[10, 20, 30, 255]);
         // Same size: unchanged.

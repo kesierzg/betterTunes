@@ -32,6 +32,7 @@ mod push;
 mod ssh;
 mod sync;
 mod tones;
+mod transfer;
 mod tui;
 mod watch;
 
@@ -96,6 +97,14 @@ enum Command {
     /// Back up chosen parts of a device: full (iTunes format), apps,
     /// photos, memos, music the library lacks, jailbreak files.
     Backup(backupall::BackupArgs),
+    /// Put a folder made by `bt backup` on a device, the parts chosen:
+    /// jailbreak, apps and data, photos, memos, contacts, calendars,
+    /// bookmarks, iOS settings, home screen layout.
+    Restore(transfer::RestoreArgs),
+    /// Move to a new phone: the parts chosen copied off the old one and
+    /// put on the new one (App Store apps decrypted on the way, so they
+    /// open with another Apple ID). Both connected.
+    Transfer(transfer::TransferArgs),
     /// Back up or clear the music on an iPhone or iPod touch.
     Device(device::DeviceArgs),
     /// Photos: copy the Camera Roll off the device, put photos from here
@@ -257,6 +266,8 @@ fn main() -> ExitCode {
         Command::Pair { udid } => pair(udid.as_deref(), out),
         Command::Device(args) => device::run(args, out),
         Command::Backup(args) => backupall::run(args, cli.library.clone(), out),
+        Command::Restore(args) => transfer::restore_cmd(args, out),
+        Command::Transfer(args) => transfer::transfer_cmd(args, cli.library.clone(), out),
         Command::Photos(args) => media::photos(args, out),
         Command::Memos(args) => media::memos(args, out),
         Command::Contacts(args) => pim::contacts_cmd(args, out),
@@ -753,6 +764,8 @@ fn report(
         | Command::Sync(_)
         | Command::Device(_)
         | Command::Backup(_)
+        | Command::Restore(_)
+        | Command::Transfer(_)
         | Command::Photos(_)
         | Command::Memos(_)
         | Command::Contacts(_)

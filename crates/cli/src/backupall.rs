@@ -17,6 +17,8 @@ pub struct BackupArgs {
     ///   music     songs on the device the library doesn't have
     ///   jailbreak sources, packages and prefs, or one of
     ///             sources / packages / prefs
+    ///   settings  iOS settings (jailbreak: afc2)  layout    home screen
+    ///   contacts  calendars  bookmarks
     #[arg(value_name = "PART", verbatim_doc_comment)]
     parts: Vec<String>,
     /// UDID (or its start) of the device; needed only when several are
@@ -44,7 +46,23 @@ pub struct BackupArgs {
     yes: bool,
 }
 
-const PARTS: [(&str, &str); 7] = [
+impl BackupArgs {
+    /// The options `bt transfer` backs up with.
+    pub(crate) fn for_transfer(apps: Vec<String>, yes: bool) -> Self {
+        BackupArgs {
+            parts: Vec::new(),
+            device: None,
+            into: None,
+            fresh: false,
+            apps,
+            packages: Vec::new(),
+            prefs: Vec::new(),
+            yes,
+        }
+    }
+}
+
+pub(crate) const PARTS: [(&str, &str); 12] = [
     (
         "full",
         "Full backup (iTunes format: settings, app data, messages...)",
@@ -58,6 +76,14 @@ const PARTS: [(&str, &str); 7] = [
         "Jailbreak: sources, packages, tweak preferences (afc2)",
     ),
     ("app-data", "Only apps' data"),
+    (
+        "settings",
+        "iOS settings: language, keyboards, sounds, wallpapers... (afc2)",
+    ),
+    ("layout", "Home screen layout"),
+    ("contacts", "Contacts"),
+    ("calendars", "Calendars"),
+    ("bookmarks", "Safari bookmarks"),
 ];
 
 pub fn run(
@@ -87,25 +113,68 @@ pub fn run(
             .join(&device.udid)
             .join(crate::device::timestamp()),
     };
+    let failed = match back_up(&device, &parts, &base, &args, library, out) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("bt: {e}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    if parts.iter().any(|p| p != "full") {
+        writeln!(out, "Backup folder: {}", base.display())?;
+    }
+    if failed.is_empty() {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        eprintln!("bt: not backed up: {}", failed.join(", "));
+        Ok(ExitCode::FAILURE)
+    }
+}
+
+fn fail(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+/// Backs up these parts of the device into `base`; returns the parts that
+/// failed.
+pub(crate) fn back_up(
+    device: &bettertunes_device::Device,
+    parts: &[String],
+    base: &std::path::Path,
+    args: &BackupArgs,
+    library: Option<PathBuf>,
+    out: &mut impl Write,
+) -> Result<Vec<String>, String> {
     let mut failed = Vec::new();
-    for part in &parts {
-        writeln!(out, "== {} ==", label(part))?;
+    // Which apps: as named, else asked at a terminal, else all (empty).
+    let mut apps = args.apps.clone();
+    let mut no_apps = false;
+    if parts.iter().any(|p| p == "apps" || p == "app-data") && apps.is_empty() && !args.yes && io::stdin().is_terminal() {
+        apps = pick_apps(device)?;
+        no_apps = apps.is_empty();
+    }
+    for part in parts {
+        writeln!(out, "== {} ==", label(part)).map_err(fail)?;
         let _ = out.flush();
         let result = match part.as_str() {
             "full" => {
                 let into = args.into.as_ref().map(|d| d.join("full"));
-                crate::fullbackup::run_backup(&device, into, args.fresh, out)
+                crate::fullbackup::run_backup(device, into, args.fresh, out)
+            }
+            "apps" | "app-data" if no_apps => {
+                let _ = writeln!(out, "No apps chosen.");
+                Ok(())
             }
             "apps" | "app-data" => crate::apps::backup(
-                &device,
+                device,
                 &base.join("apps"),
-                &args.apps,
+                &apps,
                 part == "apps",
                 true,
                 out,
             ),
-            "photos" => crate::media::export_photos(&device, &base.join("photos"), None, out),
-            "memos" => crate::media::export_all_memos(&device, &base.join("memos")).map(
+            "photos" => crate::media::export_photos(device, &base.join("photos"), None, out),
+            "memos" => crate::media::export_all_memos(device, &base.join("memos")).map(
                 |(copied, there)| {
                     let _ = writeln!(out, "Copied {copied} memos ({there} were there already).");
                 },
@@ -113,7 +182,7 @@ pub fn run(
             "music" => match crate::open_library(library.clone()) {
                 None => Err("no library to compare with (see `bt library`)".to_owned()),
                 Some((lib, _)) => crate::devicemusic::backup_missing(
-                    &device,
+                    device,
                     &lib,
                     &base.join("music"),
                     out,
@@ -133,24 +202,41 @@ pub fn run(
                     prefs: args.prefs.clone(),
                     yes: args.yes,
                 };
-                crate::jailbreak::backup(&device, &base.join("jailbreak"), &choice, out)
+                crate::jailbreak::backup(device, &base.join("jailbreak"), &choice, out)
             }
+            "settings" => crate::settings::save_to(device, &base.join("settings"), &[], out),
+            "layout" => crate::apps::save_layout(device, &base.join("layout.plist"), out),
+            "contacts" => crate::pim::export_contacts(device, &base.join("contacts.vcf"))
+                .map(|n| { let _ = writeln!(out, "Saved {n} contacts."); }),
+            "calendars" => crate::pim::export_events(device, &base.join("calendars.ics"), None)
+                .map(|n| { let _ = writeln!(out, "Saved {n} events."); }),
+            "bookmarks" => crate::pim::export_bookmarks(device, &base.join("bookmarks.html"))
+                .map(|n| { let _ = writeln!(out, "Saved {n} bookmarks."); }),
             _ => unreachable!("checked in chosen_parts"),
         };
         if let Err(e) = result {
-            writeln!(out, "{}: failed: {e}", label(part))?;
+            writeln!(out, "{}: failed: {e}", label(part)).map_err(fail)?;
             failed.push(part.clone());
         }
     }
-    if parts.iter().any(|p| p != "full") {
-        writeln!(out, "Backup folder: {}", base.display())?;
-    }
-    if failed.is_empty() {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        eprintln!("bt: not backed up: {}", failed.join(", "));
-        Ok(ExitCode::FAILURE)
-    }
+    Ok(failed)
+}
+
+/// Asks which of the device's apps to take (all ticked); returns their
+/// bundle IDs.
+fn pick_apps(device: &bettertunes_device::Device) -> Result<Vec<String>, String> {
+    let all = bettertunes_device::apps::Installer::connect(device)
+        .and_then(|mut i| i.list(false))
+        .map_err(|e| format!("couldn't list the apps: {e}"))?;
+    let labels: Vec<String> = all.iter().map(|a| format!("{} {} ({})", a.name, a.version, a.id)).collect();
+    let picked = dialoguer::MultiSelect::with_theme(&dialoguer::theme::ColorfulTheme::default())
+        .with_prompt("Which apps (space toggles, enter confirms)")
+        .items(&labels)
+        .defaults(&vec![true; labels.len()])
+        .interact_opt()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    Ok(picked.into_iter().map(|i| all[i].id.clone()).collect())
 }
 
 fn label(part: &str) -> &str {
@@ -167,7 +253,7 @@ fn label(part: &str) -> &str {
 
 /// The parts named (checked, in a fixed order), or asked for.
 fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
-    const ORDER: [&str; 10] = [
+    const ORDER: [&str; 15] = [
         "full",
         "apps",
         "app-data",
@@ -178,6 +264,11 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
         "sources",
         "packages",
         "prefs",
+        "settings",
+        "layout",
+        "contacts",
+        "calendars",
+        "bookmarks",
     ];
     if !args.parts.is_empty() {
         let mut named: Vec<String> = Vec::new();
@@ -190,6 +281,10 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
                     "repos" => "sources".to_owned(),
                     "tweaks" | "debs" => "packages".to_owned(),
                     "preferences" => "prefs".to_owned(),
+                    "ios-settings" | "system-settings" => "settings".to_owned(),
+                    "home-screen" | "icons" => "layout".to_owned(),
+                    "calendar" | "events" => "calendars".to_owned(),
+                    "safari" => "bookmarks".to_owned(),
                     other => other.to_owned(),
                 };
                 if !ORDER.contains(&p.as_str()) {
@@ -217,7 +312,9 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
         ));
     }
     let labels: Vec<&str> = PARTS.iter().map(|(_, l)| *l).collect();
-    let defaults = [false, true, true, true, true, false, false];
+    let defaults = [
+        false, true, true, true, true, false, false, false, true, true, true, true,
+    ];
     let picked = dialoguer::MultiSelect::with_theme(&dialoguer::theme::ColorfulTheme::default())
         .with_prompt("What to back up (space toggles, enter confirms)")
         .items(&labels)

@@ -64,6 +64,35 @@ pub fn decrypt(
     Ok(())
 }
 
+/// An IPA that opens on a device with another Apple ID: the IPA itself
+/// when it isn't encrypted, its "(decrypted)" copy when there is one, or
+/// one made now (on `source`, the device where it opens, when every slice
+/// is encrypted).
+pub(crate) fn ready(ipa: &Path, source: Option<&str>, out: &mut impl Write) -> Result<PathBuf, String> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(ipa).map_err(fail)?).map_err(fail)?;
+    let b = bundle(&mut zip)?;
+    let mut exe = Vec::new();
+    zip.by_name(&format!("{}{}", b.dir, b.executable))
+        .map_err(fail)?
+        .read_to_end(&mut exe)
+        .map_err(fail)?;
+    if encrypted(&exe) != Some(true) {
+        return Ok(ipa.to_path_buf());
+    }
+    let stem = ipa.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let decrypted = ipa.with_file_name(format!("{stem} (decrypted).ipa"));
+    if decrypted.is_file() {
+        return Ok(decrypted);
+    }
+    if plain_slices(&exe).is_none() && source.is_none() {
+        return Err("it's encrypted for the old phone's Apple ID and won't open here: connect the old \
+                    phone and run `bt apps decrypt` on it (`bt transfer` does this by itself)"
+            .into());
+    }
+    decrypt(source, &[ipa.to_path_buf()], None, out)?;
+    Ok(decrypted)
+}
+
 /// What an IPA's app is: its folder in the archive, bundle ID and
 /// executable.
 struct Bundle {

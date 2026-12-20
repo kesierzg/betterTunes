@@ -433,6 +433,15 @@ fn layout(device: &Device, command: LayoutCommand, out: &mut impl Write) -> Resu
     Ok(())
 }
 
+/// `layout save` and `layout load`, for `bt backup` and `bt restore`.
+pub(crate) fn save_layout(device: &Device, file: &Path, out: &mut impl Write) -> Result<(), String> {
+    layout(device, LayoutCommand::Save { file: file.to_path_buf() }, out)
+}
+
+pub(crate) fn load_layout(device: &Device, file: &Path, yes: bool, out: &mut impl Write) -> Result<(), String> {
+    layout(device, LayoutCommand::Load { file: file.to_path_buf(), yes }, out)
+}
+
 /// The layout through SpringBoard's service, or from its layout file over
 /// SSH when the service doesn't start.
 fn read_layout(device: &Device) -> Result<Vec<Value>, String> {
@@ -892,7 +901,7 @@ pub(crate) fn backup(
     Ok(())
 }
 
-fn restore_data(
+pub(crate) fn restore_data(
     device: &Device,
     wanted: &str,
     dir: &Path,

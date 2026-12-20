@@ -743,7 +743,7 @@ fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
         .map_err(fail)
 }
 
-fn import_photos(
+pub(crate) fn import_photos(
     device: &Device,
     paths: &[PathBuf],
     yes: bool,
