@@ -24,7 +24,8 @@ pub struct RestoreArgs {
     /// A folder made by `bt backup` (or `bt transfer`).
     dir: PathBuf,
     /// What to put back (asked when left out): jailbreak, apps, app-data,
-    /// photos, memos, music, contacts, calendars, bookmarks, settings, layout.
+    /// photos, memos, music, contacts, calendars, bookmarks, messages,
+    /// calls, notes, settings, layout.
     #[arg(value_name = "PART")]
     parts: Vec<String>,
     /// UDID (or its start) of the device; needed only when several are
@@ -48,7 +49,8 @@ pub struct TransferArgs {
     #[arg(long)]
     to: String,
     /// What to move (asked when left out): jailbreak, apps, app-data,
-    /// photos, memos, music, contacts, calendars, bookmarks, settings, layout.
+    /// photos, memos, music, contacts, calendars, bookmarks, messages,
+    /// calls, notes, settings, layout.
     #[arg(value_name = "PART")]
     parts: Vec<String>,
     /// Folder for the copy taken on the way (default: betterTunes'
@@ -74,6 +76,9 @@ const ORDER: &[(&str, &str)] = &[
     ("contacts", "contacts.vcf"),
     ("calendars", "calendars.ics"),
     ("bookmarks", "bookmarks.html"),
+    ("messages", "messages"),
+    ("calls", "calls"),
+    ("notes", "notes"),
     ("settings", "settings"),
     ("layout", "layout.plist"),
 ];
@@ -123,6 +128,8 @@ fn choose(named: &[String], dir: Option<&Path>, yes: bool, verb: &str) -> Result
                 "ios-settings" | "system-settings" => "settings".to_owned(),
                 "home-screen" | "icons" => "layout".to_owned(),
                 "calendar" | "events" => "calendars".to_owned(),
+                "sms" | "imessage" | "imessages" => "messages".to_owned(),
+                "call-history" | "phone" => "calls".to_owned(),
                 _ => p,
             };
             if !ORDER.iter().any(|(o, _)| *o == p) {
@@ -247,6 +254,9 @@ fn restore(
             "contacts" => crate::pim::add_contacts(device, &[dir.join("contacts.vcf")], true, out),
             "calendars" => crate::pim::add_events(device, &[dir.join("calendars.ics")], None, true, out),
             "bookmarks" => crate::pim::add_bookmarks(device, &[dir.join("bookmarks.html")], "Imported", true, out),
+            "messages" | "calls" | "notes" => {
+                crate::settings::load(device, &dir.join(part), &[part.clone()], true, out)
+            }
             "settings" => crate::settings::load(device, &dir.join("settings"), &[], true, out),
             "layout" => crate::apps::load_layout(device, &dir.join("layout.plist"), true, out),
             _ => unreachable!("checked in choose"),

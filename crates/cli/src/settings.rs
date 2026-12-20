@@ -25,7 +25,8 @@ pub enum SettingsCommand {
     Save {
         dir: PathBuf,
         /// Which groups (comma-separated; default all): general,
-        /// accessibility, sounds, keyboard, notifications, wallpaper, apps.
+        /// accessibility, sounds, keyboard, notifications, wifi, wallpaper,
+        /// apps; and, only when named, messages, calls, notes.
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
     },
@@ -51,7 +52,18 @@ struct Group {
     what: &'static str,
     prefs: &'static [&'static str],
     folders: &'static [&'static str],
+    /// Other single files, by full path.
+    files: &'static [&'static str],
+    /// Data rather than settings (Messages, calls, Notes): taken only when
+    /// named. Its folders are replaced whole, databases and their
+    /// journals together.
+    data: bool,
+    /// What holds these files open, stopped before they go in.
+    holders: &'static [&'static str],
 }
+
+/// For the settings groups' fields that most leave empty.
+const NONE: &[&str] = &[];
 
 const GROUPS: &[Group] = &[
     Group {
@@ -65,12 +77,18 @@ const GROUPS: &[Group] = &[
             "com.apple.keyboard.plist",
         ],
         folders: &[],
+        files: NONE,
+        data: false,
+        holders: NONE,
     },
     Group {
         name: "accessibility",
         what: "Accessibility",
         prefs: &["com.apple.Accessibility.plist"],
         folders: &[],
+        files: NONE,
+        data: false,
+        holders: NONE,
     },
     Group {
         name: "sounds",
@@ -78,24 +96,45 @@ const GROUPS: &[Group] = &[
         // iOS 6 names it with a hyphen.
         prefs: &["com.apple.preferences-sounds.plist", "com.apple.preferences.sounds.plist"],
         folders: &[],
+        files: NONE,
+        data: false,
+        holders: NONE,
     },
     Group {
         name: "keyboard",
         what: "learned words and text shortcuts",
         prefs: &[],
         folders: &["/var/mobile/Library/Keyboard"],
+        files: NONE,
+        data: false,
+        holders: NONE,
     },
     Group {
         name: "notifications",
         what: "Notification Center and Do Not Disturb",
         prefs: &[],
         folders: &["/var/mobile/Library/BulletinBoard"],
+        files: NONE,
+        data: false,
+        holders: &["BTServer", "bulletinboardd"],
+    },
+    Group {
+        name: "wifi",
+        what: "known Wi-Fi networks (their passwords move with \"passwords\")",
+        prefs: &[],
+        folders: &[],
+        files: &["/var/preferences/SystemConfiguration/com.apple.wifi.plist"],
+        data: false,
+        holders: &["wifid"],
     },
     Group {
         name: "wallpaper",
         what: "home and lock screen wallpapers",
         prefs: &[],
         folders: &[],
+        files: NONE,
+        data: false,
+        holders: NONE,
     },
     Group {
         name: "apps",
@@ -120,6 +159,37 @@ const GROUPS: &[Group] = &[
             "com.apple.youtube.plist",
         ],
         folders: &[],
+        files: NONE,
+        data: false,
+        holders: NONE,
+    },
+    Group {
+        name: "messages",
+        what: "Messages: conversations and their attachments",
+        prefs: &[],
+        folders: &["/var/mobile/Library/SMS"],
+        files: NONE,
+        data: true,
+        holders: &["MobileSMS", "imagent", "IMDPersistenceAgent", "CommCenter", "CommCenterClassic"],
+    },
+    Group {
+        name: "calls",
+        what: "call history",
+        prefs: &[],
+        // iOS 7 and older, then 8 and later.
+        folders: &["/var/wireless/Library/CallHistory", "/var/mobile/Library/CallHistoryDB"],
+        files: NONE,
+        data: true,
+        holders: &["MobilePhone", "CommCenter", "CommCenterClassic", "callhistorysyncd"],
+    },
+    Group {
+        name: "notes",
+        what: "Notes",
+        prefs: &[],
+        folders: &["/var/mobile/Library/Notes"],
+        files: NONE,
+        data: true,
+        holders: &["MobileNotes", "dataaccessd"],
     },
 ];
 
@@ -172,7 +242,7 @@ pub fn run(device: &Device, command: SettingsCommand, out: &mut impl Write) -> R
 
 fn chosen(only: &[String]) -> Result<Vec<&'static Group>, String> {
     if only.is_empty() {
-        return Ok(GROUPS.iter().collect());
+        return Ok(GROUPS.iter().filter(|g| !g.data).collect());
     }
     only.iter()
         .map(|n| {
@@ -224,6 +294,7 @@ fn save(
         for p in g.prefs {
             paths.push(format!("{PREFS}/{p}"));
         }
+        paths.extend(g.files.iter().map(|f| f.to_string()));
         for folder in g.folders {
             if let Ok(entries) = afc.walk(folder) {
                 paths.extend(entries.into_iter().filter(|e| e.size.is_some()).map(|e| e.path));
@@ -356,11 +427,36 @@ pub(crate) fn load(device: &Device, dir: &Path, only: &[String], yes: bool, out:
     let archive = crate::ssh::tar(&named)?;
     let _ = std::fs::remove_dir_all(&staging);
 
+    let mut holders: Vec<&str> = HOLDERS.to_vec();
+    for g in &groups {
+        holders.extend(g.holders.iter().filter(|h| !holders.contains(h)).collect::<Vec<_>>());
+    }
+    // Folders replaced whole: the ones of data groups that files go into.
+    let replaced: Vec<&str> = groups
+        .iter()
+        .filter(|g| g.data)
+        .flat_map(|g| g.folders.iter().copied())
+        .filter(|f| files.iter().any(|(p, _)| p.starts_with(&format!("{f}/"))))
+        .collect();
     let mut script = String::new();
-    script.push_str(&format!("killall -9 {} 2>/dev/null\n", HOLDERS.join(" ")));
+    script.push_str(&format!("killall -9 {} 2>/dev/null\n", holders.join(" ")));
+    for f in &replaced {
+        let q = crate::ssh::quote(f);
+        let old = crate::ssh::quote(&format!("{f}.bt-old"));
+        script.push_str(&format!("rm -rf {old}; [ -e {q} ] && mv {q} {old}\n"));
+    }
     script.push_str("cd / && tar xf - || exit 1\n");
+    for f in &replaced {
+        // The owner the folder had (CallHistory is _wireless's), else mobile.
+        let q = crate::ssh::quote(f);
+        let old = crate::ssh::quote(&format!("{f}.bt-old"));
+        let fallback = if f.starts_with("/var/wireless/") { "_wireless:_wireless" } else { "mobile:mobile" };
+        script.push_str(&format!(
+            "chown -R --reference={old} {q} 2>/dev/null || chown -R {fallback} {q}\nrm -rf {old}\n"
+        ));
+    }
     for (p, _) in &files {
-        if p.starts_with("/var/mobile/") {
+        if p.starts_with("/var/mobile/") && !replaced.iter().any(|f| p.starts_with(&format!("{f}/"))) {
             script.push_str(&format!("chown mobile:mobile {}\n", crate::ssh::quote(p)));
         }
     }
@@ -485,7 +581,9 @@ mod tests {
 
     #[test]
     fn groups_by_name() {
-        assert_eq!(chosen(&[]).unwrap().len(), GROUPS.len());
+        // Data only when named.
+        assert!(chosen(&[]).unwrap().iter().all(|g| !g.data));
+        assert!(chosen(&["messages".into()]).unwrap()[0].data);
         assert_eq!(chosen(&["sounds".into()]).unwrap()[0].name, "sounds");
         assert!(chosen(&["nope".into()]).is_err());
     }
