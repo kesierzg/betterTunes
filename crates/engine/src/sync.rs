@@ -10,7 +10,7 @@ use bettertunes_core::{Library, MediaKind};
 use bettertunes_device::{find_devices, ipod, model_name};
 use clap::{Args, Subcommand};
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Mutex;
@@ -175,7 +175,7 @@ pub fn run(
             "on" | "yes" | "true" => true,
             "off" | "no" | "false" => false,
             _ => {
-                eprintln!("bt: say `on` or `off`");
+                crate::note!("bt: say `on` or `off`");
                 return Ok(ExitCode::FAILURE);
             }
         };
@@ -185,7 +185,7 @@ pub fn run(
     }
     if let SyncCommand::Convert { setting } = &args.command {
         let Some(conversion) = parse_conversion(setting) else {
-            eprintln!("bt: conversion is `off` or one of {AAC_RATES:?} kbps");
+            crate::note!("bt: conversion is `off` or one of {AAC_RATES:?} kbps");
             return Ok(ExitCode::FAILURE);
         };
         profile.conversion = conversion;
@@ -203,8 +203,8 @@ pub fn run(
     );
     match args.command {
         SyncCommand::Select(sel) if sel.is_empty() => {
-            if !io::stdin().is_terminal() {
-                eprintln!("bt: no terminal to ask in; choose with --playlist, --artist and so on");
+            if !crate::host::get().interactive() {
+                crate::note!("bt: no terminal to ask in; choose with --playlist, --artist and so on");
                 return Ok(ExitCode::FAILURE);
             }
             if !pick(&lib, &mut profile)? {
@@ -248,7 +248,7 @@ pub fn run(
 }
 
 /// What a sync does with songs that aren't chosen.
-pub(crate) fn describe_others(profile: &Profile) -> &'static str {
+pub fn describe_others(profile: &Profile) -> &'static str {
     if profile.remove_others {
         "songs and playlists that aren't chosen are removed when syncing, whichever library put them there"
     } else {
@@ -256,7 +256,7 @@ pub(crate) fn describe_others(profile: &Profile) -> &'static str {
     }
 }
 
-pub(crate) fn save(profile: &Profile) -> io::Result<()> {
+pub fn save(profile: &Profile) -> io::Result<()> {
     profile.save().map_err(io::Error::other)
 }
 
@@ -277,7 +277,7 @@ fn list(out: &mut impl Write) -> io::Result<ExitCode> {
 }
 
 /// A device seen on the bus or on disk.
-pub(crate) struct Seen {
+pub struct Seen {
     pub id: String,
     pub name: String,
     pub model: String,
@@ -285,7 +285,7 @@ pub(crate) struct Seen {
     pub storage: Box<dyn FnOnce() -> Option<Storage> + Send>,
 }
 
-pub(crate) fn connected() -> Vec<Seen> {
+pub fn connected() -> Vec<Seen> {
     let mut seen = Vec::new();
     for d in find_devices(|_| {}) {
         let Ok(mut session) = d.session() else {
@@ -330,7 +330,7 @@ pub(crate) fn connected() -> Vec<Seen> {
 
 /// Finds the profile to work on, creating it for a newly seen device. With
 /// `refresh`, re-reads the storage figures of a connected device.
-pub(crate) fn resolve(wanted: Option<&str>, refresh: bool) -> Option<Profile> {
+pub fn resolve(wanted: Option<&str>, refresh: bool) -> Option<Profile> {
     let matches = |id: &str, name: &str| {
         wanted.is_none_or(|w| id.starts_with(w) || name.eq_ignore_ascii_case(w))
     };
@@ -363,19 +363,19 @@ pub(crate) fn resolve(wanted: Option<&str>, refresh: bool) -> Option<Profile> {
                 return known.pop();
             }
             if known.is_empty() {
-                eprintln!("bt: no matching device connected or set up (see `bt devices`)");
+                crate::note!("bt: no matching device connected or set up (see `bt devices`)");
             } else {
-                eprintln!("bt: several devices set up; pick one with --device:");
+                crate::note!("bt: several devices set up; pick one with --device:");
                 known
                     .iter()
-                    .for_each(|p| eprintln!("    {} ({})", p.name, p.id));
+                    .for_each(|p| crate::note!("    {} ({})", p.name, p.id));
             }
             None
         }
         _ => {
-            eprintln!("bt: several devices connected; pick one with --device:");
+            crate::note!("bt: several devices connected; pick one with --device:");
             seen.iter()
-                .for_each(|s| eprintln!("    {} ({})", s.name, s.id));
+                .for_each(|s| crate::note!("    {} ({})", s.name, s.id));
             None
         }
     }
@@ -395,7 +395,7 @@ fn parse_conversion(s: &str) -> Option<Conversion> {
         .then_some(Conversion::Aac { kbps })
 }
 
-pub(crate) fn describe_conversion(c: Conversion) -> String {
+pub fn describe_conversion(c: Conversion) -> String {
     match c {
         Conversion::Off => {
             "No conversion (only formats the device can't play are converted)".into()
@@ -406,7 +406,7 @@ pub(crate) fn describe_conversion(c: Conversion) -> String {
     }
 }
 
-pub(crate) fn describe_selection(s: &Selection) -> String {
+pub fn describe_selection(s: &Selection) -> String {
     if s.everything {
         return "Entire library".into();
     }
@@ -457,7 +457,7 @@ fn apply_selection(lib: &Library, sel: &mut Selection, args: &SelectArgs) -> boo
     }
     let mut ok = true;
     let unknown = |kind: &str, name: &str| {
-        eprintln!("bt: no {kind} named {name:?} in the library");
+        crate::note!("bt: no {kind} named {name:?} in the library");
         false
     };
     for name in &args.playlist {
@@ -467,9 +467,9 @@ fn apply_selection(lib: &Library, sel: &mut Selection, args: &SelectArgs) -> boo
             [] => ok = unknown("playlist", name),
             [p] => toggle(&mut sel.playlists, PlaylistRef::new(p), args.remove),
             _ if !same_name => {
-                eprintln!("bt: {name:?} matches several playlists; use more of the name or the ID from `bt playlists`:");
+                crate::note!("bt: {name:?} matches several playlists; use more of the name or the ID from `bt playlists`:");
                 for p in &found {
-                    eprintln!(
+                    crate::note!(
                         "    {}  {}",
                         p.persistent_id
                             .map_or_else(String::new, |id| format!("{id:016X}")),
@@ -479,7 +479,7 @@ fn apply_selection(lib: &Library, sel: &mut Selection, args: &SelectArgs) -> boo
                 ok = false;
             }
             _ => {
-                eprintln!("bt: several playlists named {name:?}; adding all of them");
+                crate::note!("bt: several playlists named {name:?}; adding all of them");
                 found
                     .into_iter()
                     .for_each(|p| toggle(&mut sel.playlists, PlaylistRef::new(p), args.remove));
@@ -526,7 +526,7 @@ fn apply_selection(lib: &Library, sel: &mut Selection, args: &SelectArgs) -> boo
             sel.kinds.remove(&kind);
         } else {
             if !lib.tracks.iter().any(|t| t.media == kind) {
-                eprintln!(
+                crate::note!(
                     "bt: the library has no {}s yet; they'll be synced when it does",
                     kind.label().to_lowercase()
                 );
@@ -556,11 +556,7 @@ fn toggle<T: PartialEq>(list: &mut Vec<T>, item: T, remove: bool) {
 
 /// Asks for the conversion and the playlists. Returns false if cancelled.
 fn pick(lib: &Library, profile: &mut Profile) -> io::Result<bool> {
-    use dialoguer::{theme::ColorfulTheme, MultiSelect, Select};
-    let theme = ColorfulTheme::default();
-    let ask = |e: dialoguer::Error| match e {
-        dialoguer::Error::IO(e) => e,
-    };
+    let host = crate::host::get();
 
     let mut options = vec!["Keep songs as they are".to_owned()];
     options.extend(AAC_RATES.iter().map(|r| format!("Convert to {r} kbps AAC")));
@@ -571,12 +567,11 @@ fn pick(lib: &Library, profile: &mut Profile) -> io::Result<bool> {
             .position(|&r| r == kbps)
             .map_or(0, |i| i + 1),
     };
-    let Some(choice) = Select::with_theme(&theme)
-        .with_prompt("Conversion (applies to lossless and higher bit rate songs)")
-        .items(&options)
-        .default(current)
-        .interact_opt()
-        .map_err(ask)?
+    let Some(choice) = host.choose_one(
+        "Conversion (applies to lossless and higher bit rate songs)",
+        &options,
+        current,
+    )?
     else {
         return Ok(false);
     };
@@ -616,15 +611,10 @@ fn pick(lib: &Library, profile: &mut Profile) -> io::Result<bool> {
         checked.push(profile.selection.playlists.iter().any(|r| r.matches(p)));
     }
     if let Some(room) = profile.room_for_music() {
-        eprintln!("Room for music on {}: {}", profile.name, size(room));
+        crate::note!("Room for music on {}: {}", profile.name, size(room));
     }
-    let Some(chosen) = MultiSelect::with_theme(&theme)
-        .with_prompt("Playlists to sync (space to toggle, enter to confirm)")
-        .items(&items)
-        .defaults(&checked)
-        .max_length(20)
-        .interact_opt()
-        .map_err(ask)?
+    let Some(chosen) =
+        host.choose_many("Playlists to sync (space to toggle, enter to confirm)", &items, &checked)?
     else {
         return Ok(false);
     };
@@ -824,7 +814,7 @@ fn prepare(
     if crate::navidrome::is_server_library(lib) {
         writeln!(out, "Downloading from the server...")?;
         for e in crate::navidrome::fetch(lib, profile, remap, &|_| {}) {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
         }
     }
     let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, true);
@@ -834,7 +824,7 @@ fn prepare(
         .filter(|(_, s)| *s == Skip::Missing)
         .count();
     if missing > 0 {
-        eprintln!(
+        crate::note!(
             "bt: {missing} song files not found (see `bt sync plan --tracks`; --remap may help)"
         );
     }
@@ -844,14 +834,14 @@ fn prepare(
         &cache,
         remap,
         profile.video_target(),
-        |done, total| eprintln!("[video {}/{total}]", done + 1),
+        |done, total| crate::note!("[video {}/{total}]", done + 1),
     );
     for (_, e) in &video_failures {
-        eprintln!("bt: {e}");
+        crate::note!("bt: {e}");
     }
     let encoders = Encoder::available();
     if encoders.is_empty() && plan.converted().next().is_some() {
-        eprintln!("bt: no AAC encoder found; install ffmpeg");
+        crate::note!("bt: no AAC encoder found; install ffmpeg");
         return Ok(ExitCode::FAILURE);
     }
     let (todo, cached) = transcode::jobs(&plan, &cache, remap);
@@ -870,7 +860,7 @@ fn prepare(
     )?;
     let failures = Mutex::new(Vec::new());
     transcode::run(&todo, &encoders, threads, |n, job, result| {
-        eprintln!("[{n}/{}] {}", todo.len(), track_name(job.track));
+        crate::note!("[{n}/{}] {}", todo.len(), track_name(job.track));
         if let Err(e) = result {
             failures.lock().unwrap().push(e);
         }
@@ -937,7 +927,7 @@ fn run_sync(
                 Ok(ExitCode::SUCCESS)
             }
             Err(e) => {
-                eprintln!("bt: {e} (a dry run needs a classic iPod or an iPhone or iPod touch on iPhone OS 2 or later; see `bt sync plan` otherwise)");
+                crate::note!("bt: {e} (a dry run needs a classic iPod or an iPhone or iPod touch on iPhone OS 2 or later; see `bt sync plan` otherwise)");
                 Ok(ExitCode::FAILURE)
             }
         };
@@ -1017,7 +1007,7 @@ fn run_sync(
             })
         }
         Err(e) => {
-            eprintln!("bt: sync failed: {e}");
+            crate::note!("bt: sync failed: {e}");
             Ok(ExitCode::FAILURE)
         }
     }
@@ -1025,7 +1015,7 @@ fn run_sync(
 
 /// Adds the videos from these files and folders to the library, for
 /// planning and syncing.
-pub(crate) fn add_videos(
+pub fn add_videos(
     lib: &mut Library,
     paths: &[PathBuf],
     kinds: &std::collections::BTreeMap<PathBuf, bettertunes_core::VideoKind>,
@@ -1059,7 +1049,7 @@ fn videos(
             for p in new {
                 let p = std::path::absolute(p)?;
                 if !p.is_dir() && !bettertunes_core::videos::is_video(&p) && !bettertunes_core::videos::is_audio(&p) {
-                    eprintln!("bt: {} isn't a folder, a video or a song", p.display());
+                    crate::note!("bt: {} isn't a folder, a video or a song", p.display());
                     return Ok(ExitCode::FAILURE);
                 }
                 match kind {
@@ -1079,7 +1069,7 @@ fn videos(
             for p in gone {
                 let p = std::path::absolute(p)?;
                 if !paths.contains(&p) {
-                    eprintln!("bt: {} wasn't added", p.display());
+                    crate::note!("bt: {} wasn't added", p.display());
                     return Ok(ExitCode::FAILURE);
                 }
                 paths.retain(|x| *x != p);
@@ -1128,7 +1118,7 @@ fn videos(
 }
 
 /// A video as the device will file it: "TV show: Some Show S01E08 The Episode".
-pub(crate) fn video_name(t: &bettertunes_core::Track) -> String {
+pub fn video_name(t: &bettertunes_core::Track) -> String {
     let kind = t.video_kind_or_guess();
     let title = t.title.as_deref().unwrap_or("(untitled)");
     match (kind, &t.show) {
@@ -1144,7 +1134,7 @@ pub(crate) fn video_name(t: &bettertunes_core::Track) -> String {
     }
 }
 
-pub(crate) fn track_name(t: &bettertunes_core::Track) -> String {
+pub fn track_name(t: &bettertunes_core::Track) -> String {
     format!(
         "{} - {}",
         t.artist.as_deref().unwrap_or("Unknown Artist"),
@@ -1153,7 +1143,7 @@ pub(crate) fn track_name(t: &bettertunes_core::Track) -> String {
 }
 
 /// Decimal units, as Apple uses for storage.
-pub(crate) fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     let b = bytes as f64;
     if b >= 1e9 {
         format!("{:.2} GB", b / 1e9)

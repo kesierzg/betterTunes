@@ -2,40 +2,19 @@ use bettertunes_core::profile::{self, PathMap, Settings};
 use bettertunes_core::sync::Remap;
 use bettertunes_core::{clones, Library, Track};
 use bettertunes_device::{find_devices, ipod, lockdown::Lockdown, model_name, Device};
+use bettertunes_engine::library::{open_library, remap};
+use bettertunes_engine::{
+    apps, backupall, books, device, files, jailbreak, media, navidrome, pim, pull, ssh, sync,
+    transfer, watch,
+};
 use clap::{Parser, Subcommand};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-mod apps;
-mod backupall;
-mod books;
-mod classic;
-mod decrypt;
-mod device;
-mod deviceinfo;
-mod devicemusic;
-mod files;
-mod fullbackup;
-mod iphone3;
-mod itlp;
-mod jailbreak;
-mod keychain;
-mod media;
-mod navidrome;
-mod phone;
-mod photodb;
-mod pim;
 mod progress;
-mod pull;
-mod settings;
-mod push;
-mod ssh;
-mod sync;
-mod tones;
-mod transfer;
+mod terminal;
 mod tui;
-mod watch;
 
 /// betterTunes: manage your music library and sync it to iPods and iPhones.
 #[derive(Parser)]
@@ -217,6 +196,7 @@ fn main() -> ExitCode {
     if ssh::askpass() {
         return ExitCode::SUCCESS;
     }
+    bettertunes_engine::host::set(Box::new(terminal::Terminal::new()));
     let cli = Cli::parse();
     bettertunes_device::set_fast_transfers(
         Settings::load()
@@ -330,40 +310,6 @@ fn main() -> ExitCode {
 fn parse_remap(s: &str) -> Result<(PathBuf, PathBuf), String> {
     let (from, to) = s.split_once('=').ok_or("expected FROM=TO")?;
     Ok((from.into(), to.into()))
-}
-
-/// The library to use: `--library`, else the one set with `bt library`,
-/// else this computer's own. A set library that isn't there (another Mac's
-/// disk not mounted) is an error rather than a reason to use this one's.
-fn library_path(arg: Option<PathBuf>) -> Option<PathBuf> {
-    if arg.is_some() {
-        return arg;
-    }
-    if let Some(path) = Settings::load().unwrap_or_default().library {
-        if path.exists() {
-            return Some(path);
-        }
-        eprintln!(
-            "bt: the library set with `bt library` isn't there: {}\n    \
-             Is the other Mac's disk mounted? (`bt library --reset` uses this computer's)",
-            path.display()
-        );
-        return None;
-    }
-    let found = Library::default_paths().into_iter().find(|p| p.exists());
-    if found.is_none() {
-        eprintln!("bt: no library found; choose one with `bt library PATH`");
-    }
-    found
-}
-
-/// `--remap` options, else the mapping saved with `bt library`.
-fn remap(args: Vec<(PathBuf, PathBuf)>) -> Remap {
-    if !args.is_empty() {
-        return Remap(args);
-    }
-    let saved = Settings::load().unwrap_or_default().remap;
-    Remap(saved.into_iter().map(|m| (m.from, m.to)).collect())
 }
 
 /// `bt library`: shows, sets or resets the library to use.
@@ -522,31 +468,6 @@ fn set_library(
         )?;
     }
     Ok(ExitCode::SUCCESS)
-}
-
-pub(crate) fn open_library(path: Option<PathBuf>) -> Option<(Library, PathBuf)> {
-    if path.is_none() {
-        if let Some(server) = Settings::load().unwrap_or_default().navidrome {
-            return match navidrome::open(&server) {
-                Ok(mut lib) => {
-                    lib.classify();
-                    Some((lib, PathBuf::from(&server.url)))
-                }
-                Err(e) => {
-                    eprintln!("bt: {e}");
-                    None
-                }
-            };
-        }
-    }
-    let path = library_path(path)?;
-    match Library::open(&path) {
-        Ok(lib) => Some((lib, path)),
-        Err(e) => {
-            eprintln!("bt: {}: {e}", path.display());
-            None
-        }
-    }
 }
 
 /// "Model, iOS version, "name"", read inside a session when the device is

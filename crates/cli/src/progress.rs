@@ -1,5 +1,6 @@
-//! A one-line progress bar for the terminal: `Copying [#####-----] 12/157 Song`.
-//! Without a terminal, it prints a line every 10% instead.
+//! The terminal's progress bar for the engine's progress events:
+//! `Copying [#####-----] 12/157 Song`. Without a terminal, it prints a line
+//! every 10% instead.
 
 use std::io::{IsTerminal, Write};
 
@@ -55,12 +56,6 @@ impl Bar {
             eprintln!();
             self.open = false;
         }
-    }
-}
-
-impl Drop for Bar {
-    fn drop(&mut self) {
-        self.end_line();
     }
 }
 

@@ -365,7 +365,7 @@ pub fn photos(args: PhotosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             Ok(ExitCode::FAILURE)
         }
     }
@@ -459,7 +459,7 @@ fn dcim_files(afc: &mut Afc) -> Result<Vec<String>, String> {
     Ok(files)
 }
 
-pub(crate) fn export_photos(
+pub fn export_photos(
     device: &Device,
     dir: &Path,
     album: Option<&str>,
@@ -731,19 +731,13 @@ fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
     if yes {
         return Ok(true);
     }
-    if !io::IsTerminal::is_terminal(&io::stdin()) {
-        return Err(format!(
-            "{prompt} (pass --yes to go ahead without a terminal)"
-        ));
-    }
-    dialoguer::Confirm::new()
-        .with_prompt(prompt)
-        .default(false)
-        .interact()
-        .map_err(fail)
+    crate::host::get()
+        .confirm(prompt, false)
+        .map_err(fail)?
+        .ok_or_else(|| format!("{prompt} (pass --yes to go ahead without a terminal)"))
 }
 
-pub(crate) fn import_photos(
+pub fn import_photos(
     device: &Device,
     paths: &[PathBuf],
     yes: bool,
@@ -956,7 +950,7 @@ fn read_memos(db: &Path) -> Result<Vec<Memo>, String> {
 }
 
 /// Local time parts of a Unix time: year, month, day, hour, minute, second.
-pub(crate) fn local_parts(unix: f64) -> (i32, u32, u32, u32, u32, u32) {
+pub fn local_parts(unix: f64) -> (i32, u32, u32, u32, u32, u32) {
     let t = unix as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: both pointers are valid for the call.
@@ -984,13 +978,13 @@ fn memo_name(m: &Memo) -> String {
 }
 
 /// A voice memo as the full-screen view lists it.
-pub(crate) struct MemoRow {
+pub struct MemoRow {
     pub name: String,
     pub length: String,
 }
 
 /// The device's voice memos, for listing.
-pub(crate) fn list_memos(device: &Device) -> Result<Vec<MemoRow>, String> {
+pub fn list_memos(device: &Device) -> Result<Vec<MemoRow>, String> {
     let mut afc = afc_of(device)?;
     Ok(load_memos(&mut afc)?
         .0
@@ -1008,7 +1002,7 @@ pub(crate) fn list_memos(device: &Device) -> Result<Vec<MemoRow>, String> {
 
 /// Copies every voice memo into `dir`; returns how many were copied and
 /// how many were there already.
-pub(crate) fn export_all_memos(device: &Device, dir: &Path) -> Result<(usize, usize), String> {
+pub fn export_all_memos(device: &Device, dir: &Path) -> Result<(usize, usize), String> {
     let mut afc = afc_of(device)?;
     let (memos, _) = load_memos(&mut afc)?;
     export_memos(&mut afc, &memos, dir)
@@ -1157,7 +1151,7 @@ pub fn memos(args: MemosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             Ok(ExitCode::FAILURE)
         }
     }
@@ -1244,7 +1238,7 @@ fn import_memos(
 
 /// A recording to put in Voice Memos: its file, the label to show (else
 /// one taken from the file's name), and the library's ID for it.
-pub(crate) struct MemoFile {
+pub struct MemoFile {
     pub path: PathBuf,
     pub label: Option<String>,
     pub pid: Option<u64>,
@@ -1253,7 +1247,7 @@ pub(crate) struct MemoFile {
 /// Puts the library's voice memos into the device's Voice Memos (iOS 5
 /// and later), leaving the ones already there: returns how many were added
 /// and how many were there.
-pub(crate) fn sync_memos(device: &Device, files: &[MemoFile]) -> Result<(usize, usize), String> {
+pub fn sync_memos(device: &Device, files: &[MemoFile]) -> Result<(usize, usize), String> {
     let mut afc = afc_of(device)?;
     let db = format!("{RECORDINGS}/Recordings.db");
     let (memos, _) = load_memos(&mut afc)?;

@@ -150,6 +150,7 @@ version = "0.1.0"
 dependencies = [
  "bettertunes-core",
  "bettertunes-device",
+ "bettertunes-engine",
  "clap",
  "dialoguer",
  "image",
@@ -187,6 +188,21 @@ dependencies = [
  "openssl",
  "openssl-src",
  "plist",
+]
+
+[[package]]
+name = "bettertunes-engine"
+version = "0.1.0"
+dependencies = [
+ "bettertunes-core",
+ "bettertunes-device",
+ "clap",
+ "image",
+ "libc",
+ "md-5",
+ "plist",
+ "rusqlite",
+ "zip",
 ]
 
 [[package]]

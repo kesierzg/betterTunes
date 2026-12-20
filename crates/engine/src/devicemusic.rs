@@ -191,7 +191,7 @@ pub fn backup_missing(
             .and_then(|i| i.get("st_size").and_then(|v| v.parse::<u64>().ok()));
         let Some(size) = size else {
             bar.end_line();
-            eprintln!("bt: {}: the file isn't on the device", s.path);
+            crate::note!("bt: {}: the file isn't on the device", s.path);
             continue;
         };
         if std::fs::metadata(&dest).is_ok_and(|m| m.len() == size) {

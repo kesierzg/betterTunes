@@ -139,13 +139,13 @@ fn finish(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
-pub(crate) fn ios_major(device: &Device) -> u32 {
+pub fn ios_major(device: &Device) -> u32 {
     device
         .session()
         .ok()
@@ -226,7 +226,7 @@ fn install(device: &Device, ipas: &[PathBuf], out: &mut impl Write) -> Result<()
 /// jailbroken device whose installation service doesn't start (iOS 6 on
 /// newer hardware) but that has SSH installs it with IPA Installer
 /// Console (`installipa`) instead.
-pub(crate) fn install_one(device: &Device, ipa: &Path, out: &mut impl Write) -> Result<(), String> {
+pub fn install_one(device: &Device, ipa: &Path, out: &mut impl Write) -> Result<(), String> {
     match install_staged(device, ipa, out) {
         Err(e) if service_failed(&e) && crate::ssh::available(device) => {
             writeln!(out, "\n  The installation service doesn't start; using SSH.").map_err(fail)?;
@@ -434,11 +434,11 @@ fn layout(device: &Device, command: LayoutCommand, out: &mut impl Write) -> Resu
 }
 
 /// `layout save` and `layout load`, for `bt backup` and `bt restore`.
-pub(crate) fn save_layout(device: &Device, file: &Path, out: &mut impl Write) -> Result<(), String> {
+pub fn save_layout(device: &Device, file: &Path, out: &mut impl Write) -> Result<(), String> {
     layout(device, LayoutCommand::Save { file: file.to_path_buf() }, out)
 }
 
-pub(crate) fn load_layout(device: &Device, file: &Path, yes: bool, out: &mut impl Write) -> Result<(), String> {
+pub fn load_layout(device: &Device, file: &Path, yes: bool, out: &mut impl Write) -> Result<(), String> {
     layout(device, LayoutCommand::Load { file: file.to_path_buf(), yes }, out)
 }
 
@@ -602,20 +602,14 @@ fn only_apps(pages: &[Value], have: &HashSet<String>) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
+pub fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
     if yes {
         return Ok(true);
     }
-    if !io::IsTerminal::is_terminal(&io::stdin()) {
-        return Err(format!(
-            "{prompt} (pass --yes to go ahead without a terminal)"
-        ));
-    }
-    dialoguer::Confirm::new()
-        .with_prompt(prompt)
-        .default(false)
-        .interact()
-        .map_err(fail)
+    crate::host::get()
+        .confirm(prompt, false)
+        .map_err(fail)?
+        .ok_or_else(|| format!("{prompt} (pass --yes to go ahead without a terminal)"))
 }
 
 fn uninstall(
@@ -834,7 +828,7 @@ fn zip_bundle(afc: &mut Afc, bundle: &str, dest: &Path) -> Result<u64, String> {
     Ok(std::fs::metadata(dest).map_or(0, |m| m.len()))
 }
 
-pub(crate) fn backup(
+pub fn backup(
     device: &Device,
     dir: &Path,
     wanted: &[String],
@@ -901,7 +895,7 @@ pub(crate) fn backup(
     Ok(())
 }
 
-pub(crate) fn restore_data(
+pub fn restore_data(
     device: &Device,
     wanted: &str,
     dir: &Path,

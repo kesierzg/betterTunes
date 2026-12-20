@@ -15,7 +15,7 @@ use crate::jailbreak::ChoiceArgs;
 use bettertunes_core::profile;
 use bettertunes_device::Device;
 use clap::Args;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -106,18 +106,15 @@ fn choose(named: &[String], dir: Option<&Path>, yes: bool, verb: &str) -> Result
     }
     let mut parts: Vec<String> = Vec::new();
     if named.is_empty() {
-        if yes || !io::stdin().is_terminal() {
+        if yes || !crate::host::get().interactive() {
             return Err(format!("say what to {verb}: {}", available.join(", ")));
         }
         let shown: Vec<&str> = available.iter().filter(|p| **p != "app-data").copied().collect();
-        let labels: Vec<&str> = shown.iter().map(|p| label(p)).collect();
+        let labels: Vec<String> = shown.iter().map(|p| label(p).to_string()).collect();
         // The jailbreak isn't ticked: it changes the most.
         let defaults: Vec<bool> = shown.iter().map(|p| *p != "jailbreak").collect();
-        let picked = dialoguer::MultiSelect::with_theme(&dialoguer::theme::ColorfulTheme::default())
-            .with_prompt(format!("What to {verb} (space toggles, enter confirms)"))
-            .items(&labels)
-            .defaults(&defaults)
-            .interact_opt()
+        let picked = crate::host::get()
+            .choose_many(&format!("What to {verb} (space toggles, enter confirms)"), &labels, &defaults)
             .map_err(fail)?
             .unwrap_or_default();
         parts = picked.into_iter().map(|i| shown[i].to_owned()).collect();
@@ -213,7 +210,7 @@ fn finish(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             ExitCode::FAILURE
         }
     }

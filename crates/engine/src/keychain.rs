@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const HELPER: &[u8] = include_bytes!("../helpers/bt-keychain");
-pub(crate) const FILE: &str = "passwords.plist";
+pub const FILE: &str = "passwords.plist";
 const DB: &str = "/var/Keychains/keychain-2.db";
 
 /// Groups whose items belong to the device itself (its identity, push
@@ -119,7 +119,7 @@ fn device_groups(device: &Device) -> Result<Vec<String>, String> {
 }
 
 /// The device's movable passwords saved into `dir/passwords.plist`.
-pub(crate) fn save(device: &Device, dir: &Path, out: &mut impl Write) -> Result<(), String> {
+pub fn save(device: &Device, dir: &Path, out: &mut impl Write) -> Result<(), String> {
     if !crate::ssh::available(device) {
         return Err("passwords need SSH on the device (OpenSSH from Cydia)".into());
     }
@@ -178,7 +178,7 @@ fn write_private(file: &Path, value: &Value) -> Result<(), String> {
 
 /// The passwords in `dir/passwords.plist` added to the device (ones there
 /// already get the saved password).
-pub(crate) fn load(device: &Device, dir: &Path, out: &mut impl Write) -> Result<(), String> {
+pub fn load(device: &Device, dir: &Path, out: &mut impl Write) -> Result<(), String> {
     if !crate::ssh::available(device) {
         return Err("passwords need SSH on the device (OpenSSH from Cydia)".into());
     }

@@ -611,8 +611,10 @@ Later: a desktop app on top of `core`. After 1.0, maybe non-Apple devices
   - whole-device backups: `backup.rs`
   - device info: `info.rs`
   - the relay: `relay.rs`
-- `crates/cli` is the `bt` command:
-  - the full-screen view: `tui.rs`
+- `crates/engine` does what the commands do, for any front end:
+  - the front end it runs under (`host.rs`): it asks its questions, reports
+    progress and prints its messages through a `Host`, never the terminal
+  - which library to read (`library.rs`)
   - sync for the iPod touch 1G (`push.rs`), iPhone OS 2.x–4.x (`iphone3.rs`,
     with its SQLite databases in `itlp.rs`), iOS 5+ (`phone.rs`) and classic
     iPods (`classic.rs`)
@@ -620,6 +622,8 @@ Later: a desktop app on top of `core`. After 1.0, maybe non-Apple devices
     (`watch.rs`)
   - backups: `backupall.rs` (`bt backup`), `fullbackup.rs`, `jailbreak.rs`,
     `devicemusic.rs`
+- `crates/cli` is the `bt` command: its options (`main.rs`), the full-screen
+  view (`tui.rs`), and the terminal host (`terminal.rs`, `progress.rs`)
 
 ## Testing
 

@@ -87,8 +87,8 @@ licensed under the terms of the WTFPL <http://sam.zoy.org/wtfpl/>
 and the rest of that file is Copyright (C) 2009 Chris Lee and Christophe
 Fergeau, under the GNU Lesser General Public License 2.1 or later.
 
-`crates/cli/src/itlp_library.sql` and the other database layouts in
-`crates/cli/src/itlp.rs` come from libgpod's `itdb_sqlite_queries.h`
+`crates/engine/src/itlp_library.sql` and the other database layouts in
+`crates/engine/src/itlp.rs` come from libgpod's `itdb_sqlite_queries.h`
 (Copyright (C) 2009 Nikias Bassen), and the way the databases are filled and
 the iPhoneSortKey function follow its `itdb_sqlite.c`; both are under the GNU
 Lesser General Public License 2.1 or later, whose terms allow them to be used

@@ -25,7 +25,7 @@ pub fn run(
         return match login_item(install, out) {
             Ok(()) => Ok(ExitCode::SUCCESS),
             Err(e) => {
-                eprintln!("bt: {e}");
+                crate::note!("bt: {e}");
                 Ok(ExitCode::FAILURE)
             }
         };

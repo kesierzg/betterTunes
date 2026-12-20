@@ -25,7 +25,7 @@ use bettertunes_core::Library;
 use bettertunes_device::afc::{self, Afc};
 use bettertunes_device::Device;
 use std::collections::HashMap;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
@@ -98,7 +98,7 @@ pub fn gather_any(profile: &Profile, lib: &Library) -> Result<Pulled, String> {
 
 /// Saves the pending list and works out the changes, with the saved
 /// On-The-Go playlists counted as playlists made on the device.
-pub(crate) fn finish(
+pub fn finish(
     mut pending: Pending,
     device_id: &str,
     lib: &Library,
@@ -118,7 +118,7 @@ pub(crate) fn finish(
 
 /// Adds On-The-Go playlists (the first is "On-The-Go 1") to the pending
 /// list; songs already listed aren't added twice.
-pub(crate) fn merge_otg(pending: &mut Pending, lists: &[Vec<u64>]) {
+pub fn merge_otg(pending: &mut Pending, lists: &[Vec<u64>]) {
     for (n, tracks) in lists.iter().enumerate() {
         let name = format!("On-The-Go {}", n + 1);
         let new = PendingPlaylist::new(&name, tracks);
@@ -346,7 +346,7 @@ pub fn run(
     let pulled = match gather_any(profile, lib) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("bt: pull failed: {e}");
+            crate::note!("bt: pull failed: {e}");
             return Ok(ExitCode::FAILURE);
         }
     };
@@ -375,7 +375,7 @@ pub fn run(
                 Ok(ExitCode::SUCCESS)
             }
             Err(e) => {
-                eprintln!("bt: {e}");
+                crate::note!("bt: {e}");
                 Ok(ExitCode::FAILURE)
             }
         };
@@ -394,7 +394,7 @@ pub fn run(
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             Ok(ExitCode::FAILURE)
         }
     }
@@ -493,13 +493,9 @@ fn describe(lib: &Library, c: &Changes, out: &mut impl Write) -> io::Result<()> 
 }
 
 fn confirm(prompt: &str) -> io::Result<bool> {
-    if !io::stdin().is_terminal() {
-        eprintln!("bt: no terminal to ask in; pass --yes to apply");
-        return Ok(false);
+    let answer = crate::host::get().confirm(prompt, true)?;
+    if answer.is_none() {
+        crate::note!("bt: no terminal to ask in; pass --yes to apply");
     }
-    dialoguer::Confirm::new()
-        .with_prompt(prompt)
-        .default(true)
-        .interact()
-        .map_err(|dialoguer::Error::IO(e)| e)
+    Ok(answer == Some(true))
 }

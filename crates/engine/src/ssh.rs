@@ -30,7 +30,7 @@ pub fn askpass() -> bool {
     if std::env::var_os(ASKPASS_FLAG).is_none() {
         return false;
     }
-    println!("{}", std::env::var(PASSWORD_VAR).unwrap_or_default());
+    crate::say!("{}", std::env::var(PASSWORD_VAR).unwrap_or_default());
     true
 }
 

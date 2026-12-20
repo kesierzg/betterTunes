@@ -105,7 +105,7 @@ impl SongKey {
         }
     }
 
-    pub(crate) fn of(t: &Track) -> SongKey {
+    pub fn of(t: &Track) -> SongKey {
         SongKey::new(
             t.title.as_deref(),
             t.artist.as_deref(),
@@ -116,7 +116,7 @@ impl SongKey {
 
     /// The same song: same names, and lengths within two seconds when both
     /// are known. A song without a title matches nothing.
-    pub(crate) fn matches(&self, other: &SongKey) -> bool {
+    pub fn matches(&self, other: &SongKey) -> bool {
         !self.title.is_empty()
             && (
                 self.title.as_str(),
@@ -316,7 +316,7 @@ pub fn library_id(prefs: &[u8]) -> Option<String> {
 }
 
 /// Whether `table` has `column` (or, with `None`, exists).
-pub(crate) fn has(conn: &rusqlite::Connection, table: &str, column: Option<&str>) -> bool {
+pub fn has(conn: &rusqlite::Connection, table: &str, column: Option<&str>) -> bool {
     let Ok(mut q) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
         return false;
     };
@@ -333,7 +333,7 @@ pub(crate) fn has(conn: &rusqlite::Connection, table: &str, column: Option<&str>
 }
 
 /// Seconds since 1904 in local time, from seconds since 2001 (UTC).
-pub(crate) fn mac_local(since_2001: f64) -> Option<u32> {
+pub fn mac_local(since_2001: f64) -> Option<u32> {
     if since_2001 <= 0.0 {
         return None;
     }
@@ -343,7 +343,7 @@ pub(crate) fn mac_local(since_2001: f64) -> Option<u32> {
 }
 
 /// This computer's offset from UTC at `unix`, in seconds.
-pub(crate) fn utc_offset(unix: i64) -> i64 {
+pub fn utc_offset(unix: i64) -> i64 {
     let t = unix as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: both pointers are valid for the call.
@@ -658,7 +658,7 @@ fn keep_database(db: &Path, udid: &str) {
 
 /// Copies the phone's music database (with its journal) to a temporary
 /// folder and hands `read` its path.
-pub(crate) fn with_database<T>(
+pub fn with_database<T>(
     afc: &mut Afc,
     read: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<T, String> {

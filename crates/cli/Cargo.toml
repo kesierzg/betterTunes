@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 bettertunes-core = { path = "../core" }
 bettertunes-device = { path = "../device" }
+bettertunes-engine = { path = "../engine" }
 clap = { version = "4", features = ["derive"] }
 dialoguer = "0.12"
 libc = "0.2"

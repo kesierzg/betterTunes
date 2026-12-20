@@ -21,7 +21,7 @@ use bettertunes_device::Device;
 use clap::{Args, Subcommand};
 use plist::{Dictionary, Value};
 use std::collections::BTreeMap;
-use std::io::{self, IsTerminal, Seek, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -225,7 +225,7 @@ pub fn run(args: JailbreakArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             return Ok(match crate::ssh::run(&device, &command.join(" "), None) {
                 Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
                 Err(e) => {
-                    eprintln!("bt: {e}");
+                    crate::note!("bt: {e}");
                     ExitCode::FAILURE
                 }
             });
@@ -234,7 +234,7 @@ pub fn run(args: JailbreakArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             Ok(ExitCode::FAILURE)
         }
     }
@@ -456,7 +456,7 @@ fn cydia_sources_key(path: &str) -> &'static str {
     }
 }
 
-pub(crate) fn repos_in_data(path: &str, data: &[u8]) -> Vec<String> {
+pub fn repos_in_data(path: &str, data: &[u8]) -> Vec<String> {
     if path.ends_with(".plist") {
         plist::from_bytes::<Value>(data)
             .map(|v| {
@@ -532,17 +532,13 @@ fn pick(
         .filter(|(_, _, d)| *d)
         .map(|(id, _, _)| id.clone())
         .collect();
-    if yes || items.is_empty() || !io::stdin().is_terminal() {
+    if yes || items.is_empty() || !crate::host::get().interactive() {
         return Ok(defaults);
     }
-    let labels: Vec<&str> = items.iter().map(|(_, l, _)| l.as_str()).collect();
+    let labels: Vec<String> = items.iter().map(|(_, l, _)| l.clone()).collect();
     let checked: Vec<bool> = items.iter().map(|(_, _, d)| *d).collect();
-    let chosen = dialoguer::MultiSelect::with_theme(&dialoguer::theme::ColorfulTheme::default())
-        .with_prompt(format!("{what} to take (space toggles, enter confirms)"))
-        .items(&labels)
-        .defaults(&checked)
-        .max_length(20)
-        .interact_opt()
+    let chosen = crate::host::get()
+        .choose_many(&format!("{what} to take (space toggles, enter confirms)"), &labels, &checked)
         .map_err(fail)?
         .ok_or("cancelled")?;
     Ok(chosen.into_iter().map(|i| items[i].0.clone()).collect())
@@ -746,7 +742,7 @@ pub fn backup(
     writeln!(out, "Saved to {}.", dir.display()).map_err(fail)?;
     if !problems.is_empty() {
         for p in &problems {
-            eprintln!("bt: {p}");
+            crate::note!("bt: {p}");
         }
         return Err(format!("{} items weren't saved", problems.len()));
     }

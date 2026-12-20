@@ -141,7 +141,7 @@ fn run_result(r: Result<(), String>) -> io::Result<ExitCode> {
     Ok(match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             ExitCode::FAILURE
         }
     })
@@ -186,7 +186,7 @@ pub fn contacts_cmd(args: ContactsArgs, out: &mut impl Write) -> io::Result<Exit
 }
 
 /// The device's contacts into a vCard file; returns how many.
-pub(crate) fn export_contacts(device: &Device, file: &Path) -> Result<usize, String> {
+pub fn export_contacts(device: &Device, file: &Path) -> Result<usize, String> {
     let list = contacts::from_records(&read_all(device, mobilesync::CONTACTS)?);
     std::fs::write(file, contacts::to_vcard(&list)).map_err(fail)?;
     Ok(list.len())
@@ -194,7 +194,7 @@ pub(crate) fn export_contacts(device: &Device, file: &Path) -> Result<usize, Str
 
 /// The device's events (of one calendar, or all) into an .ics file;
 /// returns how many.
-pub(crate) fn export_events(device: &Device, file: &Path, calendar: Option<&str>) -> Result<usize, String> {
+pub fn export_events(device: &Device, file: &Path, calendar: Option<&str>) -> Result<usize, String> {
     let mut events = calendars::from_records(&read_all(device, mobilesync::CALENDARS)?);
     if let Some(c) = calendar {
         events.retain(|e| e.calendar.as_deref() == Some(c));
@@ -205,13 +205,13 @@ pub(crate) fn export_events(device: &Device, file: &Path, calendar: Option<&str>
 }
 
 /// Safari's bookmarks into a bookmarks HTML file; returns how many.
-pub(crate) fn export_bookmarks(device: &Device, file: &Path) -> Result<usize, String> {
+pub fn export_bookmarks(device: &Device, file: &Path) -> Result<usize, String> {
     let tree = bookmarks::from_records(&read_all(device, mobilesync::BOOKMARKS)?);
     std::fs::write(file, bookmarks::to_html(&tree, "Bookmarks")).map_err(fail)?;
     Ok(tree.iter().map(bookmarks::Node::count).sum())
 }
 
-pub(crate) fn add_contacts(
+pub fn add_contacts(
     device: &Device,
     files: &[PathBuf],
     yes: bool,
@@ -313,7 +313,7 @@ fn event_key(e: &calendars::Event) -> (String, i64) {
     )
 }
 
-pub(crate) fn add_events(
+pub fn add_events(
     device: &Device,
     files: &[PathBuf],
     calendar: Option<String>,
@@ -421,7 +421,7 @@ pub fn bookmarks_cmd(args: BookmarksArgs, out: &mut impl Write) -> io::Result<Ex
     })())
 }
 
-pub(crate) fn add_bookmarks(
+pub fn add_bookmarks(
     device: &Device,
     files: &[PathBuf],
     folder: &str,

@@ -5,7 +5,7 @@ use bettertunes_core::profile;
 use bettertunes_device::afc::{self, Afc};
 use bettertunes_device::{find_devices, Device};
 use clap::{Args, Subcommand};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -149,7 +149,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
             Err(e) => {
-                eprintln!("bt: {e}");
+                crate::note!("bt: {e}");
                 Ok(ExitCode::FAILURE)
             }
         };
@@ -167,7 +167,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(e) => {
-                    eprintln!("bt: {e}");
+                    crate::note!("bt: {e}");
                     Ok(ExitCode::FAILURE)
                 }
             };
@@ -178,7 +178,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
             Err(e) => {
-                eprintln!("bt: {e}");
+                crate::note!("bt: {e}");
                 Ok(ExitCode::FAILURE)
             }
         };
@@ -195,7 +195,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
             Err(e) => {
-                eprintln!("bt: {e}");
+                crate::note!("bt: {e}");
                 Ok(ExitCode::FAILURE)
             }
         };
@@ -244,7 +244,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                 .join("before-restore")
                 .join(timestamp());
             if let Err(e) = crate::fullbackup::run_backup(&device, Some(before), true, out) {
-                eprintln!("bt: {e}");
+                crate::note!("bt: {e}");
                 writeln!(out, "The backup failed, so nothing was restored.")?;
                 return Ok(ExitCode::FAILURE);
             }
@@ -270,7 +270,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
             Err(e) => {
-                eprintln!("bt: {e}");
+                crate::note!("bt: {e}");
                 Ok(ExitCode::FAILURE)
             }
         };
@@ -343,7 +343,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                     Ok(()) => {}
                     Err(bettertunes_device::Error::Refused(msg)) if msg.contains("not found") => {}
                     Err(e) => {
-                        eprintln!("bt: {path}: {e}");
+                        crate::note!("bt: {path}: {e}");
                         failed += 1;
                     }
                 }
@@ -371,7 +371,7 @@ pub fn rename(device: &Device, name: &str) -> Result<(), String> {
 
 /// The one USB-connected iOS device, or the one matching `wanted`.
 /// The sections, labels aligned.
-pub(crate) fn print_info(
+pub fn print_info(
     sections: &[bettertunes_device::info::Section],
     out: &mut impl Write,
 ) -> io::Result<()> {
@@ -392,9 +392,9 @@ pub(crate) fn print_info(
     Ok(())
 }
 
-pub(crate) fn pick(wanted: Option<&str>) -> Option<Device> {
+pub fn pick(wanted: Option<&str>) -> Option<Device> {
     let matching = |d: &Device| wanted.is_none_or(|w| d.udid.starts_with(w));
-    let mut devices: Vec<_> = find_devices(|e| eprintln!("bt: {e}"))
+    let mut devices: Vec<_> = find_devices(|e| crate::note!("bt: {e}"))
         .into_iter()
         .filter(matching)
         .collect();
@@ -416,14 +416,14 @@ pub(crate) fn pick(wanted: Option<&str>) -> Option<Device> {
     match devices.len() {
         1 => devices.pop(),
         0 => {
-            eprintln!(
+            crate::note!(
                 "bt: no matching iPhone, iPad or iPod touch on USB or Wi-Fi (see `bt devices`)"
             );
             None
         }
         _ => {
-            eprintln!("bt: several devices connected; pick one with --device:");
-            devices.iter().for_each(|d| eprintln!("    {}", d.udid));
+            crate::note!("bt: several devices connected; pick one with --device:");
+            devices.iter().for_each(|d| crate::note!("    {}", d.udid));
             None
         }
     }
@@ -432,26 +432,18 @@ pub(crate) fn pick(wanted: Option<&str>) -> Option<Device> {
 /// Asks a yes/no question. Without a terminal, says how to answer with
 /// options and returns `None`.
 fn ask_opt(prompt: &str, default: bool) -> io::Result<Option<bool>> {
-    if !io::stdin().is_terminal() {
-        return Ok(None);
-    }
-    dialoguer::Confirm::new()
-        .with_prompt(prompt)
-        .default(default)
-        .interact()
-        .map(Some)
-        .map_err(|dialoguer::Error::IO(e)| e)
+    crate::host::get().confirm(prompt, default)
 }
 
 /// Asks before a change; without a terminal, refuses (pass --yes).
-pub(crate) fn confirm(prompt: &str) -> Result<bool, String> {
+pub fn confirm(prompt: &str) -> Result<bool, String> {
     ask(prompt, false).map_err(|e| e.to_string())
 }
 
-pub(crate) fn ask(prompt: &str, default: bool) -> io::Result<bool> {
+pub fn ask(prompt: &str, default: bool) -> io::Result<bool> {
     let answer = ask_opt(prompt, default)?;
     if answer.is_none() {
-        eprintln!("bt: no terminal to ask in; pass --yes to go ahead");
+        crate::note!("bt: no terminal to ask in; pass --yes to go ahead");
     }
     Ok(answer == Some(true))
 }
@@ -480,7 +472,7 @@ fn report(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             ExitCode::FAILURE
         }
     }
@@ -581,7 +573,7 @@ fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 /// UTC "YYYYMMDD-HHMMSS".
-pub(crate) fn timestamp() -> String {
+pub fn timestamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

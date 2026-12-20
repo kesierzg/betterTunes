@@ -673,7 +673,7 @@ fn post(dir: &Path, cmds: &plist::Value) -> rusqlite::Result<()> {
     for name in names {
         if let Some(cmd) = sql.get(name).and_then(plist::Value::as_string) {
             if let Err(e) = tx.execute_batch(cmd) {
-                eprintln!("bt: the device's database command {name:?} failed: {e}");
+                crate::note!("bt: the device's database command {name:?} failed: {e}");
             }
         }
     }

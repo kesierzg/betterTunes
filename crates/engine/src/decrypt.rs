@@ -68,7 +68,7 @@ pub fn decrypt(
 /// when it isn't encrypted, its "(decrypted)" copy when there is one, or
 /// one made now (on `source`, the device where it opens, when every slice
 /// is encrypted).
-pub(crate) fn ready(ipa: &Path, source: Option<&str>, out: &mut impl Write) -> Result<PathBuf, String> {
+pub fn ready(ipa: &Path, source: Option<&str>, out: &mut impl Write) -> Result<PathBuf, String> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(ipa).map_err(fail)?).map_err(fail)?;
     let b = bundle(&mut zip)?;
     let mut exe = Vec::new();
@@ -277,7 +277,7 @@ fn sign(ldid: &Path, id: &str, original: &[u8], decrypted: Vec<u8>) -> Result<Ve
     result
 }
 
-pub(crate) fn which(name: &str) -> Option<PathBuf> {
+pub fn which(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH")?
         .to_str()?
         .split(':')

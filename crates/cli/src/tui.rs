@@ -1,7 +1,7 @@
 //! `bt` without a command: a full-screen view for choosing what goes on each
 //! device, how it's converted, and whether it fits.
 
-use crate::sync::{self as cli, Seen};
+use bettertunes_engine::sync::{self as cli, Seen};
 use bettertunes_core::profile::{self, Profile, Storage};
 use bettertunes_core::sync::{self, AlbumRef, Conversion, PlaylistRef, Remap, Skip, AAC_RATES};
 use bettertunes_core::transcode::{self, Encoder};
@@ -54,7 +54,7 @@ enum Loaded<T> {
 
 /// The current device's voice memos, apps and details.
 struct Pane {
-    memos: Loaded<Vec<crate::media::MemoRow>>,
+    memos: Loaded<Vec<bettertunes_engine::media::MemoRow>>,
     apps: Loaded<Vec<bettertunes_device::apps::App>>,
     info: Loaded<Vec<bettertunes_device::info::Section>>,
 }
@@ -120,7 +120,7 @@ enum Msg {
     /// A device (by index) got a new name.
     Renamed(usize, String),
     /// What was read from a device (by index) for a section.
-    Memos(usize, Result<Vec<crate::media::MemoRow>, String>),
+    Memos(usize, Result<Vec<bettertunes_engine::media::MemoRow>, String>),
     Apps(usize, Result<Vec<bettertunes_device::apps::App>, String>),
     Info(
         usize,
@@ -651,12 +651,12 @@ impl<'a> App<'a> {
         let id = self.profile().id.clone();
         let tx = self.tx.clone();
         let device =
-            move || crate::push::find(&id).ok_or_else(|| "the device isn't connected".to_string());
+            move || bettertunes_engine::push::find(&id).ok_or_else(|| "the device isn't connected".to_string());
         match self.section {
             Section::Memos if again || matches!(self.pane.memos, Loaded::No) => {
                 self.pane.memos = Loaded::Loading;
                 std::thread::spawn(move || {
-                    let r = device().and_then(|d| crate::media::list_memos(&d));
+                    let r = device().and_then(|d| bettertunes_engine::media::list_memos(&d));
                     let _ = tx.send(Msg::Memos(index, r));
                 });
             }
@@ -674,7 +674,7 @@ impl<'a> App<'a> {
             Section::Info if again || matches!(self.pane.info, Loaded::No) => {
                 self.pane.info = Loaded::Loading;
                 std::thread::spawn(move || {
-                    let r = device().and_then(|d| crate::deviceinfo::sections(&d, false));
+                    let r = device().and_then(|d| bettertunes_engine::deviceinfo::sections(&d, false));
                     let _ = tx.send(Msg::Info(index, r));
                 });
             }
@@ -742,7 +742,7 @@ impl<'a> App<'a> {
                 self.start_device_job(
                     "Copying the voice memos",
                     |d, dir| {
-                        crate::media::export_all_memos(d, dir).map(|(copied, skipped)| {
+                        bettertunes_engine::media::export_all_memos(d, dir).map(|(copied, skipped)| {
                             format!(
                                 "Copied {copied} voice memos to {} ({skipped} were there already).",
                                 dir.display()
@@ -759,7 +759,7 @@ impl<'a> App<'a> {
                         &format!("Backing up {}", app.name),
                         move |d, dir| {
                             let mut log = Vec::new();
-                            let r = crate::apps::backup(
+                            let r = bettertunes_engine::apps::backup(
                                 d,
                                 dir,
                                 std::slice::from_ref(&app.id),
@@ -848,7 +848,7 @@ impl<'a> App<'a> {
         let id = self.profile().id.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let r = crate::push::find(&id)
+            let r = bettertunes_engine::push::find(&id)
                 .ok_or_else(|| "the device isn't connected".to_string())
                 .and_then(|d| job(&d, &dir));
             let _ = tx.send(Msg::Finished(match r {
@@ -879,7 +879,7 @@ impl<'a> App<'a> {
             &format!("Installing {name}"),
             move |d, _| {
                 let mut log = Vec::new();
-                crate::apps::install_one(d, &path, &mut log).map(|()| format!("Installed {name}."))
+                bettertunes_engine::apps::install_one(d, &path, &mut log).map(|()| format!("Installed {name}."))
             },
             PathBuf::new(),
         );
@@ -1178,30 +1178,30 @@ impl<'a> App<'a> {
         let (lib, remap, tx) = (self.lib, self.remap, self.tx.clone());
         scope.spawn(move || {
             let status = Mutex::new(tx.clone());
-            let progress = |e: crate::push::Event| {
+            let progress = |e: bettertunes_engine::push::Event| {
                 let tx = status.lock().unwrap();
                 let _ = match e {
-                    crate::push::Event::Step(s) => tx.send(Msg::Status(format!("{s}..."))),
-                    crate::push::Event::Converting { done, total } => {
+                    bettertunes_engine::push::Event::Step(s) => tx.send(Msg::Status(format!("{s}..."))),
+                    bettertunes_engine::push::Event::Converting { done, total } => {
                         tx.send(Msg::Bar("Converting".into(), done, total))
                     }
-                    crate::push::Event::PreparingArt { done, total } => {
+                    bettertunes_engine::push::Event::PreparingArt { done, total } => {
                         tx.send(Msg::Bar("Preparing cover art".into(), done, total))
                     }
-                    crate::push::Event::PreparingVideo { done, total } => {
+                    bettertunes_engine::push::Event::PreparingVideo { done, total } => {
                         tx.send(Msg::Bar("Preparing videos".into(), done, total))
                     }
-                    crate::push::Event::Downloading { done, total } => {
+                    bettertunes_engine::push::Event::Downloading { done, total } => {
                         tx.send(Msg::Bar("Downloading from the server".into(), done, total))
                     }
-                    crate::push::Event::Copying { done, total, track } => tx.send(Msg::Bar(
+                    bettertunes_engine::push::Event::Copying { done, total, track } => tx.send(Msg::Bar(
                         format!("Copying {}", cli::track_name(track)),
                         done + 1,
                         total,
                     )),
                 };
             };
-            let text = match crate::push::sync(lib, &p, remap, &progress) {
+            let text = match bettertunes_engine::push::sync(lib, &p, remap, &progress) {
                 Ok(r) => {
                     let mut text = format!(
                         "Synced: {} songs, {} playlists (copied {}, kept {}, removed {}).",
@@ -1241,7 +1241,7 @@ impl<'a> App<'a> {
         let (lib, tx) = (self.lib, self.tx.clone());
         scope.spawn(move || {
             let text = (|| {
-                let pulled = crate::pull::gather_any(&p, lib)?;
+                let pulled = bettertunes_engine::pull::gather_any(&p, lib)?;
                 if pulled.changes.is_empty() {
                     return Ok(format!("Nothing to bring back from {}.", p.name));
                 }
@@ -1253,7 +1253,7 @@ impl<'a> App<'a> {
                     c.copies.len(),
                     c.stats.len()
                 );
-                crate::pull::apply(c, &p, None).map(|m| summary + &m.replace('\n', " "))
+                bettertunes_engine::pull::apply(c, &p, None).map(|m| summary + &m.replace('\n', " "))
             })()
             .unwrap_or_else(|e: String| format!("Pull failed: {e}"));
             let _ = tx.send(Msg::Finished(text));
@@ -1273,9 +1273,9 @@ impl<'a> App<'a> {
         self.busy = true;
         self.message = format!("Renaming to \"{name}\"...");
         scope.spawn(move || {
-            let result = crate::push::find(&id)
+            let result = bettertunes_engine::push::find(&id)
                 .ok_or_else(|| "the device isn't connected over USB".to_owned())
-                .and_then(|d| crate::device::rename(&d, &name));
+                .and_then(|d| bettertunes_engine::device::rename(&d, &name));
             let _ = tx.send(match result {
                 Ok(()) => Msg::Renamed(index, name),
                 Err(e) => Msg::Finished(format!("Couldn't rename: {e}")),
@@ -1852,7 +1852,7 @@ fn convert(
         Err(e) => return e.to_string(),
     };
     let video_failures =
-        crate::push::prepare_videos(&plan, &cache, remap, p.video_target(), |done, total| {
+        bettertunes_engine::push::prepare_videos(&plan, &cache, remap, p.video_target(), |done, total| {
             let _ = tx.send(Msg::Bar("Preparing videos".into(), done, total));
         });
     // Reported with the other missing files.

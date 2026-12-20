@@ -1,0 +1,19 @@
+[package]
+name = "bettertunes-engine"
+description = "betterTunes engine: syncing, backups, apps and device tools, for any front end"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+bettertunes-core = { path = "../core" }
+bettertunes-device = { path = "../device" }
+# Still used by the command definitions that live beside each operation;
+# they move to the command-line crate in stage 2.
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+md-5 = "0.10"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+plist = "1"
+rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

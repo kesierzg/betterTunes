@@ -3,7 +3,7 @@
 use crate::jailbreak::ChoiceArgs;
 use bettertunes_core::profile;
 use clap::Args;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -49,7 +49,7 @@ pub struct BackupArgs {
 
 impl BackupArgs {
     /// The options `bt transfer` backs up with.
-    pub(crate) fn for_transfer(apps: Vec<String>, yes: bool) -> Self {
+    pub fn for_transfer(apps: Vec<String>, yes: bool) -> Self {
         BackupArgs {
             parts: Vec::new(),
             device: None,
@@ -63,7 +63,7 @@ impl BackupArgs {
     }
 }
 
-pub(crate) const PARTS: [(&str, &str); 16] = [
+pub const PARTS: [(&str, &str); 16] = [
     (
         "full",
         "Full backup (iTunes format: settings, app data, messages...)",
@@ -102,7 +102,7 @@ pub fn run(
     let parts = match chosen_parts(&args) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             return Ok(ExitCode::FAILURE);
         }
     };
@@ -124,7 +124,7 @@ pub fn run(
     let failed = match back_up(&device, &parts, &base, &args, library, out) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             return Ok(ExitCode::FAILURE);
         }
     };
@@ -134,7 +134,7 @@ pub fn run(
     if failed.is_empty() {
         Ok(ExitCode::SUCCESS)
     } else {
-        eprintln!("bt: not backed up: {}", failed.join(", "));
+        crate::note!("bt: not backed up: {}", failed.join(", "));
         Ok(ExitCode::FAILURE)
     }
 }
@@ -145,7 +145,7 @@ fn fail(e: impl std::fmt::Display) -> String {
 
 /// Backs up these parts of the device into `base`; returns the parts that
 /// failed.
-pub(crate) fn back_up(
+pub fn back_up(
     device: &bettertunes_device::Device,
     parts: &[String],
     base: &std::path::Path,
@@ -157,7 +157,7 @@ pub(crate) fn back_up(
     // Which apps: as named, else asked at a terminal, else all (empty).
     let mut apps = args.apps.clone();
     let mut no_apps = false;
-    if parts.iter().any(|p| p == "apps" || p == "app-data") && apps.is_empty() && !args.yes && io::stdin().is_terminal() {
+    if parts.iter().any(|p| p == "apps" || p == "app-data") && apps.is_empty() && !args.yes && crate::host::get().interactive() {
         apps = pick_apps(device)?;
         no_apps = apps.is_empty();
     }
@@ -187,7 +187,7 @@ pub(crate) fn back_up(
                     let _ = writeln!(out, "Copied {copied} memos ({there} were there already).");
                 },
             ),
-            "music" => match crate::open_library(library.clone()) {
+            "music" => match crate::library::open_library(library.clone()) {
                 None => Err("no library to compare with (see `bt library`)".to_owned()),
                 Some((lib, _)) => crate::devicemusic::backup_missing(
                     device,
@@ -241,11 +241,8 @@ fn pick_apps(device: &bettertunes_device::Device) -> Result<Vec<String>, String>
         .and_then(|mut i| i.list(false))
         .map_err(|e| format!("couldn't list the apps: {e}"))?;
     let labels: Vec<String> = all.iter().map(|a| format!("{} {} ({})", a.name, a.version, a.id)).collect();
-    let picked = dialoguer::MultiSelect::with_theme(&dialoguer::theme::ColorfulTheme::default())
-        .with_prompt("Which apps (space toggles, enter confirms)")
-        .items(&labels)
-        .defaults(&vec![true; labels.len()])
-        .interact_opt()
+    let picked = crate::host::get()
+        .choose_many("Which apps (space toggles, enter confirms)", &labels, &vec![true; labels.len()])
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     Ok(picked.into_iter().map(|i| all[i].id.clone()).collect())
@@ -324,22 +321,19 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
         named.sort_by_key(|p| ORDER.iter().position(|o| o == p));
         return Ok(named);
     }
-    if args.yes || !io::stdin().is_terminal() {
+    if args.yes || !crate::host::get().interactive() {
         return Err(format!(
             "say what to back up: bt backup PART... ({})",
             ORDER.join(", ")
         ));
     }
-    let labels: Vec<&str> = PARTS.iter().map(|(_, l)| *l).collect();
+    let labels: Vec<String> = PARTS.iter().map(|(_, l)| l.to_string()).collect();
     let defaults = [
         false, true, true, true, true, false, false, false, true, true, true, true, true, true,
         true, false,
     ];
-    let picked = dialoguer::MultiSelect::with_theme(&dialoguer::theme::ColorfulTheme::default())
-        .with_prompt("What to back up (space toggles, enter confirms)")
-        .items(&labels)
-        .defaults(&defaults)
-        .interact_opt()
+    let picked = crate::host::get()
+        .choose_many("What to back up (space toggles, enter confirms)", &labels, &defaults)
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     let mut parts: Vec<String> = picked.into_iter().map(|i| PARTS[i].0.to_owned()).collect();

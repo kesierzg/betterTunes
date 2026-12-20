@@ -82,7 +82,6 @@ pub fn run_backup(
     let started = Instant::now();
     let result = Session::open(device)
         .and_then(|s| s.backup(&device.udid, &base, full, show_progress("Backing up")));
-    eprintln!();
     let _ = crate::push::end(device, &mut afc, lock);
     let done = result.map_err(|e| e.to_string())?;
     let _ = writeln!(
@@ -112,7 +111,6 @@ fn run_backup_old(device: &Device, base: &Path, out: &mut impl Write) -> Result<
     let lock = crate::push::begin(device, &mut afc).map_err(|e| e.to_string())?;
     let started = Instant::now();
     let result = backup1::backup(device, &dir, show_progress("Backing up"));
-    eprintln!();
     let _ = crate::push::end(device, &mut afc, lock);
     let done = result.map_err(|e| e.to_string())?;
     plist::to_file_xml(dir.join("Info.plist"), &Value::Dictionary(info))
@@ -173,7 +171,6 @@ pub fn run_restore(device: &Device, args: RestoreArgs, out: &mut impl Write) -> 
             show_progress("Restoring"),
         )
     });
-    eprintln!();
     // The device may already be restarting.
     let _ = crate::push::end(device, &mut afc, lock);
     let done = result.map_err(|e| e.to_string())?;
@@ -218,7 +215,6 @@ fn run_restore_old(
         preserve_settings: options.preserve_settings,
     };
     let result = backup1::restore(device, dir, flags, show_progress("Restoring"));
-    eprintln!();
     let _ = crate::push::end(device, &mut afc, lock);
     let done = result.map_err(|e| e.to_string())?;
     let _ = writeln!(
@@ -260,20 +256,19 @@ pub fn describe(dir: &Path, out: &mut impl Write) {
     );
 }
 
+/// Progress in percent when the device says it, with files and megabytes
+/// so far as the detail. The stage ends when the closure is dropped.
 fn show_progress(label: &'static str) -> impl FnMut(&Progress) {
     let mut last = Instant::now();
+    let mut bar = crate::progress::Bar::new();
     move |p: &Progress| {
         if last.elapsed().as_millis() < 250 {
             return;
         }
         last = Instant::now();
-        let percent = p.percent.map_or(String::new(), |p| format!("{p:.0}%, "));
-        eprint!(
-            "\r{label}: {percent}{} files, {:.1} MB\x1b[K",
-            p.files,
-            p.bytes as f64 / 1e6
-        );
-        let _ = io::stderr().flush();
+        let detail = format!("{} files, {:.1} MB", p.files, p.bytes as f64 / 1e6);
+        let percent = p.percent.map_or(0, |p| p.clamp(0.0, 100.0) as usize);
+        bar.update(label, percent, 100, &detail);
     }
 }
 

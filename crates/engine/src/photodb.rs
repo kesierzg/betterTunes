@@ -9,7 +9,7 @@ use bettertunes_core::artwork::{self, Album, Format, Photo};
 use bettertunes_device::afc::{self, Afc};
 use bettertunes_device::Device;
 use plist::Value;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -191,9 +191,9 @@ pub fn sync(
     let mut photos = Vec::new();
     let mut ids = Vec::new();
     let mut skipped = Vec::new();
+    let mut bar = crate::progress::Bar::new();
     for (i, path) in library.iter().enumerate() {
-        eprint!("\rPreparing photos: {}/{}\x1b[K", i + 1, library.len());
-        let _ = io::stderr().flush();
+        bar.update("Preparing photos", i + 1, library.len(), "");
         let img = match open_photo(path) {
             Ok(img) => img,
             Err(e) => {
@@ -217,9 +217,7 @@ pub fn sync(
             rendered: formats.iter().map(|(f, crop)| f.render_photo(&img, *crop)).collect(),
         });
     }
-    if !library.is_empty() {
-        eprintln!();
-    }
+    bar.end_line();
     let id_of = |p: &PathBuf| library.iter().position(|l| l == p).and_then(|i| ids[i]);
     let mut db_albums = vec![Album {
         title: "Photo Library".into(),
@@ -271,12 +269,12 @@ pub fn sync(
             }
         }
         if !clear {
+            let mut bar = crate::progress::Bar::new();
             for (i, (name, data)) in files.iter().enumerate() {
-                eprint!("\rCopying thumbnails: {}/{}\x1b[K", i + 1, files.len());
-                let _ = io::stderr().flush();
+                bar.update("Copying thumbnails", i + 1, files.len(), "");
                 afc.write_file(&format!("{THUMBS}/{name}"), &data[..])?;
             }
-            eprintln!();
+            bar.end_line();
             afc.write_file(DATABASE, &db[..])?;
         }
         Ok(())

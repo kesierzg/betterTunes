@@ -454,7 +454,7 @@ pub fn run(
 
 /// A song or video to put on the device: its file here (converted if it
 /// had to be) and its path there.
-pub(crate) struct Copy<'a> {
+pub struct Copy<'a> {
     pub track: &'a Track,
     pub source: PathBuf,
     pub dest: String,
@@ -465,7 +465,7 @@ pub(crate) struct Copy<'a> {
 /// Converts what the plan needs converted (songs to AAC, videos to
 /// `target`) and works out where each file goes on the device. Failures go
 /// into the report; those songs are left out.
-pub(crate) fn prepare_copies<'a>(
+pub fn prepare_copies<'a>(
     plan: &sync::Plan<'a>,
     remap: &Remap,
     target: transcode::VideoTarget,
@@ -547,7 +547,7 @@ pub(crate) fn prepare_copies<'a>(
 
 /// Finds and renders the cover of each song to copy, in the device's
 /// formats (none if it has none). Covers by persistent ID.
-pub(crate) fn prepare_covers(
+pub fn prepare_covers(
     copies: &[Copy],
     formats: &[Format],
     cache: &std::path::Path,
@@ -589,7 +589,7 @@ pub(crate) fn prepare_covers(
 /// followed by its description. Only 16-bit RGB555 ("L555") is supported,
 /// and formats tied to another one (video, chapters) are left out, as iTunes
 /// does.
-pub(crate) fn art_formats(value: &plist::Value) -> Vec<Format> {
+pub fn art_formats(value: &plist::Value) -> Vec<Format> {
     let Some(list) = value.as_array() else {
         return Vec::new();
     };
@@ -646,7 +646,7 @@ pub fn prepare_videos(
 
 /// Builds the ArtworkDB and ithmb files from prepared covers, one image
 /// per distinct cover, and links the tracks to them.
-pub(crate) fn cover_art(
+pub fn cover_art(
     formats: &[Format],
     cache: &artwork::Cache,
     tracks: &mut [DbTrack],
@@ -688,14 +688,14 @@ pub(crate) fn cover_art(
 }
 
 /// An ArtworkDB and its ithmb files (name, contents).
-pub(crate) type ArtworkFiles = (Vec<u8>, Vec<(String, Vec<u8>)>);
+pub type ArtworkFiles = (Vec<u8>, Vec<(String, Vec<u8>)>);
 
 /// Covers for `tracks` added to the ArtworkDB `old` (or a new one), in
 /// ithmb files numbered after the highest of `names` (the Artwork folder's
 /// files), so what's there stays. Links the tracks to their images; returns
 /// the new ArtworkDB and the files to write, or `None` with no covers.
 /// `flag`: 1 on iPhone OS devices, 2 on iPods.
-pub(crate) fn added_covers(
+pub fn added_covers(
     formats: &[Format],
     cache: &artwork::Cache,
     tracks: &mut [DbTrack],
@@ -760,7 +760,7 @@ pub(crate) fn added_covers(
 
 /// Uploads the artwork files, skipping those the device already has: same
 /// fingerprint as last sent (remembered per device) and same size there.
-pub(crate) fn write_artwork(
+pub fn write_artwork(
     afc: &mut Afc,
     udid: &str,
     db: &[u8],
@@ -813,7 +813,7 @@ pub(crate) fn write_artwork(
 /// until the device restarts; after 5 seconds the sync goes ahead without
 /// it (returning `None`), and the device then needs a restart to show the
 /// new music.
-pub(crate) fn begin(device: &Device, afc: &mut Afc) -> bettertunes_device::Result<Option<u64>> {
+pub fn begin(device: &Device, afc: &mut Afc) -> bettertunes_device::Result<Option<u64>> {
     notify::post(device, notify::SYNC_WILL_START)?;
     let handle = afc.open_rw(LOCK_FILE)?;
     notify::post(device, notify::SYNC_LOCK_REQUEST)?;
@@ -834,7 +834,7 @@ pub(crate) fn begin(device: &Device, afc: &mut Afc) -> bettertunes_device::Resul
     }
 }
 
-pub(crate) fn end(
+pub fn end(
     device: &Device,
     afc: &mut Afc,
     lock: Option<u64>,
@@ -848,7 +848,7 @@ pub(crate) fn end(
 
 /// iTunes' "Album Artwork" folder, next to the library chosen with `bt
 /// library` (or the usual one), for covers songs don't carry themselves.
-pub(crate) fn itunes_artwork_dir() -> Option<PathBuf> {
+pub fn itunes_artwork_dir() -> Option<PathBuf> {
     let library = profile::Settings::load().ok().and_then(|s| s.library);
     let folder = match library {
         Some(p) if p.is_dir() => p,
@@ -889,7 +889,7 @@ fn firewire_guid(udid: &str) -> Option<[u8; 8]> {
     (udid.len() == 40).then_some(guid)
 }
 
-pub(crate) fn db_track(
+pub fn db_track(
     t: &Track,
     id: u32,
     dest: &str,
@@ -986,7 +986,7 @@ fn shown(s: &Option<String>) -> Option<String> {
 }
 
 /// A stable 64-bit ID from a name (FNV-1a), for playlists without one.
-pub(crate) fn name_id(s: &str) -> u64 {
+pub fn name_id(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })

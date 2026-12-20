@@ -640,7 +640,7 @@ pub fn preview(
 ) -> Result<Vec<String>, String> {
     let fail = |e: bettertunes_device::Error| e.to_string();
     if post_process_commands(device).is_none() {
-        eprintln!("bt: the device gave no post-process commands for its music databases");
+        crate::note!("bt: the device gave no post-process commands for its music databases");
     }
     let mut afc = Afc::new(device.start_service(afc::SERVICE).map_err(fail)?);
     if afc.file_info(CDB).map_err(fail)?.is_none() {

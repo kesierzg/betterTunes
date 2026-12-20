@@ -81,7 +81,7 @@ pub fn run(args: FilesArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     match result {
         Ok(()) => Ok(ExitCode::SUCCESS),
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             Ok(ExitCode::FAILURE)
         }
     }

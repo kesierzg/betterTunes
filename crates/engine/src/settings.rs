@@ -221,7 +221,7 @@ fn fail(e: impl std::fmt::Display) -> String {
 
 /// The device's settings (of these groups; all when empty) saved into
 /// `dir`.
-pub(crate) fn save_to(device: &Device, dir: &Path, only: &[String], out: &mut impl Write) -> Result<(), String> {
+pub fn save_to(device: &Device, dir: &Path, only: &[String], out: &mut impl Write) -> Result<(), String> {
     let groups = chosen(only)?;
     let mut afc = afc2(device)?;
     let saved = save(device, &mut afc, dir, &groups, out)?;
@@ -334,7 +334,7 @@ fn is_wallpaper(name: &str) -> bool {
     name.contains("Background") && (name.ends_with(".cpbitmap") || name.ends_with(".jpg") || name.ends_with(".png"))
 }
 
-pub(crate) fn load(device: &Device, dir: &Path, only: &[String], yes: bool, out: &mut impl Write) -> Result<(), String> {
+pub fn load(device: &Device, dir: &Path, only: &[String], yes: bool, out: &mut impl Write) -> Result<(), String> {
     let manifest: Dictionary = plist::from_file(dir.join(MANIFEST))
         .map_err(|e| format!("{}: not a settings folder from `settings save` ({e})", dir.display()))?;
     let saved = manifest

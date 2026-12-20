@@ -325,7 +325,7 @@ pub fn run(args: BooksArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     Ok(match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("bt: {e}");
+            crate::note!("bt: {e}");
             ExitCode::FAILURE
         }
     })
