@@ -27,6 +27,7 @@ mod photodb;
 mod pim;
 mod progress;
 mod pull;
+mod settings;
 mod push;
 mod ssh;
 mod sync;

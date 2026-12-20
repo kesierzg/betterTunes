@@ -167,6 +167,7 @@ bt jailbreak ssh [COMMAND]         # a root shell or command over USB
 # Files
 bt files ls [-R] [PATH]            # --root: whole filesystem (afc2); --app ID: an app's files
 bt files get PATH ... [--to DIR]
+bt jailbreak settings save DIR | load DIR [--only general,sounds,...]   # move settings to a new phone
 bt files put FILE ... --to DIR
 bt files mkdir PATH | mv FROM TO | rm PATH ...
 
@@ -483,10 +484,15 @@ SpringBoard's service, as iTunes arranges it, leaving out apps the device
 doesn't have. The layout it had is saved first. When that service doesn't
 start, the layout file is written over SSH and SpringBoard restarted.
 
-### Bringing changes back
+`bt jailbreak settings` moves a phone's own settings to another one, with
+no backup restore: language, region and keyboards, auto-lock, sounds,
+accessibility, learned words and text shortcuts, notifications, wallpapers
+(redrawn for the other screen's size), and Apple apps' settings (Safari,
+Messages, alarms, Weather and Stocks lists, ...). `save` reads them through
+afc2; `load` saves the other phone's first, then puts them in over SSH and
+resprings. Passwords (Wi-Fi, Mail) stay behind: the keychain is locked to
+the phone.
 
-`bt pull` writes an AppleScript for iTunes. It runs the script where iTunes is
-installed (after asking), or saves it for the Mac that has iTunes. The
 App Store apps are encrypted for the Apple ID that bought them. Copied to
 another device (with AppSync), they quit as soon as they open, because
 that device has no key for them. `bt apps decrypt` makes IPA backups of them
@@ -501,6 +507,10 @@ script sets values rather than adding to them, and betterTunes remembers what
 it already read, so running it twice is harmless.
 
 - **iPhones.** A phone can't edit a playlist that iTunes put there, so it
+### Bringing changes back
+
+`bt pull` writes an AppleScript for iTunes. It runs the script where iTunes is
+installed (after asking), or saves it for the Mac that has iTunes. The
   makes a copy that iTunes imports as "Name 1". `bt pull` adds those songs to
   the original playlist and deletes the copy.
 - **All devices.** Play counts, skips, ratings and last-played dates come

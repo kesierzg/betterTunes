@@ -83,6 +83,14 @@ enum JailbreakCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// The device's own settings (language, keyboards, sounds,
+    /// accessibility, notifications, wallpapers, Apple apps' settings):
+    /// save them to a folder, or put saved ones on another device, for
+    /// moving to a new phone. Passwords don't move.
+    Settings {
+        #[command(subcommand)]
+        command: crate::settings::SettingsCommand,
+    },
     /// Run a command as root on the device over SSH through USB (no
     /// network needed), or open a shell without one. Asks for the root
     /// password (or set BT_SSH_PASSWORD).
@@ -212,6 +220,7 @@ pub fn run(args: JailbreakArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             ssh,
         } => restore(&device, &dir, &choice, !no_restart, ssh, out),
         JailbreakCommand::Setup { from, yes } => setup(&device, &from, yes, out),
+        JailbreakCommand::Settings { command } => crate::settings::run(&device, command, out),
         JailbreakCommand::Ssh { command } => {
             return Ok(match crate::ssh::run(&device, &command.join(" "), None) {
                 Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
