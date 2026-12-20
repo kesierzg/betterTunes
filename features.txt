@@ -41,5 +41,5 @@ implemented:
 - [done on iOS 6] jailbreak over SSH  (bt jailbreak ssh / setup / restore --ssh: afc2 + AppSync installed with dpkg, packages installed without a restart for tethered jailbreaks; tested on an iOS 6 iPhone SE)
 - [built, not run on a device] move to a new phone like iTunes, selective, with the jailbreak  (bt transfer --from --to: parts and apps ticked, jailbreak first over SSH, apps decrypted, settings, layout last; bt restore DIR for a bt backup folder)
 - [built, saved on the 4S] move system settings to another phone  (bt jailbreak settings save/load: afc2 read, SSH write + respring; wallpapers redrawn for the screen size; no passwords)
-- [built, partly tested] decrypt App Store apps for another Apple ID's device  (bt apps decrypt: encrypted slices dropped offline, tested on real IPAs; whole-app decrypt over SSH with helpers/decrypt.c not yet run on a device)
+- [decrypted on iOS 6] decrypt App Store apps for another Apple ID's device  (bt apps decrypt: encrypted slices dropped offline, tested on real IPAs; whole-app decrypt over SSH run on an iOS 6 iPhone 4S; the results not yet installed on another device)
 - [done on iOS 6] home screen layout  (bt apps layout save/load/copy: springboardservices, or IconState.plist over SSH; tested 4S -> SE)
