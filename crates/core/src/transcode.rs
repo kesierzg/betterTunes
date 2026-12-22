@@ -521,7 +521,13 @@ pub fn probe(source: &Path) -> Result<Streams> {
             // ffprobe 9.
             .args(["-of", "default=noprint_wrappers=1"])
             .arg(source)
-            .output()?;
+            .output()
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Error::format(
+                    "converting videos needs ffmpeg (with ffprobe), which isn't installed: `brew install ffmpeg`",
+                ),
+                _ => Error::format(format!("ffprobe: {e}")),
+            })?;
         if !out.status.success() {
             return Err(Error::format(format!(
                 "ffprobe couldn't read {}",

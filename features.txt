@@ -23,7 +23,7 @@ useful:
 - [done on 1.1.2] contacts and calendars  (bt contacts / bt calendars: list, export .vcf/.ics, add from files; mobilesync; tested on the touch 1G, other versions not yet)
 - [done on 1.1.2] safari bookmarks  (bt bookmarks: list, export/add bookmarks HTML with folders; mobilesync; tested on the touch 1G)
 - [done on 1.1.2] photos on iPhone OS 1.x  (bt photos sync FOLDER...: Photo Database + ithmb thumbnails in /Photos/Thumbs, as iTunes 7, folders as albums; bt photos export / backup photos save them back as PNGs (640x480, album folders) and restore photos syncs them again; all run on the touch 1G)
-- [built, untested] faster transfers  (AFC reads/writes pipelined; direct USB queues writes, wider window; bt settings fast-transfers off turns it off)
+- [built, run on the touch 1G] faster transfers  (AFC reads/writes pipelined; direct USB queues writes, wider window; bt settings fast-transfers off turns it off; touch 1G via the Mac mini relay: 188 MB of video in a 52 s sync, no errors; not yet timed with it off)
 
 - [done] remove unsupported characters for devices that cant display them  (iPod touch 1G, classic iPods, iPhone OS 2.x-4.x)
 
