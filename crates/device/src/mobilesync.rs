@@ -110,7 +110,18 @@ impl Session {
         device_anchor: Option<&str>,
         computer_anchor: &str,
     ) -> Result<Session> {
-        let mut stream = device.start_service(SERVICE)?;
+        // Right after a session ends, iPhone OS 1.x turns the next one
+        // down for a moment while its sync agent restarts.
+        let mut tries = 0;
+        let mut stream = loop {
+            match device.start_service(SERVICE) {
+                Err(Error::Protocol(_)) if tries < 5 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                other => break other?,
+            }
+        };
         handshake(&mut stream)?;
         write_array(
             &mut stream,

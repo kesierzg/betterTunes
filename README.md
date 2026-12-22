@@ -18,7 +18,7 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 
 | | Works | Tested on |
 |---|---|---|
-| **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes. Also synced photo albums, contacts, calendars, Safari bookmarks, and full backup and restore | iPhone OS 1.1.2 (photos written, not yet looked at on the device) |
+| **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes. Also synced photo albums, contacts, calendars, Safari bookmarks, and full backup and restore | iPhone OS 1.1.2, photos and albums included |
 | **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; unticked songs and playlists removed; play counts back with `bt pull`. The device must have been synced by iTunes once | iPhone OS 3.1.3: songs play with their covers |
 | **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; unticked songs and playlists removed; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 8.4.1, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video; hi-res lossless made 16-bit | iPod 3G (firmware 2.3) over USB, with a database iTunes 12.8 wrote |

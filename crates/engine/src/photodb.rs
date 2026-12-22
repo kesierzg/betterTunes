@@ -299,6 +299,199 @@ pub fn sync(
     Ok(())
 }
 
+/// One picture as a Photo Database places it: its format, where its
+/// pixels are, and the picture inside them.
+#[derive(Debug, Clone, PartialEq)]
+struct Thumb {
+    format: u32,
+    file: String,
+    offset: usize,
+    size: usize,
+    /// Margins (vertical, horizontal) and the picture's width and height.
+    padding: (usize, usize),
+    picture: (usize, usize),
+}
+
+/// A Photo Database read back: each image's thumbnails by ID, and the
+/// albums (title, image IDs), the whole library first.
+#[derive(Debug, Default)]
+struct Database {
+    images: Vec<(u32, Vec<Thumb>)>,
+    albums: Vec<(String, Vec<u32>)>,
+}
+
+fn read_database(db: &[u8]) -> Database {
+    let u32_at = |at: usize| db.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let u16_at = |at: usize| db.get(at..at + 2).map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize);
+    let tag = |at: usize| db.get(at..at + 4).unwrap_or_default();
+    let string = |m: usize| -> Option<String> {
+        let len = u32_at(m + 24)?;
+        let text = db.get(m + 36..m + 36 + len)?;
+        Some(if db.get(m + 28) == Some(&2) {
+            let units: Vec<u16> = text.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::from_utf8_lossy(text).into_owned()
+        })
+    };
+    let mut out = Database::default();
+    let mut at = 0;
+    // Records follow one another: a list's children come right after its
+    // header, so walking by header lengths (and by total lengths for the
+    // records read whole) visits each in order.
+    while at + 12 <= db.len() {
+        let (Some(header), Some(total)) = (u32_at(at + 4), u32_at(at + 8)) else { break };
+        if header == 0 {
+            break;
+        }
+        match tag(at) {
+            b"mhii" => {
+                let id = u32_at(at + 16).unwrap_or(0) as u32;
+                let mut thumbs = Vec::new();
+                let mut c = at + header;
+                while c + 12 <= (at + total).min(db.len()) && tag(c) == b"mhod" {
+                    let n = c + u32_at(c + 4).unwrap_or(24);
+                    if tag(n) == b"mhni" {
+                        let name_at = n + u32_at(n + 4).unwrap_or(76);
+                        let file = (tag(name_at) == b"mhod")
+                            .then(|| string(name_at))
+                            .flatten()
+                            .unwrap_or_default();
+                        let file = file.rsplit(':').next().unwrap_or_default().to_owned();
+                        thumbs.push(Thumb {
+                            format: u32_at(n + 16).unwrap_or(0) as u32,
+                            file,
+                            offset: u32_at(n + 20).unwrap_or(0),
+                            size: u32_at(n + 24).unwrap_or(0),
+                            padding: (u16_at(n + 28).unwrap_or(0), u16_at(n + 30).unwrap_or(0)),
+                            picture: (u16_at(n + 34).unwrap_or(0), u16_at(n + 32).unwrap_or(0)),
+                        });
+                    }
+                    c += u32_at(c + 8).unwrap_or(usize::MAX / 2).max(12);
+                }
+                out.images.push((id, thumbs));
+                at += total.max(header);
+            }
+            b"mhba" => {
+                let title_at = at + header;
+                let title = (tag(title_at) == b"mhod").then(|| string(title_at)).flatten().unwrap_or_default();
+                let mut images = Vec::new();
+                let mut c = title_at + u32_at(title_at + 8).unwrap_or(0);
+                while c < (at + total).min(db.len()) && tag(c) == b"mhia" {
+                    images.extend(u32_at(c + 16).map(|i| i as u32));
+                    c += u32_at(c + 8).unwrap_or(40).max(12);
+                }
+                out.albums.push((title, images));
+                at += total.max(header);
+            }
+            b"mhfd" | b"mhsd" | b"mhli" | b"mhla" | b"mhlf" => at += header,
+            _ => at += total.max(header),
+        }
+    }
+    out
+}
+
+/// A thumbnail's picture, from its pixels (16-bit, RGB555 with the top bit
+/// set, rows `stride` bytes), margins left out.
+fn decode(data: &[u8], stride: usize, thumb: &Thumb) -> image::RgbImage {
+    let (w, h) = thumb.picture;
+    let (top, left) = thumb.padding;
+    image::RgbImage::from_fn(w as u32, h as u32, |x, y| {
+        let at = (top + y as usize) * stride + (left + x as usize) * 2;
+        let p = data.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        let c = |v: u16| ((v & 31) * 255 / 31) as u8;
+        image::Rgb([c(p >> 10), c(p >> 5), c(p)])
+    })
+}
+
+/// `bt photos export` and `bt backup photos` on iPhone OS 1.x: the synced
+/// photos as PNG files, from the largest size the device keeps (640x480
+/// on the touch: the originals never go onto the device). A named album's
+/// photos go into a folder of its name; photos in no album go into `dir`
+/// itself. That's the layout `bt photos sync` (and `bt restore photos`)
+/// turns back into albums. `album` takes only that one album.
+pub fn export(device: &Device, dir: &Path, album: Option<&str>, out: &mut impl Write) -> Result<(), String> {
+    let fail = |e: &dyn std::fmt::Display| e.to_string();
+    let mut afc = Afc::new(device.start_service(afc::SERVICE).map_err(|e| fail(&e))?);
+    let Ok(db) = afc.read_file(DATABASE) else {
+        writeln!(out, "No synced photos.").map_err(|e| fail(&e))?;
+        return Ok(());
+    };
+    let db = read_database(&db);
+    let strides: Vec<(u32, usize)> = formats(device)
+        .iter()
+        .map(|(f, _)| (f.id, f.image_size() as usize / f.height.max(1) as usize))
+        .collect();
+    let library: Vec<u32> = db.albums.first().map(|(_, i)| i.clone()).unwrap_or_default();
+    let named = db.albums.iter().skip(1);
+    let in_albums: std::collections::HashSet<u32> = named.clone().flat_map(|(_, i)| i.iter().copied()).collect();
+    // Where each picture goes: (folder, image ID, number in that folder).
+    let mut jobs: Vec<(PathBuf, u32, usize)> = Vec::new();
+    let safe = |t: &str| t.replace(['/', ':'], "-");
+    match album {
+        Some(name) => {
+            let (title, images) = db
+                .albums
+                .iter()
+                .find(|(t, _)| t == name)
+                .ok_or_else(|| format!("no album named {name:?} (see `bt photos list`)"))?;
+            jobs.extend(images.iter().enumerate().map(|(n, &i)| (dir.join(safe(title)), i, n + 1)));
+        }
+        None => {
+            let loose = library.iter().filter(|i| !in_albums.contains(i));
+            jobs.extend(loose.enumerate().map(|(n, &i)| (dir.to_path_buf(), i, n + 1)));
+            for (title, images) in named {
+                jobs.extend(images.iter().enumerate().map(|(n, &i)| (dir.join(safe(title)), i, n + 1)));
+            }
+        }
+    }
+    let mut files: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+    let (mut copied, mut there) = (0, 0);
+    let mut bar = crate::progress::Bar::new();
+    for (k, (folder, id, n)) in jobs.iter().enumerate() {
+        bar.update("Saving photos", k + 1, jobs.len(), "");
+        let target = folder.join(format!("Photo {n:03}.png"));
+        if target.exists() {
+            there += 1;
+            continue;
+        }
+        let Some((_, thumbs)) = db.images.iter().find(|(i, _)| i == id) else { continue };
+        let Some(best) = thumbs.iter().max_by_key(|t| t.picture.0 * t.picture.1) else { continue };
+        let stride = strides
+            .iter()
+            .find(|(f, _)| *f == best.format)
+            .map(|(_, s)| *s)
+            .unwrap_or(((best.picture.0 + 2 * best.padding.1) * 2).next_multiple_of(16));
+        if !files.contains_key(&best.file) {
+            let data = afc.read_file(&format!("{THUMBS}/{}", best.file)).map_err(|e| fail(&e))?;
+            files.insert(best.file.clone(), data);
+        }
+        let data = &files[&best.file];
+        let pixels = data.get(best.offset..best.offset + best.size).unwrap_or_default();
+        std::fs::create_dir_all(folder).map_err(|e| fail(&e))?;
+        decode(pixels, stride, best).save(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+        copied += 1;
+    }
+    bar.end_line();
+    writeln!(out, "Saved {copied} synced photos to {} ({there} were there already).", dir.display())
+        .map_err(|e| fail(&e))?;
+    Ok(())
+}
+
+/// `bt restore photos` on iPhone OS 1.x: syncs a folder [`export`] made
+/// (its subfolders as albums, the photos at its top in none).
+pub fn restore(device: &Device, dir: &Path, out: &mut impl Write) -> Result<(), String> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+        .filter(|p| p.is_dir() || is_photo(p))
+        .collect();
+    paths.sort();
+    sync(device, &paths, false, true, out)
+}
+
 /// The albums of the device's synced photos: title and photo count.
 pub fn albums(afc: &mut Afc) -> Result<Vec<(String, usize)>, String> {
     let db = match afc.read_file(DATABASE) {
@@ -349,6 +542,38 @@ fn read_albums(db: &[u8]) -> Vec<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_a_photo_database_back_into_pictures() {
+        let mut big = format(3008, 64, 48, 4096);
+        big.row_alignment = 16;
+        let small = format(3004, 8, 8, 4096);
+        let tall = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(30, 60, |x, y| {
+            image::Rgb([if x < 15 { 255 } else { 0 }, if y < 30 { 255 } else { 0 }, 0])
+        }));
+        let photo = |id| Photo {
+            id,
+            source_size: 1,
+            date: 0,
+            rendered: vec![big.render_photo(&tall, false), small.render_photo(&tall, true)],
+        };
+        let albums = [
+            Album { title: "Photo Library".into(), images: vec![100, 101] },
+            Album { title: "Trip".into(), images: vec![101] },
+        ];
+        let (db, files) = artwork::build_photos(&[big.clone(), small.clone()], &[photo(100), photo(101)], &albums);
+        let read = read_database(&db);
+        assert_eq!(read.albums, [("Photo Library".to_owned(), vec![100, 101]), ("Trip".to_owned(), vec![101])]);
+        assert_eq!(read.images.len(), 2);
+        let t = &read.images[1].1[0];
+        assert_eq!((t.format, t.file.as_str(), t.offset, t.padding, t.picture), (3008, "F3008_1.ithmb", 8192, (0, 20), (24, 48)));
+        let data = &files.iter().find(|(n, _)| n == "F3008_1.ithmb").unwrap().1;
+        let pic = decode(&data[t.offset..t.offset + t.size], 128, t);
+        assert_eq!(pic.dimensions(), (24, 48));
+        assert_eq!(pic.get_pixel(2, 2).0, [255, 255, 0]);
+        assert_eq!(pic.get_pixel(21, 45).0, [0, 0, 0]);
+        assert_eq!(pic.get_pixel(21, 2).0, [0, 255, 0]);
+    }
 
     #[test]
     fn reads_formats_and_albums_back() {

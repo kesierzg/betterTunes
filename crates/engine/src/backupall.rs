@@ -154,6 +154,7 @@ pub fn back_up(
     out: &mut impl Write,
 ) -> Result<Vec<String>, String> {
     let mut failed = Vec::new();
+    std::fs::create_dir_all(base).map_err(|e| format!("{}: {e}", base.display()))?;
     // Which apps: as named, else asked at a terminal, else all (empty).
     let mut apps = args.apps.clone();
     let mut no_apps = false;
@@ -217,6 +218,10 @@ pub fn back_up(
                 crate::settings::save_to(device, &base.join(part), &[part.clone()], out)
             }
             "passwords" => crate::keychain::save(device, base, out),
+            "layout" if crate::apps::ios_major(device) == 1 => {
+                let _ = writeln!(out, "iPhone OS 1.x has no way to read the home screen layout without a jailbreak; skipped.");
+                Ok(())
+            }
             "layout" => crate::apps::save_layout(device, &base.join("layout.plist"), out),
             "contacts" => crate::pim::export_contacts(device, &base.join("contacts.vcf"))
                 .map(|n| { let _ = writeln!(out, "Saved {n} contacts."); }),

@@ -745,8 +745,8 @@ fn summary(
         size(storage.total),
         size(storage.free),
         size(room),
-        if profile.remove_others {
-            ""
+        if profile.replaces_music() {
+            " (a sync leaves only what's chosen: everything else on it is removed)"
         } else {
             " (songs other libraries put there stay)"
         }

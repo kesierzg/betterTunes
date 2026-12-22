@@ -60,8 +60,13 @@ impl Profile {
     /// selection. (Songs of this selection that are already there count
     /// in the plan too, so the figure is on the safe side.)
     pub fn room_for_music(&self) -> Option<u64> {
-        let replaces = self.remove_others || self.model.contains("1st generation");
-        self.storage.map(|s| s.room_for_music(replaces))
+        self.storage.map(|s| s.room_for_music(self.replaces_music()))
+    }
+
+    /// Whether a sync leaves only the selection on the device: with
+    /// `remove_others`, or always on the iPod touch 1G.
+    pub fn replaces_music(&self) -> bool {
+        self.remove_others || self.model.contains("1st generation")
     }
 
     pub fn load(id: &str) -> Result<Option<Profile>> {

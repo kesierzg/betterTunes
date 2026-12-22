@@ -301,6 +301,32 @@ pub fn run(
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
 
+    // The device is made to match the selection, so a selection that's
+    // empty or wrong would quietly empty it: ask before taking off most
+    // of what's there.
+    {
+        let wanted: HashSet<&str> = copies.iter().map(|c| c.dest.as_str()).collect();
+        let there: Vec<(String, u64)> = afc
+            .walk(MUSIC)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|e| Some((e.path, e.size?)))
+            .collect();
+        let going: Vec<&(String, u64)> = there.iter().filter(|(p, _)| !wanted.contains(p.as_str())).collect();
+        if !going.is_empty() && 2 * going.len() > there.len() {
+            let gb = going.iter().map(|(_, s)| s).sum::<u64>() as f64 / 1e9;
+            let prompt = format!(
+                "This sync takes {} of the {} songs and videos on {} off it ({gb:.2} GB){}. Go ahead?",
+                going.len(),
+                there.len(),
+                profile.name,
+                if copies.is_empty() { ", leaving it empty: nothing is selected" } else { "" },
+            );
+            if !crate::device::confirm(&prompt)? {
+                return Err("nothing changed (`bt sync select` chooses what goes on it)".into());
+            }
+        }
+    }
     progress(Event::Step("Starting the sync on the device"));
     let lock = begin(device, &mut afc).map_err(|e| format!("starting the sync: {e}"))?;
     if lock.is_none() {

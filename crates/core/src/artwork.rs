@@ -16,6 +16,7 @@
 //!     mhii                     one per image: ID, song dbid, original size
 //!       mhod 2  mhni           one per format: offset, size, padding, w, h
 //!         mhod 3               ithmb file name, ":F3005_1.ithmb"
+//!                              (":Thumbs:F3008_1.ithmb" for photos)
 //!   mhsd 2  mhla               albums (empty for covers)
 //!     mhba                     photos: title (mhod 1), then one mhia per image
 //!   mhsd 3  mhlf               files
@@ -634,7 +635,7 @@ pub fn build_with(
                 .collect(),
         })
         .collect();
-    let (db, mut files) = write_db(formats, &entries, &[], file_index, flag, u64::MAX);
+    let (db, mut files) = write_db(formats, &entries, &[], "", file_index, flag, u64::MAX);
     // Covers keep one (possibly empty) file per format.
     for f in formats {
         let name = f.file_name_at(file_index);
@@ -674,10 +675,13 @@ pub struct Album {
 /// Writes an ArtworkDB or Photo Database. `albums[0]`, if any, is the
 /// master album ("Photo Library"). A format's images move on to its next
 /// ithmb file (`_2`, `_3`, ...) once one would pass `file_limit` bytes.
+/// `folder` is where the ithmb files are, from the database's own folder,
+/// in the mhod 3 file names: "" for an ArtworkDB, "Thumbs:" for photos.
 fn write_db(
     formats: &[Format],
     images: &[Entry],
     albums: &[Album],
+    folder: &str,
     file_index: u32,
     flag: u8,
     file_limit: u64,
@@ -785,7 +789,7 @@ fn write_db(
             put(&mut b, &le32(format.image_size()));
             b.resize(mhni + 76, 0);
             // File name, UTF-16LE.
-            let name: Vec<u8> = format!(":{name}")
+            let name: Vec<u8> = format!(":{folder}{name}")
                 .encode_utf16()
                 .flat_map(u16::to_le_bytes)
                 .collect();
@@ -907,7 +911,8 @@ pub fn build_photos(
                 .collect(),
         })
         .collect();
-    write_db(formats, &entries, albums, 1, 1, 500_000_000)
+    // Thumbnails live in /Photos/Thumbs, named from /Photos.
+    write_db(formats, &entries, albums, "Thumbs:", 1, 1, 500_000_000)
 }
 
 /// The ID the next image in an ArtworkDB gets.
@@ -1195,11 +1200,11 @@ mod tests {
                 renders: p.rendered.iter().map(|(d, w, h)| Render { data: d, padding: (0, 0), size: (*w as u16, *h as u16) }).collect(),
             })
             .collect();
-        let (db, files) = write_db(&formats, &entries, &[], 1, 1, 2 * 8192);
+        let (db, files) = write_db(&formats, &entries, &[], "Thumbs:", 1, 1, 2 * 8192);
         let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["F3008_1.ithmb", "F3004_1.ithmb", "F3008_2.ithmb"]);
-        assert!(db.windows(28).any(|w| w
-            == ":F3008_2.ithmb".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>().as_slice()));
+        assert!(db.windows(42).any(|w| w
+            == ":Thumbs:F3008_2.ithmb".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>().as_slice()));
     }
 
     #[test]

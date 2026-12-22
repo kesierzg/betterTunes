@@ -11,7 +11,7 @@ most important:
 
 future:
 - [done] file manager over AFC/AFC2  (bt files: AFC, --root afc2, --app containers)
-- [built, untested] pull info like 3uTools/iMazing  (everything in iMazing's device info: lockdown domains, MobileGestalt, MDM/profiles, battery registry, storage by kind, accessibility; afc2: jailbreak tool, packages, sources, APTicket, lockdown store; --raw dumps all; no warranty lookup)
+- [built, run on the touch 1G] pull info like 3uTools/iMazing  (1.1.2 gives no Wi-Fi address (all zeros), so none is shown; everything in iMazing's device info: lockdown domains, MobileGestalt, MDM/profiles, battery registry, storage by kind, accessibility; afc2: jailbreak tool, packages, sources, APTicket, lockdown store; --raw dumps all; no warranty lookup)
 - [after 1.0] support for non apple hardware like PocketPC, Nokia/SE phones etc
 - [built, untested] device backup /w jb  (same as the full backup above)
 
@@ -22,7 +22,7 @@ useful:
 - [built, untested] books: ePub/PDF into iBooks  (bt books add/list/remove; Books/Purchases, reported working iOS 5-9)
 - [done on 1.1.2] contacts and calendars  (bt contacts / bt calendars: list, export .vcf/.ics, add from files; mobilesync; tested on the touch 1G, other versions not yet)
 - [done on 1.1.2] safari bookmarks  (bt bookmarks: list, export/add bookmarks HTML with folders; mobilesync; tested on the touch 1G)
-- [built, written to the touch] photos on iPhone OS 1.x  (bt photos sync FOLDER...: Photo Database + ithmb thumbnails, albums, as iTunes 7; still to check in the Photos app)
+- [done on 1.1.2] photos on iPhone OS 1.x  (bt photos sync FOLDER...: Photo Database + ithmb thumbnails in /Photos/Thumbs, as iTunes 7, folders as albums; bt photos export / backup photos save them back as PNGs (640x480, album folders) and restore photos syncs them again; all run on the touch 1G)
 - [built, untested] faster transfers  (AFC reads/writes pipelined; direct USB queues writes, wider window; bt settings fast-transfers off turns it off)
 
 - [done] remove unsupported characters for devices that cant display them  (iPod touch 1G, classic iPods, iPhone OS 2.x-4.x)
@@ -32,7 +32,7 @@ ui:
 - [ ] move between tabs up/down  (tab / shift-tab work now; up/down still only move within a list)
 
 found bugs:
-- [?] ipod touch 1g - all night by the dare cover art is broken partially  (2026-12-17: all five sizes stored on the touch decode clean and no slots overlap; need to know which screen shows it broken)
+- [fixed] ipod touch 1g - all night by the dare cover art is broken partially  (2026-12-22: shows fine on the touch)
 
 implemented:
 

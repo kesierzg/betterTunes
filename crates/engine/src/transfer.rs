@@ -254,6 +254,7 @@ fn restore(
                 crate::jailbreak::restore(device, &dir.join("jailbreak"), &choice, ssh, ssh, out)
             }
             "apps" | "app-data" => restore_apps(device, &dir.join("apps"), apps, part == "apps", source, out),
+            "photos" if crate::photodb::applies(device) => crate::photodb::restore(device, &dir.join("photos"), out),
             "photos" => crate::media::import_photos(device, &[dir.join("photos")], true, out),
             "memos" => restore_memos(device, &dir.join("memos"), out),
             "music" => restore_music(device, &dir.join("music"), out),

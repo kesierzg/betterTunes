@@ -465,6 +465,9 @@ pub fn export_photos(
     album: Option<&str>,
     out: &mut impl Write,
 ) -> Result<(), String> {
+    if crate::photodb::applies(device) {
+        return crate::photodb::export(device, dir, album, out);
+    }
     let mut afc = afc_of(device)?;
     let (files, strip) = match album {
         None => (dcim_files(&mut afc)?, "DCIM"),

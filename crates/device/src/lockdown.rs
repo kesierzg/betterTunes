@@ -126,7 +126,10 @@ impl Lockdown {
             .get("Port")
             .and_then(Value::as_unsigned_integer)
             .and_then(|p| u16::try_from(p).ok())
-            .ok_or_else(|| Error::protocol(format!("StartService {service}: no port")))?;
+            .ok_or_else(|| {
+                let why = reply.get("Error").and_then(Value::as_string).unwrap_or("no port");
+                Error::protocol(format!("StartService {service}: {why}"))
+            })?;
         let ssl = reply.get("EnableServiceSSL").and_then(Value::as_boolean) == Some(true);
         Ok((port, ssl))
     }

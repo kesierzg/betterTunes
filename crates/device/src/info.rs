@@ -417,7 +417,9 @@ pub fn info(device: &Device) -> Result<Vec<Section>> {
         ],
     );
 
-    // Identifiers.
+    // Identifiers. iPhone OS 1.x gives 00:00:00:00:00:00 for an address it
+    // won't tell (the touch 1G's Wi-Fi, when off): that's no address.
+    let addr = |k: &str| g(k).filter(|a| a.chars().any(|c| c.is_ascii_hexdigit() && c != '0'));
     b.push(
         "Identifiers",
         vec![
@@ -425,11 +427,11 @@ pub fn info(device: &Device) -> Result<Vec<Section>> {
             ("UDID", g("UniqueDeviceID")),
             ("Logic board serial", g("MLBSerialNumber")),
             ("Wireless board serial", g("WirelessBoardSerialNumber")),
-            ("Wi-Fi address", g("WiFiAddress")),
-            ("Bluetooth address", g("BluetoothAddress")),
+            ("Wi-Fi address", addr("WiFiAddress")),
+            ("Bluetooth address", addr("BluetoothAddress")),
             (
                 "Ethernet address",
-                g("EthernetAddress").or_else(|| g("EthernetMacAddress")),
+                addr("EthernetAddress").or_else(|| addr("EthernetMacAddress")),
             ),
             (
                 "USB product ID",
