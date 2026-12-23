@@ -26,7 +26,7 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; unticked songs and playlists removed; play counts back with `bt pull`. The device must have been synced by iTunes or Finder once; betterTunes remembers what it needs from that, even if the device is wiped | iPhone OS 3.1.3, iOS 4.2.1: songs and videos play, with covers and subtitles |
 | **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; unticked songs and playlists removed; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 8.4.1, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video; hi-res lossless made 16-bit | iPod 3G (firmware 2.3) over USB, with a database iTunes 12.8 wrote |
-| **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1; on iOS 4.2.1 only off the device |
+| **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1; off the device on iOS 4.2.1 |
 | **Voice memos** | Copy off, add, delete | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
 | **Apps** | List, install, remove; back up as .ipa and app data; put data back | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
 | **Backups** | Whole device in iTunes' format (every iPhone OS version), and restore; or only some parts: apps, photos, memos, music the library lacks, jailbreak sources, packages and tweak preferences | Full backup and restore on iPhone OS 1.1.2 and iOS 4.2.1, full backup on iOS 9.3.6; parts on iOS 4.2.1 and 6.1.3 |
@@ -55,7 +55,7 @@ What has been tried on real devices, and what's left to try.
 | iPad Air | 10.3.3 | |
 
 ✅ works; 🟡 written to the device and read back, not yet looked at on its
-screen; ❌ doesn't work yet; – not possible there; empty: not tested, or no record of it.
+screen; – not possible there; empty: not tested, or no record of it.
 
 | | 1.1.2 | 3.1.3 | 4.2.1 | 6.1.3 | 8.4.1 | 9.3.6 | 10.3.3 |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
@@ -66,7 +66,7 @@ screen; ❌ doesn't work yet; – not possible there; empty: not tested, or no r
 | Ringtones | – | | ✅ | | | | |
 | Play counts back | ✅ | ✅ | ✅ | ✅ | | | |
 | Photos off | – | ✅ | ✅ | ✅ | ✅ | | |
-| Photos on | ✅ | ✅ | ❌ | ✅ | ✅ | | |
+| Photos on | ✅ | ✅ | | ✅ | ✅ | | |
 | New photos copied by `bt watch` | – | | ✅ | | | | |
 | Voice memos | – | ✅ | 🟡 | ✅ | ✅ | | |
 | Books | – | | 🟡 | | | | |
@@ -85,8 +85,8 @@ screen; ❌ doesn't work yet; – not possible there; empty: not tested, or no r
 - iPod (3rd generation): songs and playlists synced onto a disk with a
   database iTunes 12.8 wrote.
 - iPhone 4S on 7.1.2: songs and playlists.
-- iOS 4.2.1: photos put on arrive in the Camera Roll's folder, but Photos
-  doesn't show them yet.
+- Photos onto iOS 4.2.1: they showed once its photo library was rebuilt by
+  hand; betterTunes doing that itself hasn't been run on a device yet.
 - iPod touch (5th generation): a device iTunes syncs automatically is
   refused, as it would replace its whole library.
 - If Finder or iTunes also syncs a device automatically, it replaces what
@@ -463,10 +463,11 @@ Both go over the device's file service (AFC).
   synced album works the same way, and the album is backed up to the computer
   first.
 
-  iPhone OS 2–4 has no photo database: the Camera Roll is the files in
+  iPhone OS 2 and 3 have no photo database: the Camera Roll is the files in
   `DCIM`. Imported photos go into the camera's folder, its file counter
   (`DCIM/.MISC/Info.plist`) is moved past them, and they show the next time
-  Photos opens, with no restart. Moving synced albums isn't possible there:
+  Photos opens, with no restart. iOS 4 does have one, and is restarted: it
+  makes a new one when Photos is opened. Moving synced albums isn't possible there:
   iTunes put only thumbnails of them on the device.
 - **Voice memos.** They're `.m4a` files plus Voice Memos' database. Export
   names them by date and label. It also finds recordings that the database

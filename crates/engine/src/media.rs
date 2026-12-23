@@ -32,6 +32,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Seconds from 1970 to 2001, where Core Data counts from.
 const APPLE_EPOCH: f64 = 978_307_200.0;
 const PHOTO_DB: &str = "/PhotoData/Photos.sqlite";
+/// iOS 4's own index of the Camera Roll, set aside together so the device
+/// makes it again: the database, places, and the thumbnails it numbers.
+const LEGACY_INDEX: [&str; 3] = [
+    PHOTO_DB,
+    "/PhotoData/PhotosAux.sqlite",
+    "/PhotoData/Thumbnails",
+];
 const DCIM_COUNTER: &str = "/PhotoData/MISC/DCIM_APPLE.plist";
 /// iPhone OS 2–4: `LastFileGroupNumber-<folder>`, the last file number used.
 const LEGACY_DCIM_COUNTER: &str = "/DCIM/.MISC/Info.plist";
@@ -273,6 +280,17 @@ fn photo_library(afc: &mut Afc) -> Result<Library, String> {
 /// missing on purpose while the device rebuilds it.
 fn legacy_photos(device: &Device) -> bool {
     (1..5).contains(&crate::apps::ios_major(device))
+}
+
+/// How many photos and videos iOS 4 shows: those its database lists. None
+/// before iOS 4, which has no database and shows what's in `DCIM`.
+fn legacy_shown(afc: &mut Afc) -> Result<Option<usize>, String> {
+    with_db(afc, PHOTO_DB, |db| {
+        rusqlite::Connection::open(db)
+            .and_then(|c| c.query_row("SELECT COUNT(*) FROM Photo", [], |r| r.get::<_, i64>(0)))
+            .map(|n| n as usize)
+            .map_err(fail)
+    })
 }
 
 /// The device's photo library: its database, or on iPhone OS 2–4 the
@@ -669,7 +687,17 @@ fn add_to_dcim_legacy(
 /// rebuilt library to list at least `expect` Camera Roll items.
 fn rebuild(device: &Device, expect: usize, out: &mut impl Write) -> Result<Library, String> {
     let udid = device.udid.clone();
-    {
+    let legacy = legacy_photos(device);
+    let aside = |p: &str| format!("{p}.bt-old");
+    if legacy {
+        let mut afc = afc_of(device)?;
+        for p in LEGACY_INDEX {
+            if afc.file_info(p).map_err(fail)?.is_some() {
+                afc.remove_all(&aside(p)).map_err(fail)?;
+                afc.rename(p, &aside(p)).map_err(fail)?;
+            }
+        }
+    } else {
         let mut afc = afc_of(device)?;
         for suffix in ["-wal", "-shm", ""] {
             let p = format!("{PHOTO_DB}{suffix}");
@@ -710,18 +738,40 @@ fn rebuild(device: &Device, expect: usize, out: &mut impl Write) -> Result<Libra
     let start = Instant::now();
     let mut last = usize::MAX;
     loop {
-        let lib = afc_of(&device).and_then(|mut afc| photo_library(&mut afc));
-        if let Ok(lib) = lib {
-            let n = lib.camera_roll.len();
+        let found = afc_of(&device).and_then(|mut afc| {
+            let lib = library_of(&device, &mut afc)?;
+            let n = if legacy {
+                legacy_shown(&mut afc)?.unwrap_or(0)
+            } else {
+                lib.camera_roll.len()
+            };
+            Ok((lib, n))
+        });
+        if let Ok((lib, n)) = found {
             if n != last {
                 writeln!(out, "  Camera Roll: {n} of {expect}").map_err(fail)?;
                 last = n;
             }
             if n >= expect {
+                if legacy {
+                    let mut afc = afc_of(&device)?;
+                    for p in LEGACY_INDEX {
+                        let _ = afc.remove_all(&aside(p));
+                    }
+                }
                 return Ok(lib);
             }
         }
         if start.elapsed() > Duration::from_secs(600) {
+            if legacy {
+                // Without a new index, the old one goes back.
+                let mut afc = afc_of(&device)?;
+                if afc.file_info(PHOTO_DB).map_err(fail)?.is_none() {
+                    for p in LEGACY_INDEX {
+                        let _ = afc.rename(&aside(p), p);
+                    }
+                }
+            }
             return Err(format!(
                 "the Camera Roll has {last} items, not the {expect} expected; nothing else was changed"
             ));
@@ -803,11 +853,23 @@ pub fn import_photos(
         )
         .map_err(fail)?;
     }
-    if files.is_empty() {
+    let before = library_of(device, &mut afc)?.camera_roll.len();
+    let shown = if legacy {
+        legacy_shown(&mut afc)?
+    } else {
+        None
+    };
+    // Files put into DCIM by other means aren't shown until it's rebuilt.
+    let unseen = shown.map_or(0, |n| before.saturating_sub(n));
+    if files.is_empty() && unseen == 0 {
         return Ok(());
     }
-    let before = library_of(device, &mut afc)?.camera_roll.len();
-    let prompt = if legacy {
+    let prompt = if files.is_empty() {
+        format!(
+            "Photos doesn't show {unseen} of the files in the Camera Roll's folder. Restart the \
+             device so it rebuilds its photo library?"
+        )
+    } else if legacy && shown.is_none() {
         format!("Add {} files to the Camera Roll?", files.len())
     } else {
         format!(
@@ -831,8 +893,14 @@ pub fn import_photos(
             std::fs::read(f).map(|d| (ext.to_owned(), d)).map_err(fail)
         })
         .collect::<Result<_, _>>()?;
-    if legacy {
-        let placed = add_to_dcim_legacy(&mut afc, &data, out)?;
+    let placed = if data.is_empty() {
+        Vec::new()
+    } else if legacy {
+        add_to_dcim_legacy(&mut afc, &data, out)?
+    } else {
+        add_to_dcim(&mut afc, &data, out)?
+    };
+    if legacy && shown.is_none() {
         writeln!(
             out,
             "Done: the Camera Roll has {} photos and videos ({} added); they show when Photos next opens.",
@@ -842,7 +910,6 @@ pub fn import_photos(
         .map_err(fail)?;
         return Ok(());
     }
-    let placed = add_to_dcim(&mut afc, &data, out)?;
     drop(afc);
     let lib = rebuild(device, before + placed.len(), out)?;
     writeln!(
