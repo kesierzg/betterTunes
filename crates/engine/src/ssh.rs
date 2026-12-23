@@ -43,6 +43,21 @@ pub fn available(device: &Device) -> bool {
     matches!(s.read(&mut buf), Ok(4) if &buf == b"SSH-")
 }
 
+/// The device with this UDID once it's connected and answers on SSH,
+/// waiting up to `seconds` (through restarts).
+pub fn wait(udid: &str, seconds: u64) -> Option<Device> {
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(seconds) {
+        std::thread::sleep(Duration::from_secs(10));
+        if let Some(d) = crate::device::pick_quietly(udid) {
+            if available(&d) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
 /// Runs `script` with `sh` as root on the device, with `input` on its
 /// standard input, or this terminal's when `None` (an empty script then
 /// opens a shell). The script's output goes to this terminal. Returns its

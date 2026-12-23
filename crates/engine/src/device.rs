@@ -46,8 +46,9 @@ enum DeviceCommand {
     /// does this too).
     SetClock,
     /// Restart the device (Cydia installs what's waiting in its AutoInstall
-    /// folder as it starts). A tethered jailbreak doesn't come back on its
-    /// own, so this asks first.
+    /// folder as it starts). Before iOS 4, only a jailbroken device with
+    /// OpenSSH can be restarted (over SSH). A tethered jailbreak doesn't
+    /// come back on its own, so this asks first.
     Restart {
         #[arg(long)]
         yes: bool,
@@ -219,7 +220,14 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
         );
         return Ok(report(asked.and_then(|go| {
             if go {
-                device.restart().map_err(|e| e.to_string())?;
+                // Before iOS 4 there's no diagnostics service to ask: a
+                // jailbroken device with SSH restarts from there.
+                if let Err(e) = device.restart() {
+                    if !crate::ssh::available(&device) {
+                        return Err(format!("{e} (it restarts over SSH where it has OpenSSH)"));
+                    }
+                    crate::ssh::run(&device, "reboot", Some(Vec::new()))?;
+                }
                 let _ = writeln!(out, "Restarting.");
             }
             Ok(())
@@ -428,6 +436,12 @@ pub fn print_info(
         }
     }
     Ok(())
+}
+
+/// The device with this UDID if it's connected, saying nothing when it
+/// isn't (while waiting for one to start, say).
+pub fn pick_quietly(udid: &str) -> Option<Device> {
+    find_devices(|_| {}).into_iter().find(|d| d.udid == udid)
 }
 
 pub fn pick(wanted: Option<&str>) -> Option<Device> {
