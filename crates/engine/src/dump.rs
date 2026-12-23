@@ -11,6 +11,13 @@
 //! originals are copied file by file and packed here, as ipainstaller
 //! packing them can freeze a device with little memory.
 //!
+//! On iPhone OS 3 and 4 neither tool runs (their builds are armv7, and the
+//! iPhone 3G and iPod touch 2G are armv6), so bt needs neither: every
+//! original is copied file by file, and its armv6 helper (helpers/
+//! decrypt.c built by way of start-ios4.c) starts the app suspended and
+//! reads its executable back from memory, decrypted. That gives the slice
+//! the device runs, armv6 on those, which opens on every 32-bit device.
+//!
 //! ipainstaller and Clutch don't ship with betterTunes: bt looks for them in
 //! a folder laid out like Legacy-iOS-Kit's resources/appdump (clutch13 for
 //! iOS 5, clutch204 for 6 and 7, clutch for 8 to 12.0; ipainstaller_legacy up
@@ -36,8 +43,8 @@ fn fail(e: impl std::fmt::Display) -> String {
 pub enum Kind {
     /// ipainstaller: the app as installed, encrypted.
     Original,
-    /// Decrypted, the best way for the firmware: bt's own helper on iOS 8
-    /// to 10, else Clutch.
+    /// Decrypted, the best way for the firmware: bt's own helpers on
+    /// iPhone OS 3 and 4 and on iOS 8 to 10, else Clutch.
     Decrypted,
     /// Decrypted with Clutch, whatever the firmware.
     Clutch,
@@ -185,12 +192,10 @@ pub fn dump(
         .and_then(|mut s| s.get_value("ProductVersion").ok().flatten())
         .and_then(|v| v.as_string().map(str::to_owned))
         .unwrap_or_default();
-    // The helper needs mremap_encrypted (iOS 8) and 32-bit programs (up to
-    // iOS 10); elsewhere it's Clutch's job.
-    let helper = (8..=10).contains(&major);
+    let helper = helper_for(major);
     let kinds: Vec<Kind> = kinds
         .iter()
-        .map(|&k| if k == Kind::Decrypted && !helper { Kind::Clutch } else { k })
+        .map(|&k| if k == Kind::Decrypted && helper.is_none() { Kind::Clutch } else { k })
         .collect();
     if options.delete
         && !crate::apps::confirm(
@@ -206,18 +211,24 @@ pub fn dump(
     let mut usable = Vec::new();
     let mut files = Vec::new();
     let temp = Temp::new()?;
-    if kinds.contains(&Kind::Decrypted) {
-        let path = temp.0.join("bt-fairplay");
-        std::fs::write(&path, FAIRPLAY).map_err(fail)?;
-        files.push(("bt-fairplay".to_owned(), path));
+    if let (true, Some(h)) = (kinds.contains(&Kind::Decrypted), &helper) {
+        let path = temp.0.join(h.name);
+        std::fs::write(&path, h.binary).map_err(fail)?;
+        files.push((h.name.to_owned(), path));
         usable.push(Kind::Decrypted);
     }
-    let tools = if kinds.iter().any(|k| *k != Kind::Decrypted) {
+    // Before iOS 5 bt copies originals itself: ipainstaller is armv7.
+    let own_originals = major <= 4;
+    if own_originals && kinds.contains(&Kind::Original) {
+        usable.push(Kind::Original);
+    }
+    let needs_tools = |k: &Kind| *k != Kind::Decrypted && !(own_originals && *k == Kind::Original);
+    let tools = if kinds.iter().any(needs_tools) {
         tools_dir(options.tools)?
     } else {
         PathBuf::new()
     };
-    for &kind in kinds.iter().filter(|k| **k != Kind::Decrypted) {
+    for &kind in kinds.iter().filter(|k| needs_tools(k)) {
         match binary(&tools, kind, major) {
             Ok(path) => {
                 let name = match kind {
@@ -248,7 +259,8 @@ pub fn dump(
         files.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" "),
         if list_on_device { "bt-ipainstaller -l" } else { "" }
     );
-    writeln!(out, "Copying {} to the device's /usr/bin...", tools_list(&usable)).map_err(fail)?;
+    let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    writeln!(out, "Copying {} to the device's /usr/bin...", names.join(" and ")).map_err(fail)?;
     let (code, printed) = crate::ssh::output_with(device, &script, crate::ssh::tar(&refs)?)?;
     if code != 0 {
         return Err(format!("couldn't put the tools in /usr/bin ({code}); the message is above"));
@@ -284,7 +296,7 @@ pub fn dump(
                 kept += 1;
             } else if kind == Kind::Decrypted
                 || (kind == Kind::Original
-                    && detail(id).is_some_and(|a| a.path.is_some() && a.size.unwrap_or(0) >= BIG))
+                    && detail(id).is_some_and(|a| a.path.is_some() && (own_originals || a.size.unwrap_or(0) >= BIG)))
             {
                 direct.push(task);
             } else {
@@ -402,7 +414,11 @@ pub fn dump(
         let mut mine: Vec<&Task> = direct.iter().filter(|t| t.id == *id).collect();
         mine.sort_by_key(|t| t.kind != Kind::Original);
         for t in mine {
-            let how = if t.kind == Kind::Original { "bt" } else { t.kind.tool() };
+            let how = match (t.kind, &helper) {
+                (Kind::Original, _) => "bt",
+                (Kind::Decrypted, Some(h)) => h.name,
+                _ => t.kind.tool(),
+            };
             writeln!(out, "{name} {app_version}: {}", t.kind.folder()).map_err(fail)?;
             let _ = out.flush();
             let mut again = true;
@@ -410,7 +426,10 @@ pub fn dump(
                 let current = reconnected.as_ref().unwrap_or(device);
                 let result = match t.kind {
                     Kind::Original => copy_app(current, app, &t.dest),
-                    _ if original.is_file() => decrypt_app(current, app, &original, &t.dest, ldid.as_deref()),
+                    _ if original.is_file() => match &helper {
+                        Some(h) => decrypt_app(current, app, &original, &t.dest, h.run, ldid.as_deref()),
+                        None => Err("no helper decrypts on this firmware".into()),
+                    },
                     _ => Err("it needs the original first".into()),
                 };
                 if result.is_err() && again && !crate::ssh::available(current) {
@@ -479,6 +498,38 @@ const GONE: &str = "SSH didn't come back. If the device restarted, run its jailb
 
 /// The helper that decrypts one file on the device (helpers/fairplay.c).
 const FAIRPLAY: &[u8] = include_bytes!("../helpers/bt-fairplay");
+
+/// The one for iPhone OS 3 and 4 (helpers/decrypt.c, built for armv6):
+/// it starts the app suspended and reads its executable from memory.
+const SPAWNED: &[u8] = include_bytes!("../helpers/bt-decrypt-armv6");
+
+/// A helper of bt's that decrypts on the device.
+struct Helper {
+    name: &'static str,
+    binary: &'static [u8],
+    /// Shell that decrypts the program file "$1" into "$2", its messages
+    /// on standard error.
+    run: &'static str,
+}
+
+/// bt's helper for this firmware, if it has one. bt-fairplay needs
+/// mremap_encrypted (iOS 8) and 32-bit programs (up to iOS 10); the
+/// spawning one runs on armv6, which Clutch's builds don't.
+fn helper_for(major: u32) -> Option<Helper> {
+    match major {
+        3 | 4 => Some(Helper {
+            name: "bt-decrypt",
+            binary: SPAWNED,
+            run: "bt-decrypt \"$1\" > \"$2\"",
+        }),
+        8..=10 => Some(Helper {
+            name: "bt-fairplay",
+            binary: FAIRPLAY,
+            run: "bt-fairplay \"$1\" \"$2\" >&2",
+        }),
+        _ => None,
+    }
+}
 
 /// A folder of our own for passing files, removed afterwards.
 struct Temp(PathBuf);
@@ -583,6 +634,7 @@ fn decrypt_app(
     app: &App,
     original: &Path,
     dest: &Path,
+    run: &str,
     ldid: Option<&Path>,
 ) -> Result<(), String> {
     let path = app.path.as_deref().ok_or("the device didn't say where the app is")?;
@@ -602,10 +654,10 @@ fn decrypt_app(
     let dests: Vec<PathBuf> = (0..parts.len()).map(|i| temp.0.join(i.to_string())).collect();
     if !parts.is_empty() {
         let q = crate::ssh::quote;
-        let mut script = format!("{SEND}a={}\n", q(path.trim_end_matches('/')));
+        let mut script = format!("{SEND}dec() {{ {run}; }}\na={}\n", q(path.trim_end_matches('/')));
         for (i, p) in parts.iter().enumerate() {
             let rel = p.strip_prefix(&dir).ok_or("a program outside the app")?;
-            script += &format!("rm -f $o/x; bt-fairplay \"$a\"/{} $o/x >&2 || rm -f $o/x; send {i} $o/x\n", q(rel));
+            script += &format!("rm -f $o/x; dec \"$a\"/{} $o/x || rm -f $o/x; send {i} $o/x\n", q(rel));
         }
         script += "rm -rf $o\n";
         let to = dests.clone();
@@ -819,10 +871,6 @@ fn wait_for_ssh(udid: &str, out: &mut impl Write) -> Option<Device> {
         }
     }
     None
-}
-
-fn tools_list(kinds: &[Kind]) -> String {
-    kinds.iter().map(|k| k.tool()).collect::<Vec<_>>().join(" and ")
 }
 
 /// Apps matching `wanted` by bundle ID or name, case ignored.

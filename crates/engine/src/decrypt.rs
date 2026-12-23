@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 /// later, signed for task_for_pid).
 const HELPER: &[u8] = include_bytes!("../helpers/bt-decrypt");
 
+/// The same helper for iPhone OS 3 and 4, built for armv6 (the iPhone 3G
+/// and iPod touch 2G; see helpers/start-ios4.c).
+const HELPER_ARMV6: &[u8] = include_bytes!("../helpers/bt-decrypt-armv6");
+
 fn fail(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -220,7 +224,8 @@ fn on_device(
     write!(out, "  Decrypting on the device...").map_err(fail)?;
     out.flush().map_err(fail)?;
     let helper = std::env::temp_dir().join(format!("bt-decrypt-{}", std::process::id()));
-    std::fs::write(&helper, HELPER).map_err(fail)?;
+    let binary = if crate::apps::ios_major(device) <= 4 { HELPER_ARMV6 } else { HELPER };
+    std::fs::write(&helper, binary).map_err(fail)?;
     let archive = crate::ssh::tar(&[("bt-decrypt".into(), helper.as_path())]);
     let _ = std::fs::remove_file(&helper);
     // The installed copy: the app's folder (iOS 2-7, then 8 and later)

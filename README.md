@@ -239,6 +239,7 @@ bt device info [--quick | --raw]
 bt device wifi [on|off]
 bt device rename "New name"
 bt device set-clock
+bt device restart [--yes]          # Cydia installs what's in its AutoInstall folder as it starts
 bt device backup                   # its music and database
 bt device erase-music              # asks about a backup first
 ```
@@ -617,6 +618,19 @@ aren't asked for each app). Each app is saved twice:
   own helper decrypts the app, its frameworks and its extensions without
   starting any of them; on other versions Clutch does it. Apple Watch parts may
   stay encrypted.
+
+On iPhone OS 3 and 4 bt needs neither tool, which is as well: their builds are
+armv7, and the iPhone 3G and iPod touch 2G are armv6. Originals are always
+copied file by file, and bt's armv6 helper starts each app paused and reads its
+executable back decrypted. The decrypted IPA then holds the slice the device
+ran (armv6 on those), which opens on every 32-bit device. Apps that are armv7
+only don't install on an armv6 device in the first place.
+
+A device with no SSH yet gets it without a network the way Legacy-iOS-Kit does
+it: copy OpenSSH's .deb into Cydia's AutoInstall folder
+(`bt files --root put openssh.deb --to /var/root/Media/Cydia/AutoInstall`) and
+run `bt device restart` twice. Cydia installs the package as the device
+starts, and launchd loads sshd at the next start.
 
 `--data` also saves each app's data, as a tar file in `DIR/data`. `--delete`
 removes each app from the device once both its IPAs are saved and read back

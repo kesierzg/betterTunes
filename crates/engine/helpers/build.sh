@@ -12,6 +12,12 @@ cd "$(dirname "$0")"
 SDK=${SDK:-$HOME/theos/sdks/iPhoneOS10.3.sdk}
 xcrun clang -target armv7-apple-ios6.0 -isysroot "$SDK" -marm -Os -Wall -o bt-decrypt decrypt.c
 ldid -Sentitlements.plist bt-decrypt
+# The same for iPhone OS 3 and 4 on armv6 (see start-ios4.c).
+xcrun clang -target armv7-apple-ios6.0 -isysroot "$SDK" -mcpu=arm1176jzf-s -marm -Os -Wall \
+    -Denviron=bt_environ -Dmach_vm_region=bt_vm_region -Dmach_vm_read_overwrite=bt_vm_read_overwrite \
+    -o bt-decrypt-armv6 decrypt.c start-ios4.c
+python3 armv6.py bt-decrypt-armv6
+ldid -Sentitlements.plist bt-decrypt-armv6
 xcrun clang -target armv7-apple-ios6.0 -isysroot "$SDK" -marm -Os -Wall -Wno-deprecated-declarations -o bt-fairplay fairplay.c
 ldid -Sentitlements.plist bt-fairplay
 # The SDK's Security and CoreFoundation stubs read as the simulator's to
