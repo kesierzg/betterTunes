@@ -67,7 +67,7 @@ screen; – not possible there; empty: not tested, or no record of it.
 | Play counts back | ✅ | ✅ | ✅ | ✅ | | | |
 | Photos off | – | ✅ | ✅ | ✅ | ✅ | | |
 | Photos on | ✅ | ✅ | | ✅ | ✅ | | |
-| New photos copied by `bt watch` | – | | ✅ | | | | |
+| New photos copied by `bt watch` | – | ✅ | ✅ | | | | |
 | Voice memos | – | ✅ | 🟡 | ✅ | ✅ | | |
 | Books | – | | 🟡 | | | | |
 | Contacts, calendars, bookmarks | ✅ | ✅ | 🟡 | | | | |
