@@ -25,3 +25,10 @@ ldid -Sentitlements.plist bt-fairplay
 xcrun clang -target armv7-apple-ios6.0 -isysroot "$SDK" -marm -Os -Wall -o bt-keychain keychain.c \
     stubs/Security.tbd stubs/CoreFoundation.tbd
 ldid -S bt-keychain
+# For iOS 3 and 4, as bt-decrypt-armv6 (it needs CFPropertyListCreateData:
+# iOS 4 and later in practice).
+xcrun clang -target armv7-apple-ios6.0 -isysroot "$SDK" -mcpu=arm1176jzf-s -marm -Os -Wall \
+    -Denviron=bt_environ -o bt-keychain-armv6 keychain.c start-ios4.c \
+    stubs/Security.tbd stubs/CoreFoundation.tbd
+python3 armv6.py bt-keychain-armv6
+ldid -S bt-keychain-armv6

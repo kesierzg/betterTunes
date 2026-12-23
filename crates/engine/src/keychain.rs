@@ -21,6 +21,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const HELPER: &[u8] = include_bytes!("../helpers/bt-keychain");
+
+/// The same helper for iOS 3 and 4 (built for armv6, which armv7 devices
+/// run too; see helpers/start-ios4.c): the iOS 6 build dies at once there.
+const HELPER_IOS4: &[u8] = include_bytes!("../helpers/bt-keychain-armv6");
 pub const FILE: &str = "passwords.plist";
 const DB: &str = "/var/Keychains/keychain-2.db";
 
@@ -64,13 +68,14 @@ fn settable(item: &Dictionary) -> Dictionary {
 }
 
 /// The helper here, signed for these keychain groups.
-fn signed_helper(groups: &[String]) -> Result<PathBuf, String> {
+fn signed_helper(device: &Device, groups: &[String]) -> Result<PathBuf, String> {
     let ldid = crate::decrypt::which("ldid")
         .ok_or("moving passwords needs ldid on this computer (brew install ldid)")?;
     let dir = std::env::temp_dir().join(format!("bt-keychain-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(fail)?;
     let (exe, ents) = (dir.join("bt-keychain"), dir.join("ents.plist"));
-    std::fs::write(&exe, HELPER).map_err(fail)?;
+    let binary = if crate::apps::ios_major(device) <= 4 { HELPER_IOS4 } else { HELPER };
+    std::fs::write(&exe, binary).map_err(fail)?;
     let mut e = Dictionary::new();
     e.insert(
         "keychain-access-groups".into(),
@@ -127,7 +132,7 @@ pub fn save(device: &Device, dir: &Path, out: &mut impl Write) -> Result<(), Str
     if !groups.iter().any(|g| g == "apple") {
         groups.push("apple".into());
     }
-    let helper = signed_helper(&groups)?;
+    let helper = signed_helper(device, &groups)?;
     let archive = crate::ssh::tar(&[("bt-keychain".into(), helper.as_path())]);
     let _ = std::fs::remove_dir_all(helper.parent().unwrap());
     let script = "d=/tmp/bt-keychain.$$; rm -rf $d; mkdir -p $d && cd $d && tar xf - >&2 || exit 1\n\
@@ -190,7 +195,7 @@ pub fn load(device: &Device, dir: &Path, out: &mut impl Write) -> Result<(), Str
         .collect();
     groups.sort();
     groups.dedup();
-    let helper = signed_helper(&groups)?;
+    let helper = signed_helper(device, &groups)?;
     let archive = crate::ssh::tar(&[
         ("bt-keychain".into(), helper.as_path()),
         ("items.plist".into(), file.as_path()),
