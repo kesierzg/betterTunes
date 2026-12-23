@@ -174,6 +174,11 @@ pub fn run_restore(device: &Device, args: RestoreArgs, out: &mut impl Write) -> 
     // The device may already be restarting.
     let _ = crate::push::end(device, &mut afc, lock);
     let done = result.map_err(|e| e.to_string())?;
+    // The device always reads the backup's index: Status.plist and up to
+    // three Manifest files.
+    if done.files <= 4 {
+        return Err("the device took nothing from the backup but its index, so nothing was restored".into());
+    }
     let _ = writeln!(
         out,
         "Restored {} files ({:.1} MB) in {:.0} s.{}",

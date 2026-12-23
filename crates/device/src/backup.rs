@@ -42,7 +42,9 @@ pub struct Progress {
 pub struct RestoreOptions {
     /// Restart the device when done (iTunes always does).
     pub reboot: bool,
-    /// Restore system files too, not only apps' data and settings.
+    /// Restore the system's own data too: contacts, calendars, messages,
+    /// photos, settings. Without it only App Store apps' data is restored
+    /// (nothing at all on a device without apps; seen on iOS 4.2.1).
     pub system_files: bool,
     /// Keep the device's settings (Wi-Fi, ...) instead of the backup's.
     pub preserve_settings: bool,
@@ -56,7 +58,7 @@ impl Default for RestoreOptions {
     fn default() -> Self {
         RestoreOptions {
             reboot: true,
-            system_files: false,
+            system_files: true,
             preserve_settings: true,
             remove_not_restored: false,
             password: None,
@@ -231,6 +233,13 @@ impl Session {
             };
             if let Some(p) = overall_progress(&kind, &msg) {
                 state.percent = Some(p);
+            }
+            if std::env::var_os("BT_BACKUP_DEBUG").is_some() {
+                let mut text = format!("{msg:?}");
+                if let Some((end, _)) = text.char_indices().nth(1500) {
+                    text.truncate(end);
+                }
+                eprintln!("device: {text}");
             }
             match kind.as_str() {
                 "DLMessageDownloadFiles" => {

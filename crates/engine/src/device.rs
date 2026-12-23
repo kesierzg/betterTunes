@@ -62,8 +62,9 @@ enum DeviceCommand {
         #[arg(long)]
         full: bool,
     },
-    /// Put a full backup back on the device, replacing its settings and
-    /// app data. Asks whether to back the device up first.
+    /// Put a full backup back on the device, replacing its contacts,
+    /// calendars, messages, photos and app data. Asks whether to back the
+    /// device up first.
     FullRestore {
         /// Folder holding backups (default: betterTunes' backups/full).
         #[arg(long)]
@@ -71,8 +72,12 @@ enum DeviceCommand {
         /// UDID of the device the backup was made from (default: this one).
         #[arg(long)]
         source: Option<String>,
-        /// Restore system files too.
+        /// Restore only what App Store apps keep, and leave the device's own
+        /// data (contacts, calendars, messages, photos, settings) as it is.
         #[arg(long)]
+        apps_only: bool,
+        /// The default now; kept so older commands still work.
+        #[arg(long, hide = true, conflicts_with = "apps_only")]
         system: bool,
         /// Use the backup's settings instead of keeping the device's.
         #[arg(long)]
@@ -211,7 +216,8 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     if let DeviceCommand::FullRestore {
         from,
         source,
-        system,
+        apps_only,
+        system: _,
         settings,
         remove_others,
         no_reboot,
@@ -229,7 +235,12 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
         crate::fullbackup::describe(&base.join(&src), out);
         writeln!(
             out,
-            "This replaces the settings and app data on {} with the backup's.",
+            "This replaces {} on {} with the backup's.",
+            if *apps_only {
+                "the apps' data"
+            } else {
+                "the contacts, calendars, messages, photos and app data"
+            },
             device.udid
         )?;
         if !yes && !ask("Restore it?", false)? {
@@ -251,7 +262,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
         }
         let options = bettertunes_device::backup::RestoreOptions {
             reboot: !no_reboot,
-            system_files: *system,
+            system_files: !apps_only,
             preserve_settings: !settings,
             remove_not_restored: *remove_others,
             password: password.clone(),

@@ -10,6 +10,7 @@
 //! Books iTunes synced (`Books/Books.plist`) are listed but left alone.
 
 use bettertunes_device::afc::{self, Afc};
+use bettertunes_device::apps::Installer;
 use bettertunes_device::Device;
 use clap::{Args, Subcommand};
 use md5::{Digest, Md5};
@@ -318,7 +319,21 @@ pub fn run(args: BooksArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                 }
                 writeln!(out, "{n} books").map_err(fail)
             }
-            BooksCommand::Add { files } => add(&mut afc, &files, out),
+            BooksCommand::Add { files } => {
+                add(&mut afc, &files, out)?;
+                // Before iOS 8 iBooks comes from the App Store.
+                let missing = Installer::connect(&device)
+                    .and_then(|mut i| i.list(true))
+                    .is_ok_and(|apps| !apps.iter().any(|a| a.id == "com.apple.iBooks"));
+                if missing {
+                    writeln!(
+                        out,
+                        "iBooks isn't installed on the device: the books show once it is."
+                    )
+                    .map_err(fail)?;
+                }
+                Ok(())
+            }
             BooksCommand::Remove { names, yes } => remove(&mut afc, &names, yes, out),
         }
     })();

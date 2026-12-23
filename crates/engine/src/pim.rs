@@ -264,7 +264,7 @@ pub fn add_contacts(
         return Ok(());
     }
     let ids = session
-        .send_linked(device, &records, &contacts::to_records(&new, "bettertunes-"), &computer_anchor())
+        .send_linked(device, &records, &contacts::to_records(&new, &new_ids("contact")), &computer_anchor())
         .map_err(fail)?;
     writeln!(
         out,
@@ -303,6 +303,16 @@ pub fn calendars_cmd(args: CalendarsArgs, out: &mut impl Write) -> io::Result<Ex
             yes,
         } => add_events(&device, &files, calendar, yes, out),
     })())
+}
+
+/// What the record IDs of one run start with. The device keeps them as they
+/// are for bookmarks, so they can't be used again: a later run's would
+/// stand for records already there.
+fn new_ids(kind: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    format!("bettertunes-{kind}-{now}-")
 }
 
 /// Same title and start: the same event.
@@ -375,7 +385,7 @@ pub fn add_events(
     }
     let calendar_id = existing
         .clone()
-        .unwrap_or_else(|| "bettertunes-calendar".into());
+        .unwrap_or_else(|| new_ids("calendar"));
     let zone = device
         .session()
         .ok()
@@ -383,7 +393,7 @@ pub fn add_events(
         .and_then(|v| v.as_string().map(str::to_owned))
         .filter(|z| !z.is_empty())
         .unwrap_or_else(|| "GMT".into());
-    let mut send = calendars::to_records(&new, &calendar_id, "bettertunes-event-", &zone);
+    let mut send = calendars::to_records(&new, &calendar_id, &new_ids("event"), &zone);
     if existing.is_none() {
         send.insert(calendar_id, calendars::calendar_record(&target));
     }
@@ -488,12 +498,12 @@ pub fn add_bookmarks(
             .count()
     };
     let send = match &existing {
-        Some(id) => bookmarks::to_records(&new, Some(id), after(Some(id)), "bettertunes-bookmark-"),
+        Some(id) => bookmarks::to_records(&new, Some(id), after(Some(id)), &new_ids("bookmark")),
         None => bookmarks::to_records(
             &[bookmarks::Node::Folder(folder.to_owned(), new)],
             None,
             after(None),
-            "bettertunes-bookmark-",
+            &new_ids("bookmark"),
         ),
     };
     session
