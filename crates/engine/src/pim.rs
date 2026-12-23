@@ -376,7 +376,14 @@ pub fn add_events(
     let calendar_id = existing
         .clone()
         .unwrap_or_else(|| "bettertunes-calendar".into());
-    let mut send = calendars::to_records(&new, &calendar_id, "bettertunes-event-");
+    let zone = device
+        .session()
+        .ok()
+        .and_then(|mut s| s.get_value("TimeZone").ok().flatten())
+        .and_then(|v| v.as_string().map(str::to_owned))
+        .filter(|z| !z.is_empty())
+        .unwrap_or_else(|| "GMT".into());
+    let mut send = calendars::to_records(&new, &calendar_id, "bettertunes-event-", &zone);
     if existing.is_none() {
         send.insert(calendar_id, calendars::calendar_record(&target));
     }

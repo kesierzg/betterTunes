@@ -437,7 +437,9 @@ fn ask_opt(prompt: &str, default: bool) -> io::Result<Option<bool>> {
 
 /// Asks before a change; without a terminal, refuses (pass --yes).
 pub fn confirm(prompt: &str) -> Result<bool, String> {
-    ask(prompt, false).map_err(|e| e.to_string())
+    ask_opt(prompt, false)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "nothing was changed: there's no terminal to ask in; pass --yes to go ahead".into())
 }
 
 pub fn ask(prompt: &str, default: bool) -> io::Result<bool> {

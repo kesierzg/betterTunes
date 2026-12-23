@@ -123,6 +123,16 @@ pub fn from_records(records: &BTreeMap<String, Dictionary>) -> Vec<Event> {
             .get("end date")
             .and_then(Value::as_date)
             .map_or(start, secs);
+        let all_day = r
+            .get("all day")
+            .is_some_and(|v| v.as_boolean().unwrap_or_else(|| int(Some(v)) == Some(1)));
+        // Devices end all-day events at 23:59:59 of the last day; here it's
+        // midnight after it.
+        let end = match all_day {
+            true => end.max(start + 1).div_euclid(86_400) * 86_400
+                + if end.max(start + 1).rem_euclid(86_400) > 0 { 86_400 } else { 0 },
+            false => end,
+        };
         events.insert(
             id,
             Event {
@@ -132,10 +142,7 @@ pub fn from_records(records: &BTreeMap<String, Dictionary>) -> Vec<Event> {
                 url: string(r, "url"),
                 start,
                 end,
-                all_day: r
-                    .get("all day")
-                    .and_then(Value::as_boolean)
-                    .unwrap_or(false),
+                all_day,
                 calendar: targets(r, "calendar")
                     .first()
                     .and_then(|c| calendars.get(c))
@@ -176,8 +183,16 @@ pub fn from_records(records: &BTreeMap<String, Dictionary>) -> Vec<Event> {
 }
 
 /// Records for new events, put in the calendar with record ID `calendar`,
-/// with IDs made from `prefix`.
-pub fn to_records(events: &[Event], calendar: &str, prefix: &str) -> BTreeMap<String, Dictionary> {
+/// with IDs made from `prefix`. `zone` is the device's time zone ("Europe/
+/// Warsaw"): without one, the device takes the UTC times for local ones that
+/// belong to no zone, and shows the event hours off. It's also the zone
+/// repeats keep their time of day in.
+pub fn to_records(
+    events: &[Event],
+    calendar: &str,
+    prefix: &str,
+    zone: &str,
+) -> BTreeMap<String, Dictionary> {
     let mut out = BTreeMap::new();
     let mut n = 0;
     let mut next = || {
@@ -199,8 +214,14 @@ pub fn to_records(events: &[Event], calendar: &str, prefix: &str) -> BTreeMap<St
             }
         }
         r.insert("start date".into(), Value::Date(date(e.start)));
-        r.insert("end date".into(), Value::Date(date(e.end)));
-        r.insert("all day".into(), e.all_day.into());
+        let end = if e.all_day { (e.end - 1).max(e.start) } else { e.end };
+        r.insert("end date".into(), Value::Date(date(end)));
+        if !e.all_day {
+            r.insert("start date.timezone".into(), zone.into());
+            r.insert("end date.timezone".into(), zone.into());
+        }
+        // A number: iOS 4 takes a boolean for "no".
+        r.insert("all day".into(), Value::Integer(i64::from(e.all_day).into()));
         r.insert("calendar".into(), Value::Array(vec![calendar.into()]));
         if let Some(rep) = &e.repeat {
             let mut d = Dictionary::new();
@@ -605,9 +626,30 @@ mod tests {
         assert_eq!(e.end - e.start, 5400);
     }
 
+    /// As iOS 4 keeps them: zones on timed events, all-day ones up to the
+    /// last second of their last day.
+    #[test]
+    fn records_for_a_device() {
+        let day = 86_400;
+        let events = [
+            Event { summary: Some("timed".into()), start: 36_000, end: 39_600, ..Event::default() },
+            Event { summary: Some("two days".into()), start: day, end: 3 * day, all_day: true, ..Event::default() },
+        ];
+        let records = to_records(&events, "cal-1", "bt-", "Europe/Warsaw");
+        let find = |n: &str| records.values().find(|r| string(r, "summary").as_deref() == Some(n)).unwrap();
+        assert_eq!(string(find("timed"), "start date.timezone").as_deref(), Some("Europe/Warsaw"));
+        let two = find("two days");
+        assert!(two.get("start date.timezone").is_none());
+        assert_eq!(int(two.get("all day")), Some(1));
+        assert_eq!(two.get("end date").and_then(Value::as_date).map(secs), Some(3 * day - 1));
+        let back = from_records(&records);
+        assert_eq!((back[0].start, back[0].end, back[0].all_day), (36_000, 39_600, false));
+        assert_eq!((back[1].start, back[1].end, back[1].all_day), (day, 3 * day, true));
+    }
+
     #[test]
     fn records_round_trip() {
-        let mut records = to_records(&[meeting()], "cal-1", "bt-");
+        let mut records = to_records(&[meeting()], "cal-1", "bt-", "Europe/Warsaw");
         records.insert("cal-1".into(), calendar_record("Work"));
         assert_eq!(
             from_records(&records),

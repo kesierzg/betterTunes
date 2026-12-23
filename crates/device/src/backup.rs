@@ -84,7 +84,9 @@ impl Session {
             .get(1)
             .and_then(Value::as_unsigned_integer)
             .unwrap_or(0);
-        if major < 300 {
+        // iOS 4 says 100, later ones 300; past this exchange they talk the
+        // same protocol.
+        if major < 100 {
             return Err(Error::Refused(format!(
                 "the device's backup service is too old (DeviceLink {major})"
             )));
@@ -462,7 +464,8 @@ impl Session {
             }
             progress(state);
         }
-        Ok(())
+        // iOS 4 sends nothing more until it's told they arrived.
+        self.status(0, None, Some(Value::Dictionary(Dictionary::new())))
     }
 }
 
