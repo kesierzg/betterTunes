@@ -23,7 +23,7 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | | Works | Tested on |
 |---|---|---|
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes. Also synced photo albums, contacts, calendars, Safari bookmarks, and full backup and restore | iPhone OS 1.1.2, photos and albums included |
-| **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; unticked songs and playlists removed; play counts back with `bt pull`. The device must have been synced by iTunes once | iPhone OS 3.1.3: songs play with their covers |
+| **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; unticked songs and playlists removed; play counts back with `bt pull`. The device must have been synced by iTunes or Finder once; betterTunes remembers what it needs from that, even if the device is wiped | iPhone OS 3.1.3: songs play with their covers |
 | **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; unticked songs and playlists removed; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 8.4.1, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video; hi-res lossless made 16-bit | iPod 3G (firmware 2.3) over USB, with a database iTunes 12.8 wrote |
 | **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
@@ -325,7 +325,11 @@ the music database to the device. But the database is in a newer form:
 hash72 is AES over the file's SHA-1, with a key and IV that differ per
 device. The IV can't be worked out from the device's identifiers, but it can
 be recovered from any file iTunes signed for it. So a device has to be synced
-by iTunes once (an empty sync will do) before betterTunes can sync it.
+by iTunes once (an empty sync will do; Finder on macOS 13 still does it for
+iOS 4.2.1) before betterTunes can sync it. What was recovered is kept in
+betterTunes' data folder (`signing/UDID.plist`) with an empty copy of the
+database, so the device can be wiped and synced again without iTunes. On
+another computer, copy that file there too.
 
 - **Covers** go into the device's ArtworkDB. When every song on the device
   is chosen it's written afresh; otherwise the new songs' covers are added

@@ -10,8 +10,10 @@
 //!   the music player actually reads (see [`crate::itlp`]).
 //!
 //! hash72 can only be made with what's recovered from a database iTunes
-//! signed for the device, so the device must have been synced by iTunes at
-//! least once (an empty sync will do).
+//! signed for the device, so the device must have been synced by iTunes (or
+//! Finder) once; an empty sync will do. What was recovered is good for that
+//! device for ever, so it's kept here with an empty copy of the database,
+//! and a device that has been wiped since needs no iTunes again.
 //!
 //! As on iOS 5 and later: chosen songs and playlists are added; with
 //! `remove-others` on, songs and playlists that aren't chosen are removed,
@@ -30,7 +32,7 @@ use bettertunes_core::{text, transcode, Library};
 use bettertunes_device::afc::{self, Afc};
 use bettertunes_device::Device;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const CDB: &str = "/iTunes_Control/iTunes/iTunesCDB";
 const ITLP: &str = "/iTunes_Control/iTunes/iTunes Library.itlp";
@@ -49,6 +51,89 @@ fn hash_info(cdb: &[u8], cbk: Option<&[u8]>) -> Option<HashInfo> {
     hash72::extract_from_db(cdb).or_else(|| cbk.and_then(hash72::extract_from_cbk))
 }
 
+/// Where what signs a device's databases is kept.
+fn kept_path(udid: &str) -> Result<PathBuf, String> {
+    let dir = profile::data_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("signing").join(format!("{udid}.plist")))
+}
+
+/// The database without its songs and playlists, to start a wiped device's
+/// from.
+fn emptied(cdb: &[u8]) -> Result<Vec<u8>, String> {
+    let plain = itunesdb::cdb_decompress(cdb).map_err(|e| e.to_string())?;
+    let db = itunesdb::parse(&plain).map_err(|e| e.to_string())?;
+    let update = Update {
+        remove: db.tracks.iter().map(|t| t.id).collect(),
+        remove_playlists: db
+            .playlists
+            .iter()
+            .filter(|p| p.name != db.name)
+            .map(|p| p.id)
+            .collect(),
+        ..Update::default()
+    };
+    let empty = itunesdb::update_signed(&plain, &update).map_err(|e| e.to_string())?;
+    itunesdb::cdb_compress(&empty).map_err(|e| e.to_string())
+}
+
+fn keep(path: &Path, cdb: &[u8], info: &HashInfo) -> Result<(), String> {
+    let mut d = plist::Dictionary::new();
+    d.insert("HashInfo".into(), plist::Value::Data(info.to_bytes().to_vec()));
+    d.insert("EmptyDatabase".into(), plist::Value::Data(emptied(cdb)?));
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    plist::to_file_xml(path, &d).map_err(|e| e.to_string())
+}
+
+fn kept(path: &Path) -> Option<(Vec<u8>, HashInfo)> {
+    let d: plist::Dictionary = plist::from_file(path).ok()?;
+    let data = |k: &str| d.get(k).and_then(plist::Value::as_data);
+    Some((
+        data("EmptyDatabase")?.to_vec(),
+        HashInfo::from_bytes(data("HashInfo")?)?,
+    ))
+}
+
+/// The device's music database and what signs it: its own, or what an
+/// earlier sync kept when the device has none (any more).
+fn signed_db(afc: &mut Afc, udid: &str, version: &str) -> Result<(Vec<u8>, HashInfo), String> {
+    let mut read = |path: &str| -> Result<Option<Vec<u8>>, String> {
+        let fail = |e: bettertunes_device::Error| e.to_string();
+        match afc.file_info(path).map_err(fail)? {
+            Some(_) => afc.read_file(path).map(Some).map_err(fail),
+            None => Ok(None),
+        }
+    };
+    let cdb = read(CDB)?.filter(|c| !c.is_empty());
+    let cbk = read(&format!("{ITLP}/{}", itlp::CBK))?;
+    let path = kept_path(udid)?;
+    if let Some(cdb) = &cdb {
+        if let Some(info) = hash_info(cdb, cbk.as_deref()) {
+            if !path.exists() {
+                if let Err(e) = keep(&path, cdb, &info) {
+                    crate::note!("bt: couldn't keep what signs this device's music database: {e}");
+                }
+            }
+            return Ok((cdb.clone(), info));
+        }
+    }
+    let had = cdb.is_some();
+    if let Some((empty, info)) = kept(&path) {
+        return Ok((cdb.unwrap_or(empty), info));
+    }
+    Err(format!(
+        "{}. betterTunes signs iPhone OS {version} databases with what it learns from one iTunes \
+         wrote: sync the device with iTunes or Finder once (nothing needs to be on it), then sync \
+         here. It's remembered, so once is enough for this device",
+        if had {
+            "the device's music database isn't signed the way betterTunes knows (hash72)"
+        } else {
+            "the device has no music database from iTunes yet"
+        }
+    ))
+}
+
 pub fn run(
     device: &Device,
     version: &str,
@@ -63,6 +148,12 @@ pub fn run(
     if plan.items.is_empty() {
         return Err("nothing chosen to sync".into());
     }
+    // Before downloading and converting anything for it.
+    signed_db(
+        &mut Afc::new(device.start_service(afc::SERVICE).map_err(fail)?),
+        &device.udid,
+        version,
+    )?;
     let mut report = Report::default();
     if let Err(e) = device.set_clock(push::unix_now(), push::local_time_zone().as_deref()) {
         report
@@ -98,23 +189,18 @@ pub fn run(
     let cache = profile::cache_dir().map_err(|e| e.to_string())?;
     let (art_cache, covers) = push::prepare_covers(&copies, &formats, &cache, remap, progress);
     let art = art_cache.as_ref().map(|c| (formats.as_slice(), c, &covers));
-    let _ = version;
 
     // The SQL the device wants run over its databases after writing them.
     let post_process = post_process_commands(device);
 
     let mut afc = Afc::new(device.start_service(afc::SERVICE).map_err(fail)?);
     progress(Event::Step("Reading the device's music database"));
-    let cdb = match afc.file_info(CDB).map_err(fail)? {
-        Some(_) => afc.read_file(CDB).map_err(fail)?,
-        None => {
-            return Err(format!(
-                "the device has no music database from iTunes yet. betterTunes signs iPhone OS {version} \
-                 databases with what it learns from one iTunes wrote: sync the device with iTunes once \
-                 (nothing needs to be on it), then sync here"
-            ))
-        }
-    };
+    let (cdb, info) = signed_db(&mut afc, &device.udid, version)?;
+    let major: u32 = version
+        .split('.')
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let has_sqlite = afc
         .file_info(&format!("{ITLP}/Library.itdb"))
         .map_err(fail)?
@@ -131,11 +217,6 @@ pub fn run(
                 }
             }
         }
-        let cbk = std::fs::read(work.join(itlp::CBK)).ok();
-        let info = hash_info(&cdb, cbk.as_deref()).ok_or(
-            "the device's music database isn't signed the way betterTunes knows (hash72); \
-             sync it with iTunes once, then try again",
-        )?;
         sync_with(
             device,
             &mut afc,
@@ -146,7 +227,9 @@ pub fn run(
             art,
             &cdb,
             &info,
-            has_sqlite.then_some(&*work),
+            // iPhone OS 3 and later play from these, so a wiped device gets
+            // them too.
+            (has_sqlite || major >= 3).then_some(&*work),
             post_process.as_ref(),
             &mut report,
             progress,
@@ -224,6 +307,34 @@ fn match_tracks<'d>(
         }
     }
     (on_device, spare)
+}
+
+/// Takes the songs whose files are gone from the device out of
+/// `on_device`, so they're copied again; returns their records' IDs.
+fn drop_lost(
+    afc: &mut Afc,
+    on_device: &mut HashMap<u64, &itunesdb::DbTrack>,
+) -> bettertunes_device::Result<HashSet<u32>> {
+    let mut folders: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut lost = HashSet::new();
+    for t in on_device.values() {
+        let path = afc_path(&t.location);
+        let Some((folder, file)) = path.rsplit_once('/') else {
+            continue;
+        };
+        if !folders.contains_key(folder) {
+            let files = match afc.file_info(folder)? {
+                Some(_) => afc.read_dir(folder)?.into_iter().collect(),
+                None => HashSet::new(),
+            };
+            folders.insert(folder.to_owned(), files);
+        }
+        if !folders[folder].contains(file) {
+            lost.insert(t.id);
+        }
+    }
+    on_device.retain(|_, t| !lost.contains(&t.id));
+    Ok(lost)
 }
 
 /// The device's play counters, by the library's persistent ID: songs the
@@ -354,7 +465,14 @@ fn sync_with(
         itunesdb::parse(&plain).map_err(|e| format!("reading the device's music database: {e}"))?;
 
     let chosen_tracks: Vec<&bettertunes_core::Track> = copies.iter().map(|c| c.track).collect();
-    let (on_device, spare) = match_tracks(&chosen_tracks, &old);
+    let (mut on_device, spare) = match_tracks(&chosen_tracks, &old);
+    let lost = drop_lost(afc, &mut on_device).map_err(fail)?;
+    if !lost.is_empty() {
+        report.warnings.push(format!(
+            "{} songs the device listed had no file any more; they were copied again",
+            lost.len()
+        ));
+    }
     let matched = on_device.iter().filter(|(id, t)| **id != t.dbid).count();
     if matched > 0 {
         report.warnings.push(format!(
@@ -364,7 +482,7 @@ fn sync_with(
     // The songs nobody chose: this library's go (unticked), and with
     // remove-others so do those another library put there.
     let (gone, others) = unchosen(lib, spare, profile.remove_others);
-    let remove: HashSet<u32> = gone.iter().map(|t| t.id).collect();
+    let remove: HashSet<u32> = gone.iter().map(|t| t.id).chain(lost).collect();
     let remove_files: Vec<String> = gone.iter().map(|t| afc_path(&t.location)).collect();
     // When every song left on the device is chosen, its track list is
     // written afresh, covers and all; otherwise it's updated in place, and
@@ -589,6 +707,14 @@ fn sync_with(
     finished
 }
 
+/// The music databases of these versions, for taking the music off.
+pub fn database_files() -> Vec<String> {
+    let itlp = itlp::FILES.iter().chain([&itlp::CBK, &"Genius.itdb", &"Genius.itdb-journal"]);
+    std::iter::once(CDB.to_owned())
+        .chain(itlp.map(|f| format!("{ITLP}/{f}")))
+        .collect()
+}
+
 /// Whether the device is on iPhone OS 2.x–4.x, which this module syncs.
 pub fn handles(device: &Device) -> bool {
     device
@@ -643,27 +769,19 @@ pub fn preview(
         crate::note!("bt: the device gave no post-process commands for its music databases");
     }
     let mut afc = Afc::new(device.start_service(afc::SERVICE).map_err(fail)?);
-    if afc.file_info(CDB).map_err(fail)?.is_none() {
-        return Err(
-            "the device has no music database from iTunes yet: sync it with iTunes once".into(),
-        );
-    }
-    let cdb = afc.read_file(CDB).map_err(fail)?;
-    let cbk_path = format!("{ITLP}/{}", itlp::CBK);
-    let cbk = match afc.file_info(&cbk_path).map_err(fail)? {
-        Some(_) => Some(afc.read_file(&cbk_path).map_err(fail)?),
-        None => None,
-    };
-    if hash_info(&cdb, cbk.as_deref()).is_none() {
-        return Err(
-            "the device's music database isn't signed the way betterTunes knows (hash72)".into(),
-        );
-    }
+    let version = device
+        .session()
+        .ok()
+        .and_then(|mut s| s.get_value("ProductVersion").ok().flatten())
+        .and_then(|v| v.as_string().map(str::to_owned))
+        .unwrap_or_default();
+    let (cdb, _) = signed_db(&mut afc, &device.udid, &version)?;
     let old = itunesdb::parse(&itunesdb::cdb_decompress(&cdb).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, false);
     let chosen_tracks: Vec<&bettertunes_core::Track> = plan.items.iter().map(|i| i.track).collect();
-    let (on_device, extra) = match_tracks(&chosen_tracks, &old);
+    let (mut on_device, extra) = match_tracks(&chosen_tracks, &old);
+    drop_lost(&mut afc, &mut on_device).map_err(fail)?;
     let mut lines = Vec::new();
     let adds: Vec<_> = plan
         .items

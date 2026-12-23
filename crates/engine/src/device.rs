@@ -349,7 +349,13 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                 }
             }
             let mut failed = 0;
-            for path in doomed.iter().map(String::as_str).chain(MUSIC_DATA) {
+            let databases = if crate::iphone3::handles(&device) {
+                crate::iphone3::database_files()
+            } else {
+                Vec::new()
+            };
+            let doomed = doomed.iter().chain(&databases).map(String::as_str);
+            for path in doomed.chain(MUSIC_DATA) {
                 match afc.remove(path) {
                     Ok(()) => {}
                     Err(bettertunes_device::Error::Refused(msg)) if msg.contains("not found") => {}
