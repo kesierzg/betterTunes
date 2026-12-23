@@ -61,7 +61,7 @@ screen; – not possible there; empty: not tested, or no record of it.
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | Songs and playlists | ✅ | ✅ | ✅ | ✅ | ✅ | | ✅ |
 | Removing unticked songs | ✅ | ✅ | ✅ | | ✅ | | ✅ |
-| Videos | ✅ | | ✅ | | ✅ | | ✅ |
+| Videos | ✅ | 🟡 | ✅ | | ✅ | | ✅ |
 | Podcasts, audiobooks | | | ✅ | | | | |
 | Ringtones | – | | ✅ | | | | |
 | Play counts back | ✅ | ✅ | ✅ | ✅ | | | |
@@ -70,13 +70,13 @@ screen; – not possible there; empty: not tested, or no record of it.
 | New photos copied by `bt watch` | – | | ✅ | | | | |
 | Voice memos | – | ✅ | 🟡 | ✅ | ✅ | | |
 | Books | – | | 🟡 | | | | |
-| Contacts, calendars, bookmarks | ✅ | | 🟡 | | | | |
-| Home screen layout | – | | 🟡 | | | | |
-| Files | | | ✅ | | | | |
-| Device info, rename, clock | | | ✅ | | ✅ | | |
-| Full backup | ✅ | | ✅ | | | ✅ | |
-| Full restore | ✅ | | ✅ | | | | |
-| Backing up and restoring parts | | | ✅ | | | | |
+| Contacts, calendars, bookmarks | ✅ | ✅ | 🟡 | | | | |
+| Home screen layout | – | ✅ | 🟡 | | | | |
+| Files | | ✅ | ✅ | | | | |
+| Device info, rename, clock | | ✅ | ✅ | | ✅ | | |
+| Full backup | ✅ | ✅ | ✅ | | | ✅ | |
+| Full restore | ✅ | ✅ | ✅ | | | | |
+| Backing up and restoring parts | | ✅ | ✅ | | | | |
 | Wi-Fi | – | – | – | ✅ | ✅ | | |
 | Apps: install, back up, data | – | ✅ | | | ✅ | | |
 | Apps saved decrypted (jailbreak) | – | | | ✅ | | ✅ | |
