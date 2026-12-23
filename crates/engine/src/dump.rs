@@ -1115,7 +1115,7 @@ mod ipa_tests {
 
         // Info.plist's accents, the disk's (decomposed) and a name the zip
         // doesn't mark as UTF-8 are all the same app.
-        assert!(same("Honfoglal\u{f3}", "Honfoglalo\u{301}"));
+        assert!(same("Caf\u{e9}", "Cafe\u{301}"));
         // A decrypted copy without the Watch app isn't whole.
         let part = temp.0.join("part.ipa");
         let mut new = zip::ZipWriter::new(std::fs::File::create(&part).unwrap());

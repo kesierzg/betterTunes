@@ -68,6 +68,17 @@ pub fn enabled(device: &Device) -> Result<bool> {
 /// betterTunes can reach it there by itself.
 pub fn set_enabled(device: &Device, on: bool) -> Result<()> {
     let mut session = device.session()?;
+    // Older ones store the setting but never listen on the network.
+    let version = session
+        .get_value("ProductVersion")?
+        .and_then(|v| v.as_string().map(str::to_owned))
+        .unwrap_or_default();
+    let major = version.split('.').next().and_then(|v| v.parse::<u32>().ok());
+    if on && major.is_some_and(|m| m < 5) {
+        return Err(Error::Refused(format!(
+            "Wi-Fi sync needs iOS 5 or later; this device has {version}"
+        )));
+    }
     session.set_value(Some(DOMAIN), "EnableWifiConnections", on.into())?;
     if let Some(mac) = session
         .get_value("WiFiAddress")?

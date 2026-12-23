@@ -118,6 +118,35 @@ fn tree(afc: &mut Afc, path: &str) -> Tally {
     t
 }
 
+/// The books in iBooks' folder. An ePub is often kept unpacked, as a folder
+/// of many files.
+fn books(afc: &mut Afc) -> Tally {
+    let mut names = std::collections::HashSet::new();
+    let mut t = Tally::default();
+    if let Ok((entries, _)) = afc.walk_lenient("/Books") {
+        for e in entries {
+            let Some(size) = e.size else { continue };
+            t.bytes += size;
+            names.extend(book_of(&e.path).map(str::to_owned));
+        }
+    }
+    t.count = names.len() as _;
+    t
+}
+
+/// The ePub or PDF a file is, or is part of.
+fn book_of(path: &str) -> Option<&str> {
+    let mut end = 0;
+    for part in path.split_inclusive('/') {
+        end += part.len();
+        let name = part.trim_end_matches('/').to_ascii_lowercase();
+        if name.ends_with(".epub") || name.ends_with(".pdf") {
+            return Some(path[..end].trim_end_matches('/'));
+        }
+    }
+    None
+}
+
 /// The device's own sections followed by betterTunes' findings. `quick`
 /// leaves out what takes a while (walking photos, logs, the music
 /// database).
@@ -135,7 +164,7 @@ pub fn sections(device: &Device, quick: bool) -> Result<Vec<Section>, String> {
     let media = media(&mut afc).unwrap_or_default();
     let photos = tree(&mut afc, "/DCIM");
     let memos = tree(&mut afc, "/Recordings");
-    let synced_books = tree(&mut afc, "/Books");
+    let synced_books = books(&mut afc);
     drop(afc);
     let apps = Installer::connect(device)
         .and_then(|mut i| i.list(false))
@@ -434,5 +463,14 @@ mod tests {
             ],
         }];
         assert_eq!(used_and_free(&s), (Some(18_300_000_000), Some(134_000_000)));
+    }
+
+    #[test]
+    fn an_unpacked_book_is_one_book() {
+        let book = Some("/Books/Purchases/Alice.epub");
+        assert_eq!(book_of("/Books/Purchases/Alice.epub/OEBPS/1.html"), book);
+        assert_eq!(book_of("/Books/Purchases/Alice.epub"), book);
+        assert_eq!(book_of("/Books/Manual.PDF"), Some("/Books/Manual.PDF"));
+        assert_eq!(book_of("/Books/Books.plist"), None);
     }
 }

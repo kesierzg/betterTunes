@@ -494,8 +494,5 @@ fn describe(lib: &Library, c: &Changes, out: &mut impl Write) -> io::Result<()> 
 
 fn confirm(prompt: &str) -> io::Result<bool> {
     let answer = crate::host::get().confirm(prompt, true)?;
-    if answer.is_none() {
-        crate::note!("bt: no terminal to ask in; pass --yes to apply");
-    }
-    Ok(answer == Some(true))
+    answer.ok_or_else(|| io::Error::other("no terminal to ask in; pass --yes to apply"))
 }
