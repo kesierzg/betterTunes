@@ -260,7 +260,7 @@ fn restore(
             "music" => restore_music(device, &dir.join("music"), out),
             "contacts" => crate::pim::add_contacts(device, &[dir.join("contacts.vcf")], true, out),
             "calendars" => crate::pim::add_events(device, &[dir.join("calendars.ics")], None, true, out),
-            "bookmarks" => crate::pim::add_bookmarks(device, &[dir.join("bookmarks.html")], "Imported", true, out),
+            "bookmarks" => crate::pim::add_bookmarks(device, &[dir.join("bookmarks.html")], None, true, out),
             "messages" | "calls" | "notes" => {
                 crate::settings::load(device, &dir.join(part), &[part.clone()], true, out)
             }
@@ -379,6 +379,9 @@ fn restore_memos(device: &Device, dir: &Path, out: &mut impl Write) -> Result<()
         })
         .collect();
     files.sort();
+    if files.is_empty() {
+        return writeln!(out, "No voice memos in the backup.").map_err(fail);
+    }
     let files: Vec<crate::media::MemoFile> = files
         .into_iter()
         .map(|path| crate::media::MemoFile { path, label: None, pid: None })

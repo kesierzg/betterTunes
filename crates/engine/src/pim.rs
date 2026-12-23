@@ -14,7 +14,7 @@ use bettertunes_core::{bookmarks, calendars, contacts, profile};
 use bettertunes_device::mobilesync::{self, Records, Session};
 use bettertunes_device::Device;
 use clap::{Args, Subcommand};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -434,14 +434,17 @@ pub fn bookmarks_cmd(args: BookmarksArgs, out: &mut impl Write) -> io::Result<Ex
             let count = export_bookmarks(&device, &file)?;
             writeln!(out, "Saved {count} bookmarks to {}.", file.display()).map_err(fail)
         }
-        BookmarksCommand::Add { files, folder, yes } => add_bookmarks(&device, &files, &folder, yes, out),
+        BookmarksCommand::Add { files, folder, yes } => add_bookmarks(&device, &files, Some(&folder), yes, out),
     })())
 }
 
+/// Adds bookmarks to the folder named `folder` at the top level, or without
+/// one puts them where the files have them (a top folder the device has too
+/// gets the new ones).
 pub fn add_bookmarks(
     device: &Device,
     files: &[PathBuf],
-    folder: &str,
+    folder: Option<&str>,
     yes: bool,
     out: &mut impl Write,
 ) -> Result<(), String> {
@@ -472,17 +475,15 @@ pub fn add_bookmarks(
         session.cancel("Nothing to add").map_err(fail)?;
         return writeln!(out, "The device has all {before} bookmarks already.").map_err(fail);
     }
-    let existing = bookmarks::top_folders(&records)
-        .into_iter()
-        .find(|(_, name)| name == folder)
-        .map(|(id, _)| id);
-    writeln!(
-        out,
-        "{count} bookmarks to add to \"{folder}\"{} ({} already there).",
-        if existing.is_some() { "" } else { ", a new folder" },
-        before - count
-    )
-    .map_err(fail)?;
+    let tops = bookmarks::top_folders(&records);
+    let existing = |name: &str| tops.iter().find(|(_, n)| n == name).map(|(id, _)| id.as_str());
+    let place = match folder {
+        Some(f) if existing(f).is_some() => format!("to \"{f}\""),
+        Some(f) => format!("to \"{f}\", a new folder"),
+        None => "where they were".to_owned(),
+    };
+    writeln!(out, "{count} bookmarks to add {place} ({} already there).", before - count)
+        .map_err(fail)?;
     if !yes && !crate::device::confirm("Add them to the device?")? {
         session.cancel("Cancelled").map_err(fail)?;
         return Ok(());
@@ -497,17 +498,26 @@ pub fn add_bookmarks(
             })
             .count()
     };
-    let send = match &existing {
-        Some(id) => bookmarks::to_records(&new, Some(id), after(Some(id)), &new_ids("bookmark")),
-        None => bookmarks::to_records(
-            &[bookmarks::Node::Folder(folder.to_owned(), new)],
-            None,
-            after(None),
-            &new_ids("bookmark"),
-        ),
+    let nodes = match folder {
+        Some(f) => vec![bookmarks::Node::Folder(f.to_owned(), new)],
+        None => new,
     };
+    let prefix = new_ids("bookmark");
+    let mut send = BTreeMap::new();
+    let mut top = Vec::new();
+    for (i, node) in nodes.into_iter().enumerate() {
+        match node {
+            bookmarks::Node::Folder(name, children) if existing(&name).is_some() => {
+                let id = existing(&name);
+                let prefix = format!("{prefix}{i}-");
+                send.append(&mut bookmarks::to_records(&children, id, after(id), &prefix));
+            }
+            node => top.push(node),
+        }
+    }
+    send.append(&mut bookmarks::to_records(&top, None, after(None), &prefix));
     session
         .send_linked(device, &records, &send, &computer_anchor())
         .map_err(fail)?;
-    writeln!(out, "Added {count} bookmarks to \"{folder}\".").map_err(fail)
+    writeln!(out, "Added {count} bookmarks.").map_err(fail)
 }

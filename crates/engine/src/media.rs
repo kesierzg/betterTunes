@@ -23,7 +23,7 @@ use bettertunes_core::profile::{self, Settings};
 use bettertunes_device::afc::{self, Afc};
 use bettertunes_device::Device;
 use clap::{Args, Subcommand};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -740,6 +740,37 @@ fn confirm(prompt: &str, yes: bool) -> Result<bool, String> {
         .ok_or_else(|| format!("{prompt} (pass --yes to go ahead without a terminal)"))
 }
 
+/// The files the device's DCIM doesn't have yet, by their contents (names
+/// change when they're added).
+fn not_in_dcim(afc: &mut Afc, files: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    let mut by_size: HashMap<u64, Vec<String>> = HashMap::new();
+    if afc.file_info("/DCIM").map_err(fail)?.is_some() {
+        for e in afc.walk_lenient("/DCIM").map_err(fail)?.0 {
+            if let Some(size) = e.size {
+                by_size.entry(size).or_default().push(e.path);
+            }
+        }
+    }
+    let mut new = Vec::new();
+    for f in files {
+        let size = std::fs::metadata(&f).map_err(fail)?.len();
+        let mut there = false;
+        if let Some(paths) = by_size.get(&size) {
+            let here = std::fs::read(&f).map_err(fail)?;
+            for p in paths {
+                if afc.read_file(p).map_err(fail)? == here {
+                    there = true;
+                    break;
+                }
+            }
+        }
+        if !there {
+            new.push(f);
+        }
+    }
+    Ok(new)
+}
+
 pub fn import_photos(
     device: &Device,
     paths: &[PathBuf],
@@ -762,6 +793,19 @@ pub fn import_photos(
         ));
     }
     let mut afc = afc_of(device)?;
+    let given = files.len();
+    let files = not_in_dcim(&mut afc, files)?;
+    if files.len() < given {
+        writeln!(
+            out,
+            "{} of {given} are in the Camera Roll already and are left out.",
+            given - files.len()
+        )
+        .map_err(fail)?;
+    }
+    if files.is_empty() {
+        return Ok(());
+    }
     let before = library_of(device, &mut afc)?.camera_roll.len();
     let prompt = if legacy {
         format!("Add {} files to the Camera Roll?", files.len())
