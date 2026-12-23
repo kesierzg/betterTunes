@@ -430,7 +430,9 @@ fn make_dirs(afc: &mut Afc, path: &str) -> Result<(), String> {
     for part in path.split('/').filter(|p| !p.is_empty()) {
         at = join(&at, part);
         match stat(afc, &at)? {
-            Some(i) if i.is_dir => {}
+            // A link (/var is one to /private/var) is gone through by the
+            // device; one to a file fails on the next step instead.
+            Some(i) if i.is_dir || i.is_link => {}
             Some(_) => return Err(format!("{at} is a file")),
             None => afc.make_dir(&at).map_err(|e| format!("{at}: {e}"))?,
         }
