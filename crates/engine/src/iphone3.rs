@@ -250,7 +250,10 @@ type Art<'a> = (
 
 /// The play counters in the device's Dynamic.itdb (3.x), by item pid: what
 /// was played since iTunes or betterTunes last read them.
-fn device_stats(itlp_dir: &Path) -> HashMap<u64, PhoneStats> {
+fn device_stats(itlp_dir: &Path) -> Result<HashMap<u64, PhoneStats>, String> {
+    if !itlp_dir.join("Dynamic.itdb").exists() {
+        return Ok(HashMap::new());
+    }
     let read = || -> rusqlite::Result<HashMap<u64, PhoneStats>> {
         let conn = rusqlite::Connection::open_with_flags(
             itlp_dir.join("Dynamic.itdb"),
@@ -260,7 +263,15 @@ fn device_stats(itlp_dir: &Path) -> HashMap<u64, PhoneStats> {
             "SELECT item_pid, play_count_recent, skip_count_recent, user_rating, date_played FROM item_stats",
         )?;
         let rows = q.query_map([], |r| {
-            let n = |i| r.get::<_, Option<i64>>(i).map(|v| v.unwrap_or(0));
+            // iOS 4 writes the dates with fractions, iPhone OS 3 without.
+            let n = |i| {
+                use rusqlite::types::ValueRef;
+                r.get_ref(i).map(|v| match v {
+                    ValueRef::Integer(v) => v,
+                    ValueRef::Real(v) => v as i64,
+                    _ => 0,
+                })
+            };
             Ok((
                 r.get::<_, i64>(0)? as u64,
                 PhoneStats {
@@ -273,7 +284,8 @@ fn device_stats(itlp_dir: &Path) -> HashMap<u64, PhoneStats> {
         })?;
         rows.collect()
     };
-    read().unwrap_or_default()
+    // An error, not nothing: a sync resets the counters once they're read.
+    read().map_err(|e| format!("reading the device's play counts: {e}"))
 }
 
 /// Each chosen song's track on the device: the one with its persistent ID,
@@ -356,7 +368,7 @@ pub fn play_stats(afc: &mut Afc, lib: &Library) -> Result<HashMap<u64, PhoneStat
             afc.read_file(&dynamic).map_err(fail)?,
         )
         .map_err(|e| e.to_string())?;
-        let stats = device_stats(&work);
+        let stats = device_stats(&work)?;
         // What each device track is, to recognise other libraries' copies.
         let old = match afc.file_info(CDB).map_err(fail)? {
             Some(_) => itunesdb::cdb_decompress(&afc.read_file(CDB).map_err(fail)?)
@@ -494,7 +506,7 @@ fn sync_with(
     // library's song.
     let mut pending = Pending::load(&profile.id).map_err(|e| e.to_string())?;
     if let Some(dir) = itlp_dir {
-        let mut stats = device_stats(dir);
+        let mut stats = device_stats(dir)?;
         for (&library, t) in &on_device {
             if library != t.dbid {
                 if let Some(s) = stats.remove(&t.dbid) {
@@ -923,5 +935,27 @@ mod tests {
             afc_path(":iTunes_Control:Music:F01:A.m4a"),
             "/iTunes_Control/Music/F01/A.m4a"
         );
+    }
+
+    /// iOS 4.2.1 keeps when a song was played with a fraction.
+    #[test]
+    fn plays_with_fractional_dates_count() {
+        let dir = std::env::temp_dir().join(format!("bt-stats-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(device_stats(&dir).unwrap().is_empty());
+        let conn = rusqlite::Connection::open(dir.join("Dynamic.itdb")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE item_stats (item_pid INTEGER, play_count_recent INTEGER,
+                 skip_count_recent INTEGER, user_rating INTEGER, date_played REAL);
+             INSERT INTO item_stats VALUES (1, 1, 0, 0, 819734522.31537902);
+             INSERT INTO item_stats VALUES (2, 0, 2, NULL, 0);",
+        )
+        .unwrap();
+        drop(conn);
+        let stats = device_stats(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(stats[&1].plays_recent, 1);
+        assert!(stats[&1].last_played.is_some());
+        assert_eq!(stats[&2].skips_recent, 2);
     }
 }
