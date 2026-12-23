@@ -445,7 +445,14 @@ pub fn load(device: &Device, dir: &Path, only: &[String], yes: bool, out: &mut i
         let old = crate::ssh::quote(&format!("{f}.bt-old"));
         script.push_str(&format!("rm -rf {old}; [ -e {q} ] && mv {q} {old}\n"));
     }
-    script.push_str("cd / && tar xf - || exit 1\n");
+    // If unpacking fails, what the device had goes back where it was.
+    let mut undo = String::new();
+    for f in &replaced {
+        let q = crate::ssh::quote(f);
+        let old = crate::ssh::quote(&format!("{f}.bt-old"));
+        undo.push_str(&format!("[ -e {old} ] && {{ rm -rf {q}; mv {old} {q}; }}; "));
+    }
+    script.push_str(&format!("cd / && tar xf - || {{ {undo}exit 1; }}\n"));
     for f in &replaced {
         // The owner the folder had (CallHistory is _wireless's), else mobile.
         let q = crate::ssh::quote(f);
