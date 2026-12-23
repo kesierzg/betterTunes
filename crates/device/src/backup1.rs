@@ -192,7 +192,21 @@ pub fn backup(device: &Device, dir: &Path, mut progress: impl FnMut(&Progress)) 
                     .and_then(Value::as_dictionary)
                     .cloned()
                     .unwrap_or_default();
+                // A file's description comes beside it (iPhone OS 2 and
+                // 3), named by the bare hash: it's kept as `.mdinfo`, the
+                // data as `.mddata`, the layout iTunes 8 kept and a restore
+                // needs. The manifest's own updates have none.
+                let mut info = info;
+                let described = info.get("BackupFileInfo").cloned();
+                if let (Some(_), Some(dest)) = (&described, info.get("DLFileDest").and_then(Value::as_string)) {
+                    let dest = format!("{dest}.mddata");
+                    info.insert("DLFileDest".into(), dest.into());
+                }
                 if save_piece(&partial, &info, data)? {
+                    if let (Some(described), Some(dest)) = (described, info.get("DLFileDest").and_then(Value::as_string)) {
+                        let name = safe_name(&dest.replace(".mddata", ".mdinfo"))?;
+                        plist::to_file_xml(partial.join(name), &described)?;
+                    }
                     done.files += 1;
                     session.send(message("kBackupMessageBackupFileReceived"))?;
                 }
@@ -339,6 +353,84 @@ pub fn open(dir: &Path) -> Result<Backup> {
     Ok(Backup { manifest, files })
 }
 
+/// A file to add to a backup (see [`add_files`]).
+pub struct Extra<'a> {
+    /// Where it goes: `RootDomain` is /var/root, `HomeDomain` /var/mobile,
+    /// `LibraryDomain` /Library.
+    pub domain: &'a str,
+    /// Below the domain's folder.
+    pub path: &'a str,
+    pub data: &'a [u8],
+    pub mode: u32,
+    /// Owner and group (0 root, 501 mobile).
+    pub owner: u32,
+}
+
+/// Adds files to a backup made by [`backup`] from iPhone OS 2 or 3, which
+/// a [`restore`] then puts where they say. The device takes a file only
+/// when its manifest lists it, and checks the manifest by its
+/// `AuthSignature`, which is the SHA-1 of the manifest's `Data`. Each file
+/// is named by the SHA-1 of `Domain-Path`, and listed with a `DataHash`:
+/// the SHA-1 of its bytes then `Path;Greylist;Domain;(null);Version`.
+pub fn add_files(dir: &Path, extras: &[Extra]) -> Result<()> {
+    let sha1 = openssl::sha::sha1;
+    let backup = open(dir)?;
+    let mut manifest = backup.manifest;
+    let mut inner: Dictionary =
+        plist::from_bytes(manifest.get("Data").and_then(Value::as_data).unwrap_or(&[]))?;
+    // The version the device writes in its own descriptions.
+    let version = backup
+        .files
+        .iter()
+        .find_map(|(hash, _)| {
+            let info: Dictionary = plist::from_file(dir.join(format!("{hash}.mdinfo"))).ok()?;
+            info.get("Version").and_then(Value::as_string).map(str::to_owned)
+        })
+        .ok_or_else(|| Error::protocol("not a backup from iPhone OS 2 or 3 (no .mdinfo files)"))?;
+    let files = inner
+        .get_mut("Files")
+        .and_then(Value::as_dictionary_mut)
+        .ok_or_else(|| Error::protocol("the manifest lists no files"))?;
+    for e in extras {
+        let hash: String = sha1(format!("{}-{}", e.domain, e.path).as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut meta = Dictionary::new();
+        meta.insert("Path".into(), e.path.into());
+        meta.insert("Version".into(), version.clone().into());
+        meta.insert("Greylist".into(), false.into());
+        meta.insert("Domain".into(), e.domain.into());
+        let mut packed = Vec::new();
+        plist::to_writer_binary(&mut packed, &Value::Dictionary(meta))?;
+        let mut info = Dictionary::new();
+        info.insert("Metadata".into(), Value::Data(packed));
+        info.insert("Version".into(), version.clone().into());
+        info.insert("AuthVersion".into(), "1.0".into());
+        info.insert("IsEncrypted".into(), false.into());
+        fs::write(dir.join(format!("{hash}.mddata")), e.data)?;
+        plist::to_file_xml(dir.join(format!("{hash}.mdinfo")), &Value::Dictionary(info))?;
+
+        let mut hashed = e.data.to_vec();
+        hashed.extend_from_slice(format!("{};false;{};(null);{version}", e.path, e.domain).as_bytes());
+        let mut entry = Dictionary::new();
+        entry.insert("ModificationTime".into(), Value::Date(std::time::SystemTime::now().into()));
+        entry.insert("FileLength".into(), Value::Integer((e.data.len() as u64).into()));
+        entry.insert("Domain".into(), e.domain.into());
+        entry.insert("DataHash".into(), Value::Data(sha1(&hashed).to_vec()));
+        entry.insert("Group ID".into(), Value::Integer(e.owner.into()));
+        entry.insert("User ID".into(), Value::Integer(e.owner.into()));
+        entry.insert("Mode".into(), Value::Integer(e.mode.into()));
+        files.insert(hash, Value::Dictionary(entry));
+    }
+    let mut data = Vec::new();
+    plist::to_writer_binary(&mut data, &Value::Dictionary(inner))?;
+    manifest.insert("AuthSignature".into(), Value::Data(sha1(&data).to_vec()));
+    manifest.insert("Data".into(), Value::Data(data));
+    plist::to_file_xml(dir.join("Manifest.plist"), &Value::Dictionary(manifest))?;
+    Ok(())
+}
+
 /// The device path a backed-up file came from, for messages.
 pub fn file_path(dir: &Path, hash: &str) -> Option<String> {
     let read = |p: &Path| plist::from_file::<_, Value>(p).ok();
@@ -441,6 +533,52 @@ pub fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An added file is named, described and listed as the device does
+    /// (checked against a backup of an iPhone 3G on 3.1.3), and the
+    /// manifest is signed again.
+    #[test]
+    fn added_files_are_listed_and_signed() {
+        let dir = std::env::temp_dir().join(format!("bt-backup1-add-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // A backup holding one file the device described.
+        let mut meta = Dictionary::new();
+        meta.insert("Path".into(), "Library/Preferences/x.plist".into());
+        meta.insert("Version".into(), "3.0".into());
+        meta.insert("Greylist".into(), false.into());
+        meta.insert("Domain".into(), "HomeDomain".into());
+        let mut packed = Vec::new();
+        plist::to_writer_binary(&mut packed, &Value::Dictionary(meta)).unwrap();
+        let mut info = Dictionary::new();
+        info.insert("Metadata".into(), Value::Data(packed));
+        info.insert("Version".into(), "3.0".into());
+        plist::to_file_xml(dir.join("aa.mdinfo"), &Value::Dictionary(info)).unwrap();
+        fs::write(dir.join("aa.mddata"), b"x").unwrap();
+        let mut files = Dictionary::new();
+        files.insert("aa".into(), Value::Dictionary(Dictionary::new()));
+        let mut inner = Dictionary::new();
+        inner.insert("Files".into(), Value::Dictionary(files));
+        let mut data = Vec::new();
+        plist::to_writer_binary(&mut data, &Value::Dictionary(inner)).unwrap();
+        let mut manifest = Dictionary::new();
+        manifest.insert("AuthSignature".into(), Value::Data(openssl::sha::sha1(&data).to_vec()));
+        manifest.insert("Data".into(), Value::Data(data));
+        plist::to_file_xml(dir.join("Manifest.plist"), &Value::Dictionary(manifest)).unwrap();
+
+        let extra = Extra { domain: "RootDomain", path: "Media/a.deb", data: b"deb", mode: 0o644, owner: 0 };
+        add_files(&dir, &[extra]).unwrap();
+        let backup = open(&dir).unwrap();
+        let data = backup.manifest.get("Data").and_then(Value::as_data).unwrap();
+        let sig = backup.manifest.get("AuthSignature").and_then(Value::as_data).unwrap();
+        assert_eq!(sig, openssl::sha::sha1(data));
+        let hash = "d429e8e5ddd3d2184c09fa3fdad714ab62218749";
+        assert_eq!(hash, openssl::sha::sha1(b"RootDomain-Media/a.deb").iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let (_, entry) = backup.files.iter().find(|(h, _)| h == hash).unwrap();
+        let expect = openssl::sha::sha1(b"debMedia/a.deb;false;RootDomain;(null);3.0");
+        assert_eq!(entry.get("DataHash").and_then(Value::as_data).unwrap(), expect);
+        assert_eq!(file_path(&dir, hash).as_deref(), Some("Media/a.deb"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn device_names_stay_in_the_folder() {
