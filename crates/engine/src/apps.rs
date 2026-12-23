@@ -444,7 +444,10 @@ fn layout(device: &Device, command: LayoutCommand, out: &mut impl Write) -> Resu
     let current = read_layout(device)?;
     let have: HashSet<String> = springboard::apps_in(&current).into_iter().collect();
     let wanted = springboard::apps_in(&pages);
-    let arranged = only_apps(&pages, &have);
+    // Worked on as iOS 4 and later lay pages out (a list of items each),
+    // then put the device's way: rows of four on iPhone OS 3.
+    let arranged = only_apps(&flat_pages(&pages), &have);
+    let arranged = if is_grid(&current) { grid_pages(&arranged) } else { arranged };
     let kept = springboard::apps_in(&arranged).len();
     let missing = wanted.len() - kept;
     let extra = have.len().saturating_sub(kept);
@@ -611,6 +614,82 @@ fn layout_over_ssh(device: &Device, pages: &[Value]) -> Result<(), String> {
 
 /// The layout with only the apps in `have`; folders and pages left empty
 /// are dropped (the dock stays, even empty).
+/// Whether a layout has its pages in rows, as iPhone OS 3 does: each page
+/// a list of rows of four, empty places `false`, the dock one row.
+fn is_grid(pages: &[Value]) -> bool {
+    pages.iter().any(|p| p.as_array().and_then(|items| items.first()).is_some_and(|i| i.as_array().is_some()))
+}
+
+/// Pages as lists of items, from rows or not, without empty places.
+fn flat_pages(pages: &[Value]) -> Vec<Value> {
+    fn items(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Array(rows) => rows.iter().for_each(|r| items(r, out)),
+            Value::Dictionary(_) => out.push(v.clone()),
+            _ => {}
+        }
+    }
+    pages
+        .iter()
+        .map(|p| {
+            let mut out = Vec::new();
+            p.as_array().into_iter().flatten().for_each(|i| items(i, &mut out));
+            Value::Array(out)
+        })
+        .collect()
+}
+
+/// Flat pages in rows of four, as iPhone OS 3 has them: folders (which it
+/// doesn't have) opened out where they were, at most four in the dock (the
+/// rest go to the first page) and sixteen to a page (the rest onto new
+/// pages after it).
+fn grid_pages(pages: &[Value]) -> Vec<Value> {
+    /// The apps in these items, folders' apps where the folder was.
+    fn apps(items: &[Value]) -> Vec<Value> {
+        let mut out = Vec::new();
+        for i in items {
+            match i {
+                Value::Array(list) => out.extend(apps(list)),
+                Value::Dictionary(d) => match d.get("iconLists") {
+                    Some(Value::Array(lists)) => out.extend(apps(lists)),
+                    _ => out.push(i.clone()),
+                },
+                _ => {}
+            }
+        }
+        out
+    }
+    let rows = |items: &[Value], count: usize| -> Value {
+        let mut rows = Vec::new();
+        for r in 0..count {
+            let row: Vec<Value> = (0..4)
+                .map(|c| items.get(r * 4 + c).cloned().unwrap_or(Value::Boolean(false)))
+                .collect();
+            rows.push(Value::Array(row));
+        }
+        Value::Array(rows)
+    };
+    let mut lists: Vec<Vec<Value>> = pages.iter().map(|p| apps(p.as_array().map(Vec::as_slice).unwrap_or_default())).collect();
+    if lists.is_empty() {
+        lists.push(Vec::new());
+    }
+    let mut dock = lists.remove(0);
+    let spill = if dock.len() > 4 { dock.split_off(4) } else { Vec::new() };
+    if !spill.is_empty() {
+        if lists.is_empty() {
+            lists.push(Vec::new());
+        }
+        lists[0].splice(0..0, spill);
+    }
+    let mut out = vec![rows(&dock, 1)];
+    for page in lists {
+        for chunk in page.chunks(16) {
+            out.push(rows(chunk, 4));
+        }
+    }
+    out
+}
+
 fn only_apps(pages: &[Value], have: &HashSet<String>) -> Vec<Value> {
     fn keep(items: &[Value], have: &HashSet<String>) -> Vec<Value> {
         items
@@ -1076,6 +1155,44 @@ mod tests {
         let kept = only_apps(&pages, &have);
         assert_eq!(kept.len(), 3, "dock, page with a, page with the folder");
         assert_eq!(springboard::apps_in(&kept), ["a", "b"]);
+    }
+
+    /// iPhone OS 3's pages are rows of four with `false` for empty places
+    /// (as an iPhone 3G on 3.1.3 sent them); its own layout loads back as
+    /// it was, and flat ones with folders go into rows.
+    #[test]
+    fn layouts_in_rows() {
+        use plist::Dictionary;
+        let app = |id: &str| {
+            let mut d = Dictionary::new();
+            d.insert("bundleIdentifier".into(), id.into());
+            Value::Dictionary(d)
+        };
+        let row = |ids: &[&str]| {
+            Value::Array((0..4).map(|i| ids.get(i).map_or(Value::Boolean(false), |id| app(id))).collect())
+        };
+        let grid = vec![
+            Value::Array(vec![row(&["p", "m"])]),
+            Value::Array(vec![row(&["a", "b", "c", "d"]), row(&["e"]), row(&[]), row(&[])]),
+        ];
+        assert!(is_grid(&grid));
+        let have: HashSet<String> = springboard::apps_in(&grid).into_iter().collect();
+        let back = grid_pages(&only_apps(&flat_pages(&grid), &have));
+        assert_eq!(back, grid, "its own layout comes back unchanged");
+
+        let mut folder = Dictionary::new();
+        folder.insert("listType".into(), "folder".into());
+        folder.insert("iconLists".into(), Value::Array(vec![Value::Array(vec![app("c"), app("d")])]));
+        let flat = vec![
+            Value::Array(vec![app("p"), app("m"), app("x1"), app("x2"), app("x3")]),
+            Value::Array(vec![app("a"), Value::Dictionary(folder)]),
+        ];
+        assert!(!is_grid(&flat));
+        let g = grid_pages(&flat);
+        assert_eq!(g.len(), 2);
+        assert_eq!(springboard::apps_in(&g), ["p", "m", "x1", "x2", "x3", "a", "c", "d"]);
+        assert_eq!(g[0].as_array().unwrap().len(), 1, "the dock is one row");
+        assert_eq!(g[1].as_array().unwrap().len(), 4, "a page is four rows");
     }
 
     fn app(id: &str, name: &str) -> App {
