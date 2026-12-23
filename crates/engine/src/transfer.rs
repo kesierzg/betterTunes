@@ -262,7 +262,7 @@ fn restore(
             "calendars" => crate::pim::add_events(device, &[dir.join("calendars.ics")], None, true, out),
             "bookmarks" => crate::pim::add_bookmarks(device, &[dir.join("bookmarks.html")], None, true, out),
             "messages" | "calls" | "notes" => {
-                crate::settings::load(device, &dir.join(part), &[part.clone()], true, out)
+                crate::settings::load(device, &dir.join(part), std::slice::from_ref(part), true, out)
             }
             "passwords" => crate::keychain::load(device, dir, out),
             "settings" => crate::settings::load(device, &dir.join("settings"), &[], true, out),

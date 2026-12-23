@@ -227,7 +227,7 @@ pub fn back_up(
             }
             "settings" => crate::settings::save_to(device, &base.join("settings"), &[], out),
             "messages" | "calls" | "notes" => {
-                crate::settings::save_to(device, &base.join(part), &[part.clone()], out)
+                crate::settings::save_to(device, &base.join(part), std::slice::from_ref(part), out)
             }
             "passwords" => crate::keychain::save(device, base, out),
             "layout" if crate::apps::ios_major(device) == 1 => {

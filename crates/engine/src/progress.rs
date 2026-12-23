@@ -38,6 +38,12 @@ impl Bar {
     }
 }
 
+impl Default for Bar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for Bar {
     fn drop(&mut self) {
         self.end_line();
