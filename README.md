@@ -23,22 +23,71 @@ device (play counts, ratings, playlist edits) goes back with `bt pull`.
 | | Works | Tested on |
 |---|---|---|
 | **iPod touch 1G** (iPhone OS 1.x) | Full sync: songs, videos, playlists, cover art, clock; play counts and On-The-Go playlists back to iTunes. Also synced photo albums, contacts, calendars, Safari bookmarks, and full backup and restore | iPhone OS 1.1.2, photos and albums included |
-| **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; unticked songs and playlists removed; play counts back with `bt pull`. The device must have been synced by iTunes or Finder once; betterTunes remembers what it needs from that, even if the device is wiped | iPhone OS 3.1.3: songs play with their covers |
+| **iPhones, iPod touches** (iPhone OS 2.x–4.x) | Songs, videos, playlists and covers; unticked songs and playlists removed; play counts back with `bt pull`. The device must have been synced by iTunes or Finder once; betterTunes remembers what it needs from that, even if the device is wiped | iPhone OS 3.1.3, iOS 4.2.1: songs and videos play, with covers and subtitles |
 | **iPhones, iPads** (iOS 5+) | Songs, playlists, covers, movies, TV shows, music videos; unticked songs and playlists removed; play counts, ratings and playlist edits back | iOS 6.1.3, 7.1.2, 8.4.1, 10.3.3 |
 | **Classic iPods** (3G–5G, mini, early nano) | Sync onto the disk, keeping what's there; covers and videos on the iPod video; hi-res lossless made 16-bit | iPod 3G (firmware 2.3) over USB, with a database iTunes 12.8 wrote |
-| **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
+| **Photos** | Camera Roll off the device, automatically when it's connected if you like; photos into the Camera Roll; synced albums into the Camera Roll | iPhone OS 3.1.3, iOS 4.2.1, 6.1.3, 8.4.1 |
 | **Voice memos** | Copy off, add, delete | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
 | **Apps** | List, install, remove; back up as .ipa and app data; put data back | iPhone OS 3.1.3, iOS 6.1.3, 8.4.1 |
-| **Backups** | Whole device in iTunes' format (every iPhone OS version), and restore; or only some parts: apps, photos, memos, music the library lacks, jailbreak sources, packages and tweak preferences | Full backup and restore on iPhone OS 1.1.2; the rest not yet run on a device |
-| **Wi-Fi** | Everything above, for devices on the same network | iOS 6.1.3 |
-| **Device info** | What iMazing shows: model, hardware IDs (ECID, die ID, board serials), phone and SIM, security and MDM, accessibility, storage by kind, battery wear; with afc2, the jailbreak's tool, packages and sources. `--raw` prints everything the device answers | Not yet run on a device |
+| **Backups** | Whole device in iTunes' format (every iPhone OS version), and restore; or only some parts: apps, photos, memos, music the library lacks, jailbreak sources, packages and tweak preferences | Full backup and restore on iPhone OS 1.1.2 and iOS 4.2.1, full backup on iOS 9.3.6; parts on iOS 4.2.1 and 6.1.3 |
+| **Wi-Fi** | Everything above, for devices on the same network (iOS 5 and later) | iOS 6.1.3, 8.4.1 |
+| **Device info** | What iMazing shows: model, hardware IDs (ECID, die ID, board serials), phone and SIM, security and MDM, accessibility, storage by kind, battery wear; with afc2, the jailbreak's tool, packages and sources. `--raw` prints everything the device answers | iOS 4.2.1, 8.4.1 |
 
 Not done yet:
-- Backups and restores haven't been run on a device yet.
 - iPod classic and later nanos (signed databases).
-- Built but not yet run on a device: podcasts and audiobooks as their own
-  kinds, library voice memos into Voice Memos, ringtones, books (ePub/PDF),
-  contacts and calendars, faster copying.
+- Synced photo albums on iPhone OS 2 and later: photos go into the Camera
+  Roll there.
+
+### Tested devices
+
+What has been tried on real devices, and what's left to try.
+
+| Device | Version | Jailbroken |
+|---|---|---|
+| iPod (3rd generation) | 2.3 | |
+| iPod touch (1st generation) | 1.1.2 | no |
+| iPhone 3G | 3.1.3, then 4.2.1 | no |
+| iPhone 4S | 6.1.3 | yes |
+| iPhone 4S | 7.1.2 | |
+| iPhone 5 | 8.4.1 | yes |
+| iPod touch (5th generation) | 8.4.1 | yes |
+| iPad mini (1st generation) | 9.3.6 | yes |
+| iPad Air | 10.3.3 | |
+
+✅ works; 🟡 written to the device and read back, not yet looked at on its
+screen; – not possible there; empty: not tested, or no record of it.
+
+| | 1.1.2 | 3.1.3 | 4.2.1 | 6.1.3 | 8.4.1 | 9.3.6 | 10.3.3 |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| Songs and playlists | ✅ | ✅ | ✅ | ✅ | ✅ | | ✅ |
+| Removing unticked songs | ✅ | ✅ | ✅ | | ✅ | | ✅ |
+| Videos | ✅ | | ✅ | | ✅ | | ✅ |
+| Podcasts, audiobooks | | | 🟡 | | | | |
+| Ringtones | – | | ✅ | | | | |
+| Play counts back | ✅ | ✅ | | ✅ | | | |
+| Photos off and on | ✅ | ✅ | 🟡 | ✅ | ✅ | | |
+| New photos copied by `bt watch` | – | | ✅ | | | | |
+| Voice memos | – | ✅ | | ✅ | ✅ | | |
+| Books | – | | 🟡 | | | | |
+| Contacts, calendars, bookmarks | ✅ | | ✅ | | | | |
+| Home screen layout | – | | ✅ | | | | |
+| Files | | | ✅ | | | | |
+| Device info, rename, clock | | | ✅ | | ✅ | | |
+| Full backup | ✅ | | ✅ | | | ✅ | |
+| Full restore | ✅ | | ✅ | | | | |
+| Backing up and restoring parts | | | ✅ | | | | |
+| Wi-Fi | – | – | – | ✅ | ✅ | | |
+| Apps: install, back up, data | – | ✅ | | | ✅ | | |
+| Apps saved decrypted (jailbreak) | – | | | ✅ | | ✅ | |
+| iOS settings, messages, calls, notes, passwords (jailbreak) | | | | | | | |
+
+- iPod (3rd generation): songs and playlists synced onto a disk with a
+  database iTunes 12.8 wrote.
+- iPhone 4S on 7.1.2: songs and playlists.
+- iPod touch (5th generation): a device iTunes syncs automatically is
+  refused, as it would replace its whole library.
+- If Finder or iTunes also syncs a device automatically, it replaces what
+  betterTunes put there with its own library. Turn that off for the device.
 
 ## Install
 
@@ -622,8 +671,8 @@ USB is used when a device is on both.
 
 Next:
 
-1. iPhone OS 2.x–4.x: playback and covers checked on a device
-2. First runs on iOS 8 and 9 and on a real classic iPod
+1. The gaps in [the tested devices](#tested-devices), and iPhone OS 2.x
+2. First sync on iOS 9
 3. iPod classic and later nanos (signed databases)
 4. Linux and older macOS, tested
 5. What's on a device compared with the library
