@@ -46,7 +46,8 @@ What has been tried on real devices, and what's left to try.
 |---|---|---|
 | iPod (3rd generation) | 2.3 | |
 | iPod touch (1st generation) | 1.1.2 | no |
-| iPhone 3G | 3.1.3, then 4.2.1 | no |
+| iPhone 3G | 3.1.3, 4.2.1 | both |
+| iPod touch (4th generation) | 4.2.1 | yes |
 | iPhone 4S | 6.1.3 | yes |
 | iPhone 4S | 7.1.2 | |
 | iPhone 5 | 8.4.1 | yes |
@@ -70,8 +71,8 @@ screen; – not possible there; empty: not tested, or no record of it.
 | New photos copied by `bt watch` | – | ✅ | ✅ | | | | |
 | Voice memos | – | ✅ | 🟡 | ✅ | ✅ | | |
 | Books | – | | 🟡 | | | | |
-| Contacts, calendars, bookmarks | ✅ | ✅ | 🟡 | | | | |
-| Home screen layout | – | ✅ | 🟡 | | | | |
+| Contacts, calendars, bookmarks | ✅ | ✅ | ✅ | | | | |
+| Home screen layout | – | ✅ | ✅ | | | | |
 | Files | | ✅ | ✅ | | | | |
 | Device info, rename, clock | | ✅ | ✅ | | ✅ | | |
 | Full backup | ✅ | ✅ | ✅ | | | ✅ | |
@@ -80,7 +81,7 @@ screen; – not possible there; empty: not tested, or no record of it.
 | Wi-Fi | – | – | – | ✅ | ✅ | | |
 | Apps: install, back up, data | – | ✅ | | | ✅ | | |
 | Apps saved decrypted (jailbreak) | – | | | ✅ | | ✅ | |
-| iOS settings, messages, calls, notes, passwords (jailbreak) | | | | | | | |
+| iOS settings, messages, calls, notes, passwords (jailbreak) | | | 🟡 | | | | |
 
 - iPod (3rd generation): songs and playlists synced onto a disk with a
   database iTunes 12.8 wrote.
