@@ -693,7 +693,11 @@ fn rebuild(device: &Device, expect: usize, out: &mut impl Write) -> Result<Libra
         let mut afc = afc_of(device)?;
         for p in LEGACY_INDEX {
             if afc.file_info(p).map_err(fail)?.is_some() {
-                afc.remove_all(&aside(p)).map_err(fail)?;
+                // One left by an earlier try goes first (AFC fails on a
+                // path that isn't there).
+                if afc.file_info(&aside(p)).map_err(fail)?.is_some() {
+                    afc.remove_all(&aside(p)).map_err(fail)?;
+                }
                 afc.rename(p, &aside(p)).map_err(fail)?;
             }
         }
