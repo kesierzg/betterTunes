@@ -45,6 +45,13 @@ enum DeviceCommand {
     /// Set the device's clock and time zone from this computer's (syncing
     /// does this too).
     SetClock,
+    /// Restart the device (Cydia installs what's waiting in its AutoInstall
+    /// folder as it starts). A tethered jailbreak doesn't come back on its
+    /// own, so this asks first.
+    Restart {
+        #[arg(long)]
+        yes: bool,
+    },
     /// Copy the device's music, database and artwork (`iTunes_Control`) to
     /// this computer.
     Backup,
@@ -205,6 +212,19 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             }
         };
     }
+    if let DeviceCommand::Restart { yes } = &args.command {
+        let asked = crate::apps::confirm(
+            "Restart the device? With a tethered jailbreak it won't start again by itself",
+            *yes,
+        );
+        return Ok(report(asked.and_then(|go| {
+            if go {
+                device.restart().map_err(|e| e.to_string())?;
+                let _ = writeln!(out, "Restarting.");
+            }
+            Ok(())
+        })));
+    }
     if let DeviceCommand::FullBackup { into, full } = &args.command {
         return Ok(report(crate::fullbackup::run_backup(
             &device,
@@ -296,6 +316,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
         | DeviceCommand::FullBackup { .. }
         | DeviceCommand::FullRestore { .. }
         | DeviceCommand::SetClock
+        | DeviceCommand::Restart { .. }
         | DeviceCommand::Info { .. }
         | DeviceCommand::Wifi { .. } => {
             unreachable!()
