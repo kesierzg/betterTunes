@@ -63,7 +63,7 @@ impl BackupArgs {
     }
 }
 
-pub const PARTS: [(&str, &str); 16] = [
+pub const PARTS: [(&str, &str); 17] = [
     (
         "full",
         "Full backup (iTunes format: settings, app data, messages...)",
@@ -92,6 +92,10 @@ pub const PARTS: [(&str, &str); 16] = [
     ("contacts", "Contacts"),
     ("calendars", "Calendars"),
     ("bookmarks", "Safari bookmarks"),
+    (
+        "dumps",
+        "Apps as IPAs: original and decrypted (SSH, ipainstaller + Clutch)",
+    ),
 ];
 
 pub fn run(
@@ -158,7 +162,7 @@ pub fn back_up(
     // Which apps: as named, else asked at a terminal, else all (empty).
     let mut apps = args.apps.clone();
     let mut no_apps = false;
-    if parts.iter().any(|p| p == "apps" || p == "app-data") && apps.is_empty() && !args.yes && crate::host::get().interactive() {
+    if parts.iter().any(|p| p == "apps" || p == "app-data" || p == "dumps") && apps.is_empty() && !args.yes && crate::host::get().interactive() {
         apps = pick_apps(device)?;
         no_apps = apps.is_empty();
     }
@@ -170,7 +174,7 @@ pub fn back_up(
                 let into = args.into.as_ref().map(|d| d.join("full"));
                 crate::fullbackup::run_backup(device, into, args.fresh, out)
             }
-            "apps" | "app-data" if no_apps => {
+            "apps" | "app-data" | "dumps" if no_apps => {
                 let _ = writeln!(out, "No apps chosen.");
                 Ok(())
             }
@@ -180,6 +184,14 @@ pub fn back_up(
                 &apps,
                 part == "apps",
                 true,
+                out,
+            ),
+            "dumps" => crate::dump::dump(
+                device,
+                &base.join("dumps"),
+                &apps,
+                &[crate::dump::Kind::Original, crate::dump::Kind::Decrypted],
+                &crate::dump::Options::default(),
                 out,
             ),
             "photos" => crate::media::export_photos(device, &base.join("photos"), None, out),
@@ -267,10 +279,11 @@ fn label(part: &str) -> &str {
 
 /// The parts named (checked, in a fixed order), or asked for.
 fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
-    const ORDER: [&str; 19] = [
+    const ORDER: [&str; 20] = [
         "full",
         "apps",
         "app-data",
+        "dumps",
         "photos",
         "memos",
         "music",
@@ -306,6 +319,7 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
                     "sms" | "imessage" | "imessages" => "messages".to_owned(),
                     "call-history" | "phone" => "calls".to_owned(),
                     "keychain" | "wifi-passwords" => "passwords".to_owned(),
+                    "dump" | "ipas" | "clutch" => "dumps".to_owned(),
                     other => other.to_owned(),
                 };
                 if !ORDER.contains(&p.as_str()) {
@@ -335,7 +349,7 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
     let labels: Vec<String> = PARTS.iter().map(|(_, l)| l.to_string()).collect();
     let defaults = [
         false, true, true, true, true, false, false, false, true, true, true, true, true, true,
-        true, false,
+        true, false, false,
     ];
     let picked = crate::host::get()
         .choose_many("What to back up (space toggles, enter confirms)", &labels, &defaults)

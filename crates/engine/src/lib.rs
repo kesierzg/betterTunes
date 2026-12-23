@@ -6,6 +6,7 @@
 //! nothing and prints to standard error and output.
 
 pub mod apps;
+pub mod archived;
 pub mod backupall;
 pub mod books;
 pub mod classic;
@@ -13,6 +14,7 @@ pub mod decrypt;
 pub mod device;
 pub mod deviceinfo;
 pub mod devicemusic;
+pub mod dump;
 pub mod files;
 pub mod fullbackup;
 pub mod host;

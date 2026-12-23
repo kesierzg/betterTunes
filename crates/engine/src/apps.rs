@@ -76,6 +76,44 @@ enum AppsCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Save installed App Store apps as IPAs with the tools that run on a
+    /// jailbroken device (SSH): ipainstaller packs each as installed (the
+    /// original, encrypted, with its purchase details) into DIR/original
+    /// (big apps are packed here instead), and it's decrypted into
+    /// DIR/decrypted by bt's own helper on iOS 8 to 10, else by Clutch. IPAs already in DIR are
+    /// skipped; each one saved is listed in DIR/manifest.tsv.
+    Dump {
+        dir: PathBuf,
+        /// Apps by bundle ID or name; without any, every app.
+        apps: Vec<String>,
+        /// Only some: original, decrypted, or clutch (decrypted, with
+        /// Clutch whatever the iOS version).
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// The folder with the tools, laid out like Legacy-iOS-Kit's
+        /// resources/appdump (default: $BT_APPDUMP_DIR, betterTunes' data
+        /// folder's appdump, or ~/Legacy-iOS-Kit/resources/appdump).
+        #[arg(long)]
+        tools: Option<PathBuf>,
+        /// Dump apps again even when their IPA is already in DIR.
+        #[arg(long)]
+        again: bool,
+        /// Save each app's data too, into DIR/data (a tar file each,
+        /// without caches).
+        #[arg(long)]
+        data: bool,
+        /// Remove each app and its data from the device once both its IPAs
+        /// are saved and checked.
+        #[arg(long)]
+        delete: bool,
+        /// Don't ask before removing.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Which IPAs (files, or folders of them) the iPhoneOS Obscura
+    /// collection on archive.org already has, and which hold your Apple ID
+    /// details. Nothing is uploaded.
+    Archived { ipas: Vec<PathBuf> },
     /// The home screen layout (pages, dock, folders): save it, arrange the
     /// device from a saved one, or copy another connected device's.
     Layout {
@@ -115,6 +153,9 @@ pub fn run(args: AppsArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     if let AppsCommand::Decrypt { ipas, out: dir } = &args.command {
         return Ok(finish(crate::decrypt::decrypt(args.device.as_deref(), ipas, dir.as_deref(), out)));
     }
+    if let AppsCommand::Archived { ipas } = &args.command {
+        return Ok(finish(crate::archived::check(ipas, out)));
+    }
     let Some(device) = crate::device::pick(args.device.as_deref()) else {
         return Ok(ExitCode::FAILURE);
     };
@@ -129,7 +170,12 @@ pub fn run(args: AppsArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             no_data,
         } => backup(&device, &dir, &apps, !data_only, !no_data, out),
         AppsCommand::RestoreData { app, dir, yes } => restore_data(&device, &app, &dir, yes, out),
-        AppsCommand::Decrypt { .. } => unreachable!(),
+        AppsCommand::Dump { dir, apps, only, tools, again, data, delete, yes } => crate::dump::kinds(&only)
+            .and_then(|kinds| {
+                let options = crate::dump::Options { tools: tools.as_deref(), again, data, delete, yes };
+                crate::dump::dump(&device, &dir, &apps, &kinds, &options, out)
+            }),
+        AppsCommand::Decrypt { .. } | AppsCommand::Archived { .. } => unreachable!(),
         AppsCommand::Layout { command } => layout(&device, command, out),
     };
     Ok(finish(result))
@@ -650,11 +696,17 @@ fn uninstall(
 
 /// A name safe for files: "Name 1.2 (com.example.app)".
 fn file_name(a: &App, with_version: bool) -> String {
+    file_name_of(&a.name, if with_version { &a.version } else { "" }, &a.id)
+}
+
+/// "Name 1.2 (bundle.id)", safe as a file name; without the version when
+/// it's empty.
+pub fn file_name_of(name: &str, version: &str, id: &str) -> String {
     let clean = |s: &str| s.replace(['/', ':', '\\'], "-");
-    if with_version && !a.version.is_empty() {
-        format!("{} {} ({})", clean(&a.name), clean(&a.version), a.id)
+    if version.is_empty() {
+        format!("{} ({})", clean(name), clean(id))
     } else {
-        format!("{} ({})", clean(&a.name), a.id)
+        format!("{} {} ({})", clean(name), clean(version), clean(id))
     }
 }
 

@@ -95,13 +95,13 @@ pub fn ready(ipa: &Path, source: Option<&str>, out: &mut impl Write) -> Result<P
 
 /// What an IPA's app is: its folder in the archive, bundle ID and
 /// executable.
-struct Bundle {
-    dir: String,
-    id: String,
-    executable: String,
+pub(crate) struct Bundle {
+    pub dir: String,
+    pub id: String,
+    pub executable: String,
 }
 
-fn bundle(zip: &mut zip::ZipArchive<std::fs::File>) -> Result<Bundle, String> {
+pub(crate) fn bundle(zip: &mut zip::ZipArchive<std::fs::File>) -> Result<Bundle, String> {
     let info = zip
         .file_names()
         .find(|n| {
@@ -249,7 +249,7 @@ fn on_device(
 
 /// Signs the decrypted executable with ldid, keeping the original's
 /// entitlements.
-fn sign(ldid: &Path, id: &str, original: &[u8], decrypted: Vec<u8>) -> Result<Vec<u8>, String> {
+pub(crate) fn sign(ldid: &Path, id: &str, original: &[u8], decrypted: Vec<u8>) -> Result<Vec<u8>, String> {
     let dir = std::env::temp_dir().join(format!("bt-sign-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(fail)?;
     let result = (|| {
@@ -302,7 +302,7 @@ fn fat_slices(data: &[u8]) -> Option<Vec<(u32, u32, u32, &[u8])>> {
 
 /// A fat executable with its encrypted slices left out, when some are
 /// plain: the plain one alone, or a fat file of them.
-fn plain_slices(data: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn plain_slices(data: &[u8]) -> Option<Vec<u8>> {
     let plain: Vec<_> = fat_slices(data)?
         .into_iter()
         .filter(|s| encrypted(s.3) == Some(false))
@@ -336,7 +336,7 @@ fn plain_slices(data: &[u8]) -> Option<Vec<u8>> {
 
 /// Whether a Mach-O (thin or fat, 32- or 64-bit) has a slice with FairPlay
 /// encryption on; `None` when it isn't a Mach-O.
-fn encrypted(data: &[u8]) -> Option<bool> {
+pub(crate) fn encrypted(data: &[u8]) -> Option<bool> {
     let be = |o: usize| data.get(o..o + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
     match be(0)? {
         0xcafebabe => {

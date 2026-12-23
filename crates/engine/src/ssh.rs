@@ -48,26 +48,45 @@ pub fn available(device: &Device) -> bool {
 /// opens a shell). The script's output goes to this terminal. Returns its
 /// exit status.
 pub fn run(device: &Device, script: &str, input: Option<Vec<u8>>) -> Result<i32, String> {
-    session(device, script, input, false).map(|(code, _)| code)
+    session::<()>(device, script, input, None).map(|(code, _)| code)
 }
 
 /// Runs `script` like [`run`], with nothing on its input, and returns what
 /// it printed (its errors still go to this terminal) with its exit status.
 pub fn output(device: &Device, script: &str) -> Result<(i32, Vec<u8>), String> {
-    session(device, script, Some(Vec::new()), true)
+    output_with(device, script, Vec::new())
 }
 
 /// Runs `script` like [`output`], with `input` on its standard input.
 pub fn output_with(device: &Device, script: &str, input: Vec<u8>) -> Result<(i32, Vec<u8>), String> {
-    session(device, script, Some(input), true)
+    stream(device, script, input, |out| {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        buf
+    })
 }
 
-fn session(
+/// Runs `script` like [`output_with`], handing what it prints to `read`
+/// as it comes (on another thread), for output too big to hold: whole
+/// apps. Returns the exit status and what `read` returned.
+pub fn stream<R: Send + 'static>(
+    device: &Device,
+    script: &str,
+    input: Vec<u8>,
+    read: impl FnOnce(&mut dyn Read) -> R + Send + 'static,
+) -> Result<(i32, R), String> {
+    let (code, got) = session(device, script, Some(input), Some(Box::new(read)))?;
+    got.map(|r| (code, r)).ok_or_else(|| "lost the device's output".into())
+}
+
+type Reader<R> = Box<dyn FnOnce(&mut dyn Read) -> R + Send>;
+
+fn session<R: Send + 'static>(
     device: &Device,
     script: &str,
     input: Option<Vec<u8>>,
-    capture: bool,
-) -> Result<(i32, Vec<u8>), String> {
+    reader: Option<Reader<R>>,
+) -> Result<(i32, Option<R>), String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("local port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -78,7 +97,10 @@ fn session(
         .args(["-o", "StrictHostKeyChecking=no"])
         .args(["-o", &format!("UserKnownHostsFile={null}")])
         .args(["-o", "LogLevel=ERROR"])
-        .args(["-o", "ConnectTimeout=30"]);
+        .args(["-o", "ConnectTimeout=30"])
+        // Jailbreak OpenSSH has only an RSA host key, which new clients
+        // no longer accept unless asked.
+        .args(["-o", "HostKeyAlgorithms=+ssh-rsa"]);
     if std::env::var_os(PASSWORD_VAR).is_some() {
         let me = std::env::current_exe().map_err(|e| e.to_string())?;
         // One try: the same password again won't do better.
@@ -100,17 +122,14 @@ fn session(
     if input.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    if capture {
+    if reader.is_some() {
         cmd.stdout(Stdio::piped());
     }
     let mut child = cmd.spawn().map_err(|e| format!("can't run ssh: {e}"))?;
-    let reader = child.stdout.take().map(|mut out| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
-            buf
-        })
-    });
+    let reader = match (child.stdout.take(), reader) {
+        (Some(mut out), Some(read)) => Some(std::thread::spawn(move || read(&mut out))),
+        _ => None,
+    };
     let mut stdin = child.stdin.take();
     let feeder = std::thread::spawn(move || {
         if let (Some(s), Some(input)) = (stdin.as_mut(), input) {
@@ -150,7 +169,7 @@ fn session(
         let _ = to_ssh.shutdown(Shutdown::Both);
     });
     let status = child.wait().map_err(|e| e.to_string())?;
-    let printed = reader.and_then(|r| r.join().ok()).unwrap_or_default();
+    let printed = reader.and_then(|r| r.join().ok());
     let _ = feeder.join();
     let _ = down.join();
     // The upload half ends when ssh's socket closes, which it has.

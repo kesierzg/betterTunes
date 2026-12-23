@@ -2,6 +2,10 @@
 
 THIS SOFTWARE IS ENTIRELY VIBECODED!!!
 
+I NEVER WRITTEN A SINGLE CODE OF RUST
+
+duh i cant even read it, looks scary
+
 ---
 
 betterTunes is an open-source stand-in for iTunes on macOS and Linux. It
@@ -151,6 +155,10 @@ bt apps uninstall NAME
 bt apps backup DIR [NAME ...] [--data-only | --no-data]
 bt apps restore-data NAME DIR
 bt apps layout save FILE | load FILE | copy --from UDID   # home screen pages, dock, folders
+bt apps decrypt A.ipa B.ipa [--out DIR]   # App Store apps, for a device with another Apple ID
+bt apps dump DIR [NAME ...] [--only original|decrypted|clutch] [--data] [--delete] [--again]
+                                   # IPAs made on the device: original + decrypted (SSH)
+bt apps archived DIR|A.ipa ...     # which ones the iPhoneOS Obscura collection lacks
 
 # Backups
 bt backup [PART ...]               # full, apps, app-data, photos, memos, music, jailbreak,
@@ -159,7 +167,6 @@ bt backup [PART ...]               # full, apps, app-data, photos, memos, music,
 bt restore DIR [PART ...]          # put a `bt backup` folder on a device, parts chosen
 bt transfer --from OLD --to NEW [PART ...]   # move to a new phone, apps decrypted on the way
                                    # (or sources, packages, prefs); asks when none given
-bt apps decrypt A.ipa B.ipa [--out DIR]   # App Store apps, for a device with another Apple ID
 bt device full-backup [--into DIR] [--full]
 bt device full-restore [--from DIR] [--source UDID]   # asks about a backup first
 bt jailbreak list [--all]
@@ -167,11 +174,11 @@ bt jailbreak backup DIR [--only sources,packages,prefs] [--packages ...] [--pref
 bt jailbreak restore DIR [--ssh]   # --ssh: install now with dpkg and respring (tethered)
 bt jailbreak setup DIR|FILE.deb    # afc2 and AppSync Unified over SSH
 bt jailbreak ssh [COMMAND]         # a root shell or command over USB
+bt jailbreak settings save DIR | load DIR [--only general,sounds,...]   # move settings to a new phone
 
 # Files
 bt files ls [-R] [PATH]            # --root: whole filesystem (afc2); --app ID: an app's files
 bt files get PATH ... [--to DIR]
-bt jailbreak settings save DIR | load DIR [--only general,sounds,...]   # move settings to a new phone
 bt files put FILE ... --to DIR
 bt files mkdir PATH | mv FROM TO | rm PATH ...
 
@@ -432,10 +439,6 @@ by default, the whole filesystem with `--root` (a jailbreak's afc2), or an
 app's files with `--app ID` (by bundle ID or name). Paths start at the top
 of the place opened and can't climb out of an app's folder.
 
-### Backups
-
-`bt backup` saves the parts you pick into one folder, by default under
-betterTunes' data folder in `backups/<udid>/<time>`:
 ### Moving to a new phone
 
 `bt transfer --from OLD --to NEW` does what restoring an iPhone from
@@ -469,6 +472,10 @@ the new one in an order where each has what it needs:
 `bt backup` (the old phone needn't be there then, but App Store apps that
 are encrypted all through won't open on a phone with another Apple ID).
 
+### Backups
+
+`bt backup` saves the parts you pick into one folder, by default under
+betterTunes' data folder in `backups/<udid>/<time>`:
 
 - **full** is what iTunes backs up: settings, app data, messages, call
   history, photos and so on, through the device's own backup service
@@ -540,14 +547,43 @@ app still opens, with SSH: a small helper copied there starts the app
 paused and reads its code back already decrypted. The new IPA is signed
 with `ldid` when it's installed here. Only 32-bit apps are handled.
 
-script sets values rather than adding to them, and betterTunes remembers what
-it already read, so running it twice is harmless.
+`bt apps dump DIR` archives the apps on a jailbroken device over SSH (through
+USB, no `iproxy` needed; put the root password in `BT_SSH_PASSWORD` so you
+aren't asked for each app). Each app is saved twice:
 
-- **iPhones.** A phone can't edit a playlist that iTunes put there, so it
+- `DIR/original`: as installed, still encrypted, packed by ipainstaller. Big
+  apps are copied file by file and packed on this computer, because packing
+  them can freeze a device with little memory. **It holds your Apple ID
+  details: don't share it.**
+- `DIR/decrypted`: opens with any Apple ID (with AppSync). On iOS 8 to 10 bt's
+  own helper decrypts the app, its frameworks and its extensions without
+  starting any of them; on other versions Clutch does it. Apple Watch parts may
+  stay encrypted.
+
+`--data` also saves each app's data, as a tar file in `DIR/data`. `--delete`
+removes each app from the device once both its IPAs are saved and read back
+without errors. Every IPA gets a line in `DIR/manifest.tsv` with the device, iOS
+version, tool and MD5. Run it again to fetch only new and updated apps, or to
+carry on after the device restarted. Name apps to do them first, in that order.
+`bt backup dumps` does the same into the backup folder.
+
+ipainstaller and Clutch don't come with betterTunes: they're taken from a folder
+laid out like Legacy-iOS-Kit's `resources/appdump` (`--tools`,
+`$BT_APPDUMP_DIR`, `appdump` in betterTunes' data folder, or
+`~/Legacy-iOS-Kit/resources/appdump`).
+
+`bt apps archived DIR` compares IPAs with the iPhoneOS Obscura collection's public
+file list on archive.org and says which it lacks, which are still encrypted and
+which hold account details. It uploads nothing.
+
 ### Bringing changes back
 
 `bt pull` writes an AppleScript for iTunes. It runs the script where iTunes is
 installed (after asking), or saves it for the Mac that has iTunes. The
+script sets values rather than adding to them, and betterTunes remembers what
+it already read, so running it twice is harmless.
+
+- **iPhones.** A phone can't edit a playlist that iTunes put there, so it
   makes a copy that iTunes imports as "Name 1". `bt pull` adds those songs to
   the original playlist and deletes the copy.
 - **All devices.** Play counts, skips, ratings and last-played dates come
