@@ -556,7 +556,10 @@ betterTunes' data folder in `backups/<udid>/<time>`:
   over (`--fresh` starts over). iTunes or Finder can restore it, and `bt
   device full-restore` puts it back, asking whether to back the device up
   first (`--apps-only`: just the App Store apps' data; the device keeps its
-  settings, such as Wi-Fi, unless `--settings` is given). A device with a backup password set makes encrypted backups.
+  settings, such as Wi-Fi, unless `--settings` is given). What the backup
+  doesn't have is removed from the areas it restores, as the device's own
+  newer database logs would otherwise be read over the backup's databases
+  (`--keep-others` keeps them anyway). A device with a backup password set makes encrypted backups.
   Before iPhone OS 4 the older mobilebackup service is used, in iTunes 7
   and 8's layout: the device sends everything each time (on 1.x a few
   hundred KB of settings, contacts, calendars, messages and keychain), with

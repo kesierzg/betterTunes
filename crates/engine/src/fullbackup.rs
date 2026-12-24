@@ -202,11 +202,8 @@ fn run_restore_old(
 ) -> Result<(), String> {
     // Checked before anything is sent: every file the manifest lists.
     let files = backup1::open(dir).map_err(|e| e.to_string())?.files.len();
-    if options.system_files || options.remove_not_restored || options.password.is_some() {
-        let _ = writeln!(
-            out,
-            "(--system, --remove-others and --password don't apply before iPhone OS 4.)"
-        );
+    if options.password.is_some() {
+        let _ = writeln!(out, "(--password doesn't apply before iPhone OS 4.)");
     }
     let mut afc = Afc::new(
         device

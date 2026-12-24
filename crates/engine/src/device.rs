@@ -90,8 +90,14 @@ enum DeviceCommand {
         /// Use the backup's settings instead of keeping the device's.
         #[arg(long)]
         settings: bool,
-        /// Remove what the backup doesn't have.
+        /// Keep what the device has that the backup doesn't. Its databases
+        /// (contacts, messages, ...) may then not take the backup's copy:
+        /// a newer write-ahead log of the device's own is read over it.
         #[arg(long)]
+        keep_others: bool,
+        /// The default now (unless --apps-only); kept so older commands
+        /// still work.
+        #[arg(long, hide = true, conflicts_with = "keep_others")]
         remove_others: bool,
         /// Don't restart the device afterwards.
         #[arg(long)]
@@ -247,7 +253,8 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
         apps_only,
         system: _,
         settings,
-        remove_others,
+        keep_others,
+        remove_others: _,
         no_reboot,
         password,
         yes,
@@ -261,15 +268,21 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
         };
         let src = source.clone().unwrap_or_else(|| device.udid.clone());
         crate::fullbackup::describe(&base.join(&src), out);
+        // Without removing what isn't restored, a restored database can sit
+        // beside the device's newer -wal file, which SQLite then reads over
+        // it: on an iPad on iOS 9.3.6 a contact added after the backup was
+        // still there after a full restore (and the databases are a mix).
+        let remove = !apps_only && !keep_others;
         writeln!(
             out,
-            "This replaces {} on {} with the backup's.",
+            "This replaces {} on {} with the backup's{}.",
             if *apps_only {
                 "the apps' data"
             } else {
                 "the contacts, calendars, messages, photos and app data"
             },
-            device.udid
+            device.udid,
+            if remove { "; what the backup doesn't have there is removed" } else { "" }
         )?;
         if !yes && !ask("Restore it?", false)? {
             writeln!(out, "Nothing changed.")?;
@@ -302,7 +315,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             reboot: !no_reboot,
             system_files: !apps_only,
             preserve_settings: !settings,
-            remove_not_restored: *remove_others,
+            remove_not_restored: remove,
             password,
         };
         let args = crate::fullbackup::RestoreArgs {
