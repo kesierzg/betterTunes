@@ -73,6 +73,32 @@ impl Package {
             )
     }
 
+    /// What it needs installed first (Pre-Depends and Depends): each entry
+    /// the alternatives that would do, by package name.
+    pub fn depends(&self) -> Vec<Vec<String>> {
+        ["Pre-Depends", "Depends"]
+            .iter()
+            .filter_map(|k| self.get(k))
+            .flat_map(|v| v.split(','))
+            .map(|group| group.split('|').map(name_only).filter(|n| !n.is_empty()).collect::<Vec<_>>())
+            .filter(|g| !g.is_empty())
+            .collect()
+    }
+
+    /// The other names it answers to (Provides).
+    pub fn provides(&self) -> Vec<String> {
+        self.get("Provides")
+            .map(|v| v.split(',').map(name_only).filter(|n| !n.is_empty()).collect())
+            .unwrap_or_default()
+    }
+
+    /// What makes the jailbreak start at boot (an untether) or belongs to
+    /// one jailbreak tool: tied to the jailbreak it came with. Moved onto
+    /// another, two untethers could stop the device starting.
+    pub fn is_boot(&self) -> bool {
+        is_boot_name(self.id()) || is_boot_name(self.display_name()) || self.section().to_ascii_lowercase().contains("untether")
+    }
+
     /// The file name a repository would give its .deb:
     /// `id_version_arch.deb`, with an epoch's colon as `%3a`.
     pub fn deb_name(&self) -> String {
@@ -414,8 +440,49 @@ pub fn repo_urls_in_plist(value: &plist::Value) -> Vec<String> {
     urls
 }
 
+/// A package name from a dependency: "foo (>= 1.0)" or "foo:any" is foo.
+fn name_only(dep: &str) -> String {
+    dep.trim()
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// Whether a package ID or name looks like an untether or a jailbreak
+/// tool's own package.
+pub fn is_boot_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [
+        "untether", "p0sixspwn", "evasi0n", "iocaste", "daibutsu", "openpwnage", "pangu", "taig",
+        "absinthe", "greenpois0n", "redsn0w", "jailbreakme", "spirit",
+    ]
+    .iter()
+    .any(|k| n.contains(k))
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn dependencies() {
+        let p = &parse_status(
+            "Package: a\nStatus: install ok installed\nPre-Depends: firmware (>= 5.0)\n\
+             Depends: zip, unzip | p7zip, mobilesubstrate:any\nProvides: b, c (= 1)\n",
+        )[0];
+        assert_eq!(
+            p.depends(),
+            vec![vec!["firmware"], vec!["zip"], vec!["unzip", "p7zip"], vec!["mobilesubstrate"]]
+        );
+        assert_eq!(p.provides(), vec!["b", "c"]);
+        assert!(!p.is_boot());
+        let u = &parse_status("Package: jp.daibutsu.untether841\nStatus: install ok installed\n")[0];
+        assert!(u.is_boot());
+    }
+
     use super::*;
 
     const STATUS: &str = "\

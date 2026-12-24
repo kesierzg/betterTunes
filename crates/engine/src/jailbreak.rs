@@ -374,6 +374,39 @@ pub fn survey(afc: &mut Root) -> Result<Found, String> {
     })
 }
 
+/// The chosen packages and, from the device's, what they need: base
+/// packages too, as another jailbreak may not have them (a restore installs
+/// only what the device lacks). Not Cydia's stand-ins for iOS itself
+/// ("firmware", gsc.*, cy+*), which every jailbreak makes for its own.
+fn with_dependencies(installed: &[Package], mut chosen: Vec<String>) -> Vec<String> {
+    let stand_in = |id: &str| id == "firmware" || id.starts_with("gsc.") || id.starts_with("cy+");
+    let answers = |p: &Package, name: &str| p.id() == name || p.provides().iter().any(|n| n == name);
+    let mut i = 0;
+    while i < chosen.len() {
+        let Some(p) = installed.iter().find(|p| p.id() == chosen[i]) else {
+            i += 1;
+            continue;
+        };
+        for group in p.depends() {
+            let met = group.iter().any(|name| {
+                stand_in(name)
+                    || chosen.iter().any(|c| installed.iter().any(|q| q.id() == c && answers(q, name)))
+            });
+            if met {
+                continue;
+            }
+            if let Some(dep) = group
+                .iter()
+                .find_map(|name| installed.iter().find(|q| answers(q, name) && !stand_in(q.id())))
+            {
+                chosen.push(dep.id().to_owned());
+            }
+        }
+        i += 1;
+    }
+    chosen
+}
+
 fn is_apple_pref(name: &str) -> bool {
     name.starts_with("com.apple.")
         || name.starts_with("group.com.apple.")
@@ -579,7 +612,8 @@ fn choose(found: &Found, choice: &ChoiceArgs) -> Result<Chosen, String> {
                 )
             })
             .collect();
-        pick("Packages", &items, &choice.packages, choice.yes)?
+        let picked = pick("Packages", &items, &choice.packages, choice.yes)?;
+        with_dependencies(&found.packages, picked)
     } else {
         Vec::new()
     };
@@ -971,6 +1005,13 @@ pub fn restore(
             .iter()
             .map(|v| (field(v, "ID"), field(v, "Version"), field(v, "File")))
             .collect();
+        // The old device's package details, to tell its untether.
+        let old: Vec<Package> = std::fs::read(dir.join("status"))
+            .map(|d| dpkg::parse_status(&String::from_utf8_lossy(&d)))
+            .unwrap_or_default();
+        let boot = |id: &str| {
+            old.iter().find(|p| p.id() == id).map_or_else(|| dpkg::is_boot_name(id), Package::is_boot)
+        };
         let items: Vec<(String, String, bool)> = saved
             .iter()
             .map(|(id, version, _)| {
@@ -982,9 +1023,10 @@ pub fn restore(
                 let label = match &installed {
                     Some(v) if v == version => format!("{id} {version} (installed)"),
                     Some(v) => format!("{id} {version} (device has {v})"),
+                    None if boot(id) => format!("{id} {version} (the old jailbreak's own start-up: not ticked)"),
                     None => format!("{id} {version}"),
                 };
-                (id.clone(), label, installed.is_none())
+                (id.clone(), label, installed.is_none() && !boot(id))
             })
             .collect();
         let chosen = pick("Packages", &items, &choice.packages, choice.yes)?;
@@ -1136,10 +1178,17 @@ fn finish_over_ssh(
          status=0\n",
     );
     if !packages.is_empty() {
+        // Packages depend on "firmware" (the iOS version), which Cydia makes
+        // when it first opens: on a new jailbreak it may not have yet.
+        script.push_str(
+            "if ! dpkg -s firmware >/dev/null 2>&1 && [ -x /usr/libexec/cydia/firmware.sh ]; then \
+             /usr/libexec/cydia/firmware.sh >/dev/null 2>&1; fi\n",
+        );
         // A second pass for packages that had to wait for another one to be
         // configured first (pre-dependencies).
         script.push_str(
-            "dpkg -i *.deb || { dpkg --configure -a; dpkg -i --skip-same-version *.deb; } || status=1\n",
+            "dpkg -i *.deb || { dpkg --configure -a; dpkg -i --skip-same-version *.deb && dpkg --configure -a; } \
+             || status=1\n",
         );
     }
     for p in new_prefs {

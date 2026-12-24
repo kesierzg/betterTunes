@@ -338,7 +338,18 @@ impl<'a> SshRoot<'a> {
 
     fn write_file(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
         let path = clean(path);
-        let script = format!("cat > {}\n", crate::ssh::quote(&path));
+        // Its folder made if missing, and what's new in mobile's home given
+        // to mobile, as afc2 doesn't need but apps reading it do.
+        let script = format!(
+            "p={}\nd=\"${{p%/*}}\"\nnd=\nnf=\n\
+             if [ ! -d \"$d\" ]; then mkdir -p \"$d\" || exit 1; nd=1; fi\n\
+             [ -e \"$p\" ] || nf=1\n\
+             cat > \"$p\" || exit 1\n\
+             case \"$p\" in /var/mobile/*|/private/var/mobile/*)\n\
+             [ -n \"$nd\" ] && chown mobile:mobile \"$d\"\n\
+             [ -n \"$nf\" ] && chown mobile:mobile \"$p\" ;;\nesac\nexit 0\n",
+            crate::ssh::quote(&path)
+        );
         match crate::ssh::run(self.device, &script, Some(data.to_vec()))? {
             0 => {}
             code => return Err(format!("{path}: writing over SSH failed ({code})")),
@@ -350,7 +361,10 @@ impl<'a> SshRoot<'a> {
 
     fn make_dir(&mut self, path: &str) -> Result<(), String> {
         let path = clean(path);
-        let script = format!("mkdir -p {}\n", crate::ssh::quote(&path));
+        let script = format!(
+            "p={}\nmkdir -p \"$p\" || exit 1\ncase \"$p\" in /var/mobile/*|/private/var/mobile/*) chown mobile:mobile \"$p\" ;; esac\nexit 0\n",
+            crate::ssh::quote(&path)
+        );
         match crate::ssh::run(self.device, &script, Some(Vec::new()))? {
             0 => {}
             code => return Err(format!("{path}: making the folder over SSH failed ({code})")),
