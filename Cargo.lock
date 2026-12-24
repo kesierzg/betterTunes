@@ -159,6 +159,7 @@ dependencies = [
  "plist",
  "ratatui",
  "rusqlite",
+ "serde_json",
  "zip",
 ]
 
@@ -194,6 +195,7 @@ dependencies = [
 name = "bettertunes-engine"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bettertunes-core",
  "bettertunes-device",
  "clap",

@@ -4,15 +4,18 @@ use bettertunes_core::{clones, Library, Track};
 use bettertunes_device::{find_devices, ipod, lockdown::Lockdown, model_name, Device};
 use bettertunes_engine::library::{open_library, remap};
 use bettertunes_engine::{
-    apps, backupall, books, device, files, jailbreak, media, navidrome, pim, pull, ssh, sync,
+    apps, backupall, books, device, files, host, jailbreak, media, navidrome, pim, pull, ssh, sync,
     transfer, watch,
 };
+use bettertunes_engine::note;
 use clap::{Parser, Subcommand};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod jobhost;
 mod progress;
+mod serve;
 mod terminal;
 mod tui;
 
@@ -49,6 +52,16 @@ enum Command {
         /// Where to listen.
         #[arg(default_value = "/tmp/bt-relay.sock")]
         socket: PathBuf,
+    },
+    /// Serve another program, such as a graphical front end: JSON-RPC, one
+    /// message a line, on standard input and output, or on a Unix socket
+    /// with --socket. docs/FRONTENDS.md describes it. Runs until its input
+    /// ends (or, on a socket, until stopped).
+    Serve {
+        /// Listen on a socket instead (default: bt.sock in betterTunes'
+        /// data folder). Only this user can connect.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<Option<PathBuf>>,
     },
     /// Pair an iPod touch or iPhone that only betterTunes can reach (such as
     /// a first-generation iPod touch on current macOS). This stores
@@ -196,17 +209,69 @@ fn main() -> ExitCode {
     if ssh::askpass() {
         return ExitCode::SUCCESS;
     }
-    bettertunes_engine::host::set(Box::new(terminal::Terminal::new()));
+    if jobhost::wanted() {
+        return job();
+    }
     let cli = Cli::parse();
+    if let Some(Command::Serve { socket }) = cli.command {
+        fast_transfers();
+        let commands = serve::describe(&<Cli as clap::CommandFactory>::command());
+        let served = socket
+            .map(|path| path.map_or_else(serve::default_socket, Ok))
+            .transpose()
+            .and_then(|socket| serve::run(cli.library, cli.remap, commands, socket));
+        return match served {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("bt: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    bettertunes_engine::host::set(Box::new(terminal::Terminal::new()));
+    run(cli, Box::new(io::stdout().lock()))
+}
+
+/// One command run for `bt serve`, which talks to it through its host.
+fn job() -> ExitCode {
+    let started = jobhost::start();
+    bettertunes_engine::host::set(Box::new(jobhost::JobHost));
+    let job = match started {
+        Ok(job) => job,
+        Err(e) => {
+            note!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = match Cli::try_parse() {
+        Ok(Cli { command: None | Some(Command::Serve { .. } | Command::ServeUsb { .. }), .. }) => {
+            note!("this command can't be run as a job");
+            ExitCode::FAILURE
+        }
+        Ok(cli) => run(cli, Box::new(jobhost::Output::default())),
+        Err(e) => {
+            note!("{}", e.to_string().trim_end());
+            ExitCode::from(2)
+        }
+    };
+    job.finish();
+    code
+}
+
+fn fast_transfers() {
     bettertunes_device::set_fast_transfers(
         Settings::load()
             .ok()
             .and_then(|s| s.fast_transfers)
             .unwrap_or(true),
     );
+}
+
+fn run(cli: Cli, mut out: Box<dyn Write>) -> ExitCode {
+    fast_transfers();
     let Some(command) = cli.command else {
         if !io::stdout().is_terminal() {
-            eprintln!("bt: no terminal for the full-screen view; see `bt --help`");
+            note!("bt: no terminal for the full-screen view; see `bt --help`");
             return ExitCode::FAILURE;
         }
         let Some((mut lib, path)) = open_library(cli.library) else {
@@ -226,24 +291,25 @@ fn main() -> ExitCode {
         return match tui::run(&lib, &path, &remap(cli.remap)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("bt: {e}");
+                note!("bt: {e}");
                 ExitCode::FAILURE
             }
         };
     };
-    let out = &mut io::stdout().lock();
+    let out = &mut out;
     let result = match command {
         Command::Devices => list_devices(out),
         Command::ServeUsb { socket } => {
-            eprintln!("bt: serving devices on {} (ctrl-c stops)", socket.display());
-            match bettertunes_device::relay::serve(&socket, |m| eprintln!("bt: {m}")) {
+            note!("bt: serving devices on {} (ctrl-c stops)", socket.display());
+            match bettertunes_device::relay::serve(&socket, |m| note!("bt: {m}")) {
                 Ok(()) => Ok(ExitCode::SUCCESS),
                 Err(e) => {
-                    eprintln!("bt: {e}");
+                    note!("bt: {e}");
                     Ok(ExitCode::FAILURE)
                 }
             }
         }
+        Command::Serve { .. } => unreachable!("handled before"),
         Command::Pair { udid } => pair(udid.as_deref(), out),
         Command::Device(args) => device::run(args, out),
         Command::Backup(args) => backupall::run(args, cli.library.clone(), out),
@@ -301,7 +367,7 @@ fn main() -> ExitCode {
         // Output piped into e.g. `head`, which exited early.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("bt: {e}");
+            note!("bt: {e}");
             ExitCode::FAILURE
         }
     }
@@ -317,14 +383,13 @@ fn parse_remap(s: &str) -> Result<(PathBuf, PathBuf), String> {
 fn set_navidrome(url: &str, user: &str, out: &mut impl Write) -> io::Result<ExitCode> {
     let password = match std::env::var("BT_NAVIDROME_PASSWORD") {
         Ok(p) => p,
-        Err(_) if io::stdin().is_terminal() => dialoguer::Password::new()
-            .with_prompt(format!("Password for {user}"))
-            .interact()
-            .map_err(io::Error::other)?,
-        Err(_) => {
-            eprintln!("bt: no terminal to ask for the password in; set BT_NAVIDROME_PASSWORD");
-            return Ok(ExitCode::FAILURE);
-        }
+        Err(_) => match host::get().password(&format!("Password for {user}"))? {
+            Some(p) => p,
+            None => {
+                note!("bt: no terminal to ask for the password in; set BT_NAVIDROME_PASSWORD");
+                return Ok(ExitCode::FAILURE);
+            }
+        },
     };
     let url = if url.contains("://") {
         url.to_owned()
@@ -334,14 +399,14 @@ fn set_navidrome(url: &str, user: &str, out: &mut impl Write) -> io::Result<Exit
     let server = match bettertunes_core::subsonic::Server::login(&url, user, &password) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("bt: {e}");
+            note!("bt: {e}");
             return Ok(ExitCode::FAILURE);
         }
     };
     let lib = match navidrome::open(&server) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("bt: {e}");
+            note!("bt: {e}");
             return Ok(ExitCode::FAILURE);
         }
     };
@@ -414,7 +479,7 @@ fn set_library(
     let lib = match Library::open(&path) {
         Ok(lib) => lib,
         Err(e) => {
-            eprintln!("bt: {}: {e}", path.display());
+            note!("bt: {}: {e}", path.display());
             return Ok(ExitCode::FAILURE);
         }
     };
@@ -505,7 +570,7 @@ fn device_summary(d: &Device) -> bettertunes_device::Result<String> {
 
 fn pair(udid: Option<&str>, out: &mut impl Write) -> io::Result<ExitCode> {
     // A UDID or its start; without one, the device that isn't paired yet.
-    let devices: Vec<_> = find_devices(|e| eprintln!("bt: {e}"))
+    let devices: Vec<_> = find_devices(|e| note!("bt: {e}"))
         .into_iter()
         .filter(|d| match udid {
             Some(u) => d
@@ -516,7 +581,7 @@ fn pair(udid: Option<&str>, out: &mut impl Write) -> io::Result<ExitCode> {
         })
         .collect();
     let [d] = &devices[..] else {
-        eprintln!(
+        note!(
             "bt: {} matching devices; pass the UDID shown by `bt devices`",
             devices.len()
         );
@@ -532,7 +597,7 @@ fn pair(udid: Option<&str>, out: &mut impl Write) -> io::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Err(e) => {
-            eprintln!("bt: pairing {} failed: {e}", d.udid);
+            note!("bt: pairing {} failed: {e}", d.udid);
             Ok(ExitCode::FAILURE)
         }
     }
@@ -541,7 +606,7 @@ fn pair(udid: Option<&str>, out: &mut impl Write) -> io::Result<ExitCode> {
 fn list_devices(out: &mut impl Write) -> io::Result<ExitCode> {
     let mut found = false;
     // Without usbmuxd there can still be iPods mounted as disks.
-    for d in find_devices(|e| eprintln!("bt: {e}")) {
+    for d in find_devices(|e| note!("bt: {e}")) {
         found = true;
         match device_summary(&d) {
             Ok(summary) => writeln!(out, "{summary}")?,
@@ -662,16 +727,16 @@ fn report(
             let found = lib.find_playlists(&name);
             let [p] = found[..] else {
                 if found.is_empty() {
-                    eprintln!("bt: no playlist matches {name:?}");
+                    note!("bt: no playlist matches {name:?}");
                 } else {
-                    eprintln!(
+                    note!(
                         "bt: {name:?} matches several playlists; use more of the name or the ID:"
                     );
                     for p in found {
                         let id = p
                             .persistent_id
                             .map_or_else(String::new, |id| format!("{id:016X}"));
-                        eprintln!("    {id}  {}", p.name);
+                        note!("    {id}  {}", p.name);
                     }
                 }
                 return Ok(ExitCode::FAILURE);
@@ -682,6 +747,7 @@ fn report(
         }
         Command::Devices
         | Command::ServeUsb { .. }
+        | Command::Serve { .. }
         | Command::Pair { .. }
         | Command::Sync(_)
         | Command::Device(_)

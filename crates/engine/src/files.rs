@@ -147,6 +147,43 @@ fn open(device: &Device, root: bool, app: Option<&str>) -> Result<(Afc, Place), 
     }
 }
 
+/// An entry of a folder on the device.
+pub struct DirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_link: bool,
+    pub size: u64,
+    /// Seconds since 1970.
+    pub modified: Option<u64>,
+}
+
+/// What a folder on the device holds, and its full path there. `root` and
+/// `app` choose the place, as `bt files` does.
+pub fn list_dir(
+    device: &Device,
+    root: bool,
+    app: Option<&str>,
+    path: &str,
+) -> Result<(String, Vec<DirEntry>), String> {
+    let (mut afc, place) = open(device, root, app)?;
+    let dir = remote_path(&place, path);
+    let mut names = afc.read_dir(&dir).map_err(|e| format!("{dir}: {e}"))?;
+    names.sort_by_key(|n| n.to_lowercase());
+    let mut entries = Vec::new();
+    for name in names {
+        // One the device won't describe is still listed.
+        let info = stat(&mut afc, &join(&dir, &name)).ok().flatten();
+        entries.push(DirEntry {
+            is_dir: info.as_ref().is_some_and(|i| i.is_dir),
+            is_link: info.as_ref().is_some_and(|i| i.is_link),
+            size: info.as_ref().map_or(0, |i| i.size),
+            modified: info.and_then(|i| i.modified),
+            name,
+        });
+    }
+    Ok((dir, entries))
+}
+
 fn command(
     afc: &mut Afc,
     place: &Place,

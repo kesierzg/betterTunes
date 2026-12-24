@@ -7,15 +7,19 @@
 //! ssh asks for the root password in the terminal (on a jailbreak it's
 //! `alpine` unless it was changed). With `BT_SSH_PASSWORD` set it is
 //! answered from there instead: bt runs itself as ssh's askpass program.
+//! Under a front end without a terminal, the password is asked through the
+//! host, once per device.
 //! Each call is one ssh session, so the password is asked once per call;
 //! files go along in the same session as a tar archive on ssh's input.
 
 use bettertunes_core::dpkg;
 use bettertunes_device::Device;
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Set in the environment of the ssh bt starts, so that when ssh runs bt
@@ -94,6 +98,32 @@ pub fn stream<R: Send + 'static>(
     got.map(|r| (code, r)).ok_or_else(|| "lost the device's output".into())
 }
 
+/// Passwords the host was asked for, by UDID, kept until bt ends or the
+/// device refuses one.
+static PASSWORDS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// The password to answer ssh with: from the environment, or asked through
+/// the host where ssh has no terminal to ask in. `None` leaves it to ssh.
+fn password(device: &Device) -> Result<Option<String>, String> {
+    if let Ok(p) = std::env::var(PASSWORD_VAR) {
+        return Ok(Some(p));
+    }
+    let host = crate::host::get();
+    if host.has_terminal() || !host.interactive() {
+        return Ok(None);
+    }
+    let mut known = PASSWORDS.lock().unwrap();
+    if let Some(p) = known.get(&device.udid) {
+        return Ok(Some(p.clone()));
+    }
+    let asked = host
+        .password("Root password of the device (alpine unless it was changed)")
+        .map_err(|e| e.to_string())?
+        .ok_or("the device's root password is needed")?;
+    known.insert(device.udid.clone(), asked.clone());
+    Ok(Some(asked))
+}
+
 type Reader<R> = Box<dyn FnOnce(&mut dyn Read) -> R + Send>;
 
 fn session<R: Send + 'static>(
@@ -102,6 +132,10 @@ fn session<R: Send + 'static>(
     input: Option<Vec<u8>>,
     reader: Option<Reader<R>>,
 ) -> Result<(i32, Option<R>), String> {
+    if input.is_none() && script.is_empty() && !crate::host::get().has_terminal() {
+        return Err("a shell needs a terminal: run `bt jailbreak ssh` in one".into());
+    }
+    let password = password(device)?;
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("local port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -116,7 +150,7 @@ fn session<R: Send + 'static>(
         // Jailbreak OpenSSH has only an RSA host key, which new clients
         // no longer accept unless asked.
         .args(["-o", "HostKeyAlgorithms=+ssh-rsa"]);
-    if std::env::var_os(PASSWORD_VAR).is_some() {
+    if let Some(password) = &password {
         let me = std::env::current_exe().map_err(|e| e.to_string())?;
         // One try: the same password again won't do better.
         cmd.args(["-o", "NumberOfPasswordPrompts=1"])
@@ -124,6 +158,7 @@ fn session<R: Send + 'static>(
             .env("SSH_ASKPASS", me)
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("DISPLAY", ":0")
+            .env(PASSWORD_VAR, password)
             .env(ASKPASS_FLAG, "1");
     }
     if input.is_none() && script.is_empty() {
@@ -190,7 +225,11 @@ fn session<R: Send + 'static>(
     // The upload half ends when ssh's socket closes, which it has.
     let _ = up.join();
     match status.code() {
-        Some(255) => Err("ssh couldn't log in to the device (wrong password, or SSH refused)".into()),
+        Some(255) => {
+            // Asked again next time.
+            PASSWORDS.lock().unwrap().remove(&device.udid);
+            Err("ssh couldn't log in to the device (wrong password, or SSH refused)".into())
+        }
         Some(code) => Ok((code, printed)),
         None => Err("ssh was stopped".into()),
     }

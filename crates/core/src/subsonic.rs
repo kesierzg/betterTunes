@@ -373,6 +373,19 @@ impl Server {
         failed
     }
 
+    /// A song's cover from the server, at most `size` pixels wide; `None`
+    /// when it has none or can't be reached.
+    pub fn cover(&self, id: &str, size: u32) -> Option<Vec<u8>> {
+        let url = self.endpoint("getCoverArt", &[("id", id), ("size", &size.to_string())]);
+        let reply = Self::agent().get(&url).call().ok()?;
+        if !reply.content_type().starts_with("image/") {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut reply.into_reader(), &mut bytes).ok()?;
+        Some(bytes)
+    }
+
     /// Saves the server's cover of each track next to its file
     /// ([`crate::artwork::server_cover`]), for songs whose files have none
     /// built in. Asked for once: a song without one gets an empty file.

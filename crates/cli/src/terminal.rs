@@ -37,6 +37,10 @@ impl Host for Terminal {
         io::stdin().is_terminal()
     }
 
+    fn has_terminal(&self) -> bool {
+        self.interactive()
+    }
+
     fn confirm(&self, prompt: &str, default: bool) -> io::Result<Option<bool>> {
         if !self.interactive() {
             return Ok(None);

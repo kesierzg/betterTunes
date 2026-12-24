@@ -5,6 +5,7 @@
 //! questions, reports progress and prints messages. Without one it asks
 //! nothing and prints to standard error and output.
 
+pub mod api;
 pub mod apps;
 pub mod archived;
 pub mod backupall;

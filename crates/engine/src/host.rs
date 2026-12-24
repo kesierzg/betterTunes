@@ -28,6 +28,11 @@ pub enum Progress {
 pub trait Host: Send + Sync {
     /// Whether someone is there to answer questions.
     fn interactive(&self) -> bool;
+    /// Whether that someone sits at a terminal, which programs the engine
+    /// starts (ssh) can ask in themselves.
+    fn has_terminal(&self) -> bool {
+        false
+    }
     /// A yes/no question; `default` is what Enter means.
     fn confirm(&self, prompt: &str, default: bool) -> io::Result<Option<bool>>;
     /// Pick any of `items`; `picked` marks the ones ticked at first.

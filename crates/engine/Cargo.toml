@@ -11,6 +11,7 @@ bettertunes-device = { path = "../device" }
 # Still used by the command definitions that live beside each operation;
 # they move to the command-line crate in stage 2.
 clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
 libc = "0.2"
 md-5 = "0.10"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
