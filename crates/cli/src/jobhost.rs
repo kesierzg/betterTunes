@@ -250,7 +250,9 @@ impl Host for JobHost {
         let picked: Vec<usize> =
             picked.iter().enumerate().filter(|(_, &on)| on).map(|(i, _)| i).collect();
         Ok(ask(json!({
-            "kind": "choose_many", "prompt": prompt, "items": items, "default": picked,
+            // the keys are a terminal's
+            "kind": "choose_many", "prompt": prompt.replace(" (space toggles, enter confirms)", ""),
+            "items": items, "default": picked,
         }))
         .and_then(|a| picks(&a, items.len())))
     }

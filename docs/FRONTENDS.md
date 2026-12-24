@@ -85,7 +85,7 @@ A `*` marks those that talk to a device: they take from a moment to a minute, ar
 
 `connection` is `usb`, `wifi` or `disk`. An unpaired device may tell no more than its name; run the job `["pair", id]`. `ipod` is a classic iPod: music and videos only. While a job runs, this gives the list from before it, since looking could disturb the device.
 
-**`devices.watch`** → `{}`. From then on the event `devices.changed`, with the same content as `devices.list`, comes when a device appears, goes or changes, the first one straight away. Use this rather than asking again and again.
+**`devices.watch`** → `{}`. From then on the event `devices.changed`, with the same content as `devices.list`, comes when a device appears, goes or changes, the first one straight away. Use this rather than asking again and again. With `{"photos": true}`, betterTunes also copies the new photos of each device that's connected to the folder the job `photos auto FOLDER` set for it, as a job you see like any other; `bt watch` leaves that to you while you're open.
 
 **`device.storage`** * `{device}` → `{total, free, music}`
 
@@ -186,6 +186,8 @@ These need `ipatool` in the `PATH` (or its path in `BT_IPATOOL`) and, but for `s
 **`ipas.icons`** `{paths}` → `{icons: {path: base64 of a JPEG or PNG}}`, without those that have none. The PNGs can be Apple's variant, which macOS and iOS read and few others do.
 
 ### Others
+
+**`settings.get`** → `{fast_transfers, server_conversion, remap: [{from, to}], photo_folders: {device: folder}, watch_at_login}`: what the jobs `settings`, `library PATH --remap FROM=TO`, `photos auto` and `watch --install` or `--uninstall` change.
 
 **`backups.list`** → `{backups}` in betterTunes' folder, newest first: `{kind: "full", path, device, name, product, version, made}` or `{kind: "parts", path, device, name, parts: ["apps", "photos"], made}`.
 

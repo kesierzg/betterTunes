@@ -60,6 +60,7 @@ pub const METHODS: &[(&str, bool)] = &[
     ("profile.set", false),
     ("plan.get", false),
     ("backups.list", false),
+    ("settings.get", false),
     ("store.account", false),
     ("store.purchases", false),
     ("store.search", false),
@@ -308,6 +309,7 @@ impl Api {
             }
             "plan.get" => self.plan(params),
             "backups.list" => backups(),
+            "settings.get" => settings(),
             _ => Err(ApiError::NoMethod),
         }
     }
@@ -812,6 +814,19 @@ fn change_selection(sel: &mut Selection, v: &Value) -> Result<(), ApiError> {
 
 /// The backups in betterTunes' folder: full ones (iTunes' format, one per
 /// device) and folders of parts, newest first.
+/// The settings for every device; `bt settings`, `library`, `watch` and
+/// `photos auto` change them.
+fn settings() -> Reply {
+    let s = profile::Settings::load().map_err(fail)?;
+    Ok(json!({
+        "fast_transfers": s.fast_transfers.unwrap_or(true),
+        "server_conversion": s.server_conversion.unwrap_or(true),
+        "remap": s.remap.iter().map(|m| json!({ "from": m.from, "to": m.to })).collect::<Vec<_>>(),
+        "photo_folders": s.photo_folders,
+        "watch_at_login": crate::watch::at_login(),
+    }))
+}
+
 fn backups() -> Reply {
     let base = profile::data_dir().map_err(fail)?.join("backups");
     let folders = |dir: &Path| -> Vec<PathBuf> {

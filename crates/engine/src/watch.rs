@@ -15,6 +15,32 @@ use std::time::Duration;
 
 const LABEL: &str = "bettertunes.watch";
 
+/// Whoever holds this copies new photos: `bt watch`, or a `bt serve` whose
+/// front end asked for it. Two at once would get in each other's way, as
+/// some devices take one user at a time. Let go of when dropped.
+pub struct Turn(#[allow(dead_code)] std::fs::File);
+
+/// None while someone else holds it.
+pub fn turn() -> Option<Turn> {
+    let dir = profile::data_dir().ok()?;
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = std::fs::File::create(dir.join("photos.lock")).ok()?;
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open for as long as `file` is.
+    let got = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    got.then_some(Turn(file))
+}
+
+/// Whether `bt watch --install` set it to start at login.
+pub fn at_login() -> bool {
+    let file = if cfg!(target_os = "macos") {
+        format!("Library/LaunchAgents/{LABEL}.plist")
+    } else {
+        ".config/systemd/user/bettertunes-watch.service".to_owned()
+    };
+    home().is_ok_and(|h| h.join(file).exists())
+}
+
 pub fn run(
     interval: u64,
     install: bool,
@@ -37,6 +63,11 @@ pub fn run(
     // Devices whose last try failed, so the error is logged once.
     let mut failing: HashSet<String> = HashSet::new();
     loop {
+        // A front end is doing it: the devices are left to it.
+        let Some(turn) = turn() else {
+            std::thread::sleep(interval);
+            continue;
+        };
         let devices = bettertunes_device::find_devices(|_| {});
         let present: HashSet<String> = devices.iter().map(|d| d.udid.clone()).collect();
         // A device that went away is dealt with again when it's back.
@@ -77,6 +108,7 @@ pub fn run(
                 }
             }
         }
+        drop(turn);
         std::thread::sleep(interval);
     }
 }

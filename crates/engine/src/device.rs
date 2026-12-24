@@ -288,12 +288,22 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        // Asked for rather than failing halfway, and so that it needn't be
+        // on the command line, where other programs can read it.
+        let mut password = password.clone();
+        if password.is_none() && crate::fullbackup::is_encrypted(&base.join(&src)) {
+            password = crate::host::get().password("Password of the encrypted backup")?;
+            if password.is_none() {
+                writeln!(out, "Nothing was restored: the backup needs its password.")?;
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         let options = bettertunes_device::backup::RestoreOptions {
             reboot: !no_reboot,
             system_files: !apps_only,
             preserve_settings: !settings,
             remove_not_restored: *remove_others,
-            password: password.clone(),
+            password,
         };
         let args = crate::fullbackup::RestoreArgs {
             base: Some(base),

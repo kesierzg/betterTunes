@@ -237,6 +237,14 @@ fn run_restore_old(
     Ok(())
 }
 
+/// Whether restoring this backup folder takes a password.
+pub fn is_encrypted(dir: &Path) -> bool {
+    plist::from_file::<_, Value>(dir.join("Manifest.plist"))
+        .ok()
+        .and_then(|v| v.as_dictionary()?.get("IsEncrypted")?.as_boolean())
+        .unwrap_or(false)
+}
+
 /// Prints what a backup folder holds: device, firmware and date.
 pub fn describe(dir: &Path, out: &mut impl Write) {
     let Ok(Value::Dictionary(info)) = plist::from_file::<_, Value>(dir.join("Info.plist")) else {

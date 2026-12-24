@@ -113,6 +113,10 @@ struct Server {
     /// The devices seen last, and what went wrong then.
     seen: Mutex<Option<Value>>,
     watching: AtomicBool,
+    /// A client wants devices' new photos copied as they're connected.
+    photos: AtomicBool,
+    /// Jobs that failed, for those started here.
+    failed: Mutex<std::collections::HashSet<u64>>,
     next: AtomicU64,
     /// Calls taken and not answered yet.
     pending: AtomicU64,
@@ -167,6 +171,8 @@ pub fn run(
         device: Mutex::new(()),
         seen: Mutex::new(None),
         watching: AtomicBool::new(false),
+        photos: AtomicBool::new(false),
+        failed: Mutex::default(),
         next: AtomicU64::new(1),
         pending: AtomicU64::new(0),
     });
@@ -364,6 +370,9 @@ impl Server {
             })),
             "commands.list" => Ok(self.commands.clone()),
             "devices.watch" => {
+                if p.get("photos").and_then(Value::as_bool) == Some(true) {
+                    self.photos.store(true, Ordering::Relaxed);
+                }
                 // Once: every client hears of changes.
                 if !self.watching.swap(true, Ordering::Relaxed) {
                     let server = self.clone();
@@ -420,8 +429,11 @@ impl Server {
     }
 
     /// Looks for devices every few seconds and tells when that changed.
-    fn watch(&self) {
+    fn watch(self: &Arc<Self>) {
         let mut last = Value::Null;
+        let mut photos = Photos::default();
+        // Kept from the first time it's ours until this ends.
+        let mut turn = None;
         loop {
             // While a job runs, the devices are left alone.
             if self.jobs.lock().unwrap().is_empty() {
@@ -429,6 +441,16 @@ impl Server {
                     if v["devices"] != last {
                         last = v["devices"].clone();
                         self.tell("devices.changed", v);
+                    }
+                    if self.photos.load(Ordering::Relaxed) {
+                        if turn.is_none() {
+                            turn = bettertunes_engine::watch::turn();
+                        }
+                        if turn.is_some() {
+                            let folders =
+                                profile::Settings::load().map(|s| s.photo_folders).unwrap_or_default();
+                            photos.copy_new(self, &last, &folders);
+                        }
                     }
                 }
             }
@@ -505,6 +527,10 @@ impl Server {
                 server.relay(id, BufReader::new(out));
             }
             let code = child.wait().ok().and_then(|s| s.code());
+            // Before it's off the list, which is when it's looked at.
+            if code != Some(0) {
+                server.failed.lock().unwrap().insert(id);
+            }
             let cancelled = server.jobs.lock().unwrap().remove(&id).is_some_and(|j| j.cancelled);
             server.tell(
                 "job.finished",
@@ -571,6 +597,60 @@ impl Server {
     }
 }
 
+/// Copies the new photos of devices `bt photos auto` was set for, once each
+/// time they're connected, as jobs everyone sees. `bt watch` does the same
+/// when no front end is open.
+#[derive(Default)]
+struct Photos {
+    /// By device: the job, and how many tries there were.
+    tried: BTreeMap<String, (u64, u32, std::time::Instant)>,
+}
+
+impl Photos {
+    /// A locked phone fails, so it's tried a few times, not for ever.
+    const TRIES: u32 = 3;
+    const PAUSE: Duration = Duration::from_secs(60);
+
+    fn copy_new(
+        &mut self,
+        server: &Arc<Server>,
+        devices: &Value,
+        folders: &BTreeMap<String, PathBuf>,
+    ) {
+        let here: Vec<(&str, &str)> = devices
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d["paired"] == true && d["kind"] == "ios")
+            .filter_map(|d| Some((d["id"].as_str()?, d["name"].as_str().unwrap_or("the device"))))
+            .collect();
+        self.tried.retain(|id, _| here.iter().any(|(h, _)| h == id));
+        for (id, name) in here {
+            let Some(dir) = folders.get(id) else {
+                self.tried.remove(id);
+                continue;
+            };
+            let tries = match self.tried.get(id) {
+                None => 0,
+                Some((job, tries, when)) => {
+                    let failed = server.failed.lock().unwrap().contains(job);
+                    if !failed || *tries >= Self::TRIES || when.elapsed() < Self::PAUSE {
+                        continue;
+                    }
+                    *tries
+                }
+            };
+            let started = server.start(&json!({
+                "args": ["photos", "--device", id, "export", "--", dir],
+                "devices": [id], "title": format!("New photos from {name}"),
+            }));
+            if let Some(job) = started.ok().and_then(|j| j["job"].as_u64()) {
+                self.tried.insert(id.to_owned(), (job, tries + 1, std::time::Instant::now()));
+            }
+        }
+    }
+}
+
 fn find<'a>(jobs: &'a mut BTreeMap<u64, Job>, p: &Value) -> Result<(u64, &'a mut Job), Failure> {
     let id = p
         .get("job")
@@ -629,4 +709,58 @@ pub fn describe(cmd: &clap::Command) -> Value {
             .map(describe)
             .collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server() -> Arc<Server> {
+        Arc::new(Server {
+            api: Api::new(None),
+            library: None,
+            remap: Vec::new(),
+            commands: Value::Null,
+            clients: Mutex::default(),
+            jobs: Mutex::default(),
+            device: Mutex::default(),
+            seen: Mutex::default(),
+            watching: AtomicBool::new(false),
+            photos: AtomicBool::new(true),
+            failed: Mutex::default(),
+            next: AtomicU64::new(1),
+            pending: AtomicU64::new(0),
+        })
+    }
+
+    /// The jobs are this test program with a command it doesn't know, so
+    /// they fail, as they do for a locked phone.
+    #[test]
+    fn new_photos_once_for_each_connection() {
+        let (server, mut photos) = (server(), Photos::default());
+        let folders = BTreeMap::from([("a".to_owned(), PathBuf::from("/nowhere"))]);
+        let one = |id: &str, paired| json!({"id": id, "kind": "ios", "name": "x", "paired": paired});
+        let wait = || {
+            while !server.jobs.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // Not paired, or no folder set: nothing.
+        photos.copy_new(&server, &json!([one("a", false), one("b", true)]), &folders);
+        assert!(photos.tried.is_empty());
+        let here = json!([one("a", true), one("b", true)]);
+        photos.copy_new(&server, &here, &folders);
+        wait();
+        let first = photos.tried["a"];
+        assert_eq!(first.1, 1);
+        assert!(server.failed.lock().unwrap().contains(&first.0));
+        // It failed, but not long ago.
+        photos.copy_new(&server, &here, &folders);
+        assert_eq!(photos.tried["a"].0, first.0);
+        // Gone and back: again.
+        photos.copy_new(&server, &json!([]), &folders);
+        photos.copy_new(&server, &here, &folders);
+        assert_ne!(photos.tried["a"].0, first.0);
+        wait();
+    }
 }

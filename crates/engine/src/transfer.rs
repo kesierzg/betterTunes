@@ -152,13 +152,21 @@ fn choose(named: &[String], dir: Option<&Path>, yes: bool, verb: &str) -> Result
 
 pub fn restore_cmd(args: RestoreArgs, out: &mut impl Write) -> io::Result<ExitCode> {
     let result = (|| {
-        let parts = choose(&args.parts, Some(&args.dir), args.yes, "put back")?;
+        let mut parts = choose(&args.parts, Some(&args.dir), args.yes, "put back")?;
+        let mut apps = args.apps.clone();
+        let with_apps = |p: &String| p == "apps" || p == "app-data";
+        if parts.iter().any(with_apps) && apps.is_empty() && !args.yes && crate::host::get().interactive() {
+            apps = pick_saved_apps(&args.dir.join("apps"))?;
+            if apps.is_empty() {
+                parts.retain(|p| !with_apps(p));
+            }
+        }
         if parts.is_empty() {
             writeln!(out, "Nothing chosen.").map_err(fail)?;
             return Ok(());
         }
         let device = crate::device::pick(args.device.as_deref()).ok_or("no device")?;
-        restore(&device, &args.dir, &parts, &args.apps, None, args.yes, out)
+        restore(&device, &args.dir, &parts, &apps, None, args.yes, out)
     })();
     Ok(finish(result))
 }
@@ -287,6 +295,31 @@ fn bundle_id(name: &str) -> Option<&str> {
     (!id.is_empty() && !id.contains(' ')).then_some(id)
 }
 
+/// The apps in a backup's folder, by bundle ID, with their names.
+fn saved_apps(dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let name = name.strip_suffix(" data").or_else(|| name.strip_suffix(".ipa"))?;
+            let id = bundle_id(name).filter(|id| *id != "decrypted")?;
+            Some((id.to_owned(), name.to_owned()))
+        })
+        .collect()
+}
+
+/// Asks which apps of a backup to put back (all ticked); their bundle IDs.
+fn pick_saved_apps(dir: &Path) -> Result<Vec<String>, String> {
+    let mut all: Vec<(String, String)> = saved_apps(dir).into_iter().collect();
+    all.sort_by_key(|(_, name)| name.to_lowercase());
+    let labels: Vec<String> = all.iter().map(|(_, name)| name.clone()).collect();
+    let picked = crate::host::get()
+        .choose_many("Which apps (space toggles, enter confirms)", &labels, &vec![true; labels.len()])
+        .map_err(fail)?
+        .unwrap_or_default();
+    Ok(picked.into_iter().map(|i| all[i].0.clone()).collect())
+}
+
 /// Apps (each made ready to open here) installed, and their data put in.
 fn restore_apps(
     device: &Device,
@@ -397,6 +430,19 @@ fn restore_memos(device: &Device, dir: &Path, out: &mut impl Write) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apps_of_a_backup_once_each() {
+        let dir = std::env::temp_dir().join(format!("bt-saved-apps-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Some App 1.0 (com.example.some) data")).unwrap();
+        for f in ["Some App 1.0 (com.example.some).ipa", "Some App 1.0 (com.example.some) (decrypted).ipa", "notes.txt"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let apps = saved_apps(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps["com.example.some"], "Some App 1.0 (com.example.some)");
+    }
 
     #[test]
     fn bundle_ids_from_backup_names() {
