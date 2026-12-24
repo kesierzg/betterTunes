@@ -803,6 +803,16 @@ struct Downloaded {
     refused: Vec<String>,
 }
 
+/// Whether app data backups keep the apps' caches (`bt backup everything`):
+/// iOS leaves them out of its own backups, but for an old app whose
+/// servers are gone the cache can hold what it downloaded and can't again
+/// (Club Penguin kept 195 MB of its game there).
+static KEEP_CACHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn keep_caches(on: bool) {
+    KEEP_CACHES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Copies a folder off the device into `dest`, skipping caches. Files and
 /// folders the device won't give out are skipped and listed; anything else
 /// going wrong (the connection, the disk here) stops the copy.
@@ -811,9 +821,10 @@ fn download_tree(afc: &mut Afc, root: &str, dest: &Path) -> Result<Downloaded, S
     // Also the links to system-wide preferences that iOS 6 and earlier put
     // in every app's folder, which the device won't read through and makes
     // again for each app.
+    let caches = KEEP_CACHES.load(std::sync::atomic::Ordering::Relaxed);
     let skip = |rel: &str| {
         rel.starts_with("tmp")
-            || rel.starts_with("Library/Caches")
+            || (!caches && rel.starts_with("Library/Caches"))
             || rel.contains("/.com.apple.mobile_container_manager")
             || rel == "Library/Preferences/.GlobalPreferences.plist"
             || rel == "Library/Preferences/com.apple.PeoplePicker.plist"

@@ -314,7 +314,10 @@ fn restore(
         return Ok(());
     }
     let mut failed = Vec::new();
+    let data_after_full =
+        parts.iter().any(|p| p == "full") && parts.iter().any(|p| p == "apps" || p == "app-data");
     // After a restart the device is a new connection.
+    let first = device;
     let mut again: Option<Device> = None;
     let mut restarted_unseen = false;
     for part in parts {
@@ -344,6 +347,14 @@ fn restore(
                 } else if r.is_ok() {
                     restarted_unseen = true;
                 }
+                if r.is_ok() && data_after_full {
+                    let device = again.as_ref().unwrap_or(first);
+                    writeln!(out, "== Apps' data ==").map_err(fail)?;
+                    if let Err(e) = restore_apps(device, &dir.join("apps"), apps, false, true, source, out) {
+                        writeln!(out, "Apps' data: failed: {e}").map_err(fail)?;
+                        failed.push("app-data");
+                    }
+                }
                 r
             }
             "media" => crate::mediacopy::restore(device, dir, out),
@@ -352,7 +363,18 @@ fn restore(
                 // Over SSH: installed now, then a respring; never a restart.
                 crate::jailbreak::restore(device, &dir.join("jailbreak"), &choice, ssh, ssh, out)
             }
-            "apps" | "app-data" => restore_apps(device, &dir.join("apps"), apps, part == "apps", source, out),
+            // With the full backup too, the data waits for it: what an app
+            // marks as not to be backed up (Guitar Hero's song packs) isn't
+            // in the full backup, which removes what it hasn't got.
+            "apps" | "app-data" if data_after_full => {
+                if part == "apps" {
+                    restore_apps(device, &dir.join("apps"), apps, true, false, source, out)
+                } else {
+                    writeln!(out, "After the full backup.").map_err(fail)?;
+                    Ok(())
+                }
+            }
+            "apps" | "app-data" => restore_apps(device, &dir.join("apps"), apps, part == "apps", true, source, out),
             "photos" if crate::photodb::applies(device) => crate::photodb::restore(device, &dir.join("photos"), out),
             "photos" => crate::media::import_photos(device, &[dir.join("photos")], true, out),
             "memos" => restore_memos(device, &dir.join("memos"), out),
@@ -492,6 +514,7 @@ fn restore_apps(
     dir: &Path,
     wanted: &[String],
     install: bool,
+    data: bool,
     source: Option<&str>,
     out: &mut impl Write,
 ) -> Result<(), String> {
@@ -544,7 +567,7 @@ fn restore_apps(
         )
         .map_err(fail)?;
     }
-    for data in entries.iter().filter(|p| p.is_dir() && p.to_string_lossy().ends_with(" data")) {
+    for data in entries.iter().filter(|p| data && p.is_dir() && p.to_string_lossy().ends_with(" data")) {
         let name = data.file_name().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
         let Some(id) = bundle_id(name.trim_end_matches(" data")) else { continue };
         if !named(&name, id) {

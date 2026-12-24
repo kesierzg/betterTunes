@@ -43,6 +43,10 @@ pub struct BackupArgs {
     /// Apps to back up, by bundle ID or name (default: all).
     #[arg(long = "app", value_name = "APP")]
     apps: Vec<String>,
+    /// Apps' data: keep their caches too (always with everything), for old
+    /// apps whose servers can't send it again.
+    #[arg(long)]
+    caches: bool,
     /// Jailbreak packages to take (IDs or names, comma-separated; "all").
     #[arg(long, value_delimiter = ',')]
     packages: Vec<String>,
@@ -63,6 +67,7 @@ impl BackupArgs {
             into: None,
             fresh: false,
             apps,
+            caches: false,
             packages: Vec::new(),
             prefs: Vec::new(),
             yes,
@@ -177,6 +182,7 @@ pub fn back_up(
         apps = pick_apps(device)?;
         no_apps = apps.is_empty();
     }
+    crate::apps::keep_caches(args.caches || everything(args));
     for part in parts {
         writeln!(out, "== {} ==", label(part)).map_err(fail)?;
         let _ = out.flush();
