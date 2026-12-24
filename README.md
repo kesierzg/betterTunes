@@ -64,24 +64,24 @@ screen; – not possible there; empty: not tested, or no record of it.
 | Removing unticked songs | ✅ | ✅ | ✅ | | ✅ | ✅ | ✅ |
 | Videos | ✅ | 🟡 | ✅ | | ✅ | ✅ | ✅ |
 | Podcasts, audiobooks | | | ✅ | | | 🟡 | |
-| Ringtones | – | | ✅ | | | 🟡 | |
+| Ringtones | – | | ✅ | | 🟡 | 🟡 | |
 | Play counts back | ✅ | ✅ | ✅ | ✅ | | | |
 | Photos off | – | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | Photos on | ✅ | ✅ | | ✅ | ✅ | ✅ | |
-| New photos copied by `bt watch` | – | ✅ | ✅ | | | ✅ | |
+| New photos copied by `bt watch` | – | ✅ | ✅ | | ✅ | ✅ | |
 | Voice memos | – | ✅ | 🟡 | ✅ | ✅ | – | |
-| Books | – | | 🟡 | | | 🟡 | |
-| Contacts, calendars, bookmarks | ✅ | ✅ | ✅ | | | 🟡 | |
-| Home screen layout | – | ✅ | ✅ | | | 🟡 | |
-| Files | | ✅ | ✅ | | | ✅ | |
+| Books | – | | 🟡 | | 🟡 | 🟡 | |
+| Contacts, calendars, bookmarks | ✅ | ✅ | ✅ | | 🟡 | 🟡 | |
+| Home screen layout | – | ✅ | ✅ | | 🟡 | 🟡 | |
+| Files | | ✅ | ✅ | | ✅ | ✅ | |
 | Device info, rename, clock | | ✅ | ✅ | | ✅ | ✅ | |
-| Full backup | ✅ | ✅ | ✅ | | | ✅ | |
+| Full backup | ✅ | ✅ | ✅ | | ✅ | ✅ | |
 | Full restore | ✅ | ✅ | ✅ | | | ✅ | |
-| Backing up and restoring parts | | ✅ | ✅ | | | ✅ | |
+| Backing up and restoring parts | | ✅ | ✅ | | ✅ | ✅ | |
 | Wi-Fi | – | – | – | ✅ | ✅ | | |
 | Apps: install, back up, data | – | ✅ | | | ✅ | ✅ | |
-| Apps saved decrypted (jailbreak) | – | | | ✅ | | ✅ | |
-| iOS settings, messages, calls, notes, passwords (jailbreak) | | | 🟡 | | | 🟡 | |
+| Apps saved decrypted (jailbreak) | – | | | ✅ | ✅ | ✅ | |
+| iOS settings, messages, calls, notes, passwords (jailbreak) | | | 🟡 | | 🟡 | 🟡 | |
 
 - iPod (3rd generation): songs and playlists synced onto a disk with a
   database iTunes 12.8 wrote.
@@ -742,10 +742,9 @@ USB is used when a device is on both.
 Next:
 
 1. The gaps in [the tested devices](#tested-devices), and iPhone OS 2.x
-2. First sync on iOS 9
-3. iPod classic and later nanos (signed databases)
-4. Linux and older macOS, tested
-5. What's on a device compared with the library
+2. iPod classic and later nanos (signed databases)
+3. Linux and older macOS, tested
+4. What's on a device compared with the library
 
 Later: a desktop app on top of `core`. After 1.0, maybe non-Apple devices
 (Pocket PC, Nokia and Sony Ericsson phones).
