@@ -46,6 +46,30 @@ static int write_plist(CFPropertyListRef list) {
     return 0;
 }
 
+/* A class name for messages (kSecClass values have no C string pointer). */
+static const char *name_of(CFStringRef s) {
+    static char buf[64];
+    if (!s || !CFStringGetCString(s, buf, sizeof buf, kCFStringEncodingUTF8))
+        return "?";
+    return buf;
+}
+
+/* Takes out what a plist can't hold: from iOS 8 every item has an access
+ * control object ("accc"), which made every item fail the plist check and
+ * be left out. The protection class stays, in "pdmn". */
+static void drop_non_plist(CFMutableDictionaryRef item) {
+    CFIndex n = CFDictionaryGetCount(item);
+    const void *keys[n > 0 ? n : 1], *vals[n > 0 ? n : 1];
+    CFDictionaryGetKeysAndValues(item, keys, vals);
+    for (CFIndex i = 0; i < n; i++) {
+        CFTypeID t = CFGetTypeID(vals[i]);
+        if (t != CFStringGetTypeID() && t != CFDataGetTypeID() && t != CFNumberGetTypeID()
+            && t != CFBooleanGetTypeID() && t != CFDateGetTypeID() && t != CFArrayGetTypeID()
+            && t != CFDictionaryGetTypeID())
+            CFDictionaryRemoveValue(item, keys[i]);
+    }
+}
+
 /* Every item of a class, with attributes and data; one by one through
  * persistent references where the system won't return data for a list. */
 static void export_class(CFStringRef cls, CFMutableArrayRef out) {
@@ -86,16 +110,17 @@ static void export_class(CFStringRef cls, CFMutableArrayRef out) {
         }
     }
     if (st == errSecItemNotFound) {
-        fprintf(stderr, "bt-keychain: no %s items\n", CFStringGetCStringPtr(cls, kCFStringEncodingUTF8));
+        fprintf(stderr, "bt-keychain: no %s items\n", name_of(cls));
         return;
     }
     if (st != errSecSuccess || !result || CFGetTypeID(result) != CFArrayGetTypeID()) {
-        fprintf(stderr, "bt-keychain: reading %s items failed (%d)\n", CFStringGetCStringPtr(cls, kCFStringEncodingUTF8), (int)st);
+        fprintf(stderr, "bt-keychain: reading %s items failed (%d)\n", name_of(cls), (int)st);
         return;
     }
     for (CFIndex i = 0; i < CFArrayGetCount(result); i++) {
         CFMutableDictionaryRef item = CFDictionaryCreateMutableCopy(NULL, 0, CFArrayGetValueAtIndex(result, i));
         CFDictionarySetValue(item, kSecClass, cls);
+        drop_non_plist(item);
         /* Only what a plist can hold. */
         if (CFPropertyListIsValid(item, kCFPropertyListBinaryFormat_v1_0))
             CFArrayAppendValue(out, item);
