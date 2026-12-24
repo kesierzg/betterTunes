@@ -808,10 +808,15 @@ struct Downloaded {
 /// going wrong (the connection, the disk here) stops the copy.
 fn download_tree(afc: &mut Afc, root: &str, dest: &Path) -> Result<Downloaded, String> {
     let mut got = Downloaded::default();
+    // Also the links to system-wide preferences that iOS 6 and earlier put
+    // in every app's folder, which the device won't read through and makes
+    // again for each app.
     let skip = |rel: &str| {
         rel.starts_with("tmp")
             || rel.starts_with("Library/Caches")
             || rel.contains("/.com.apple.mobile_container_manager")
+            || rel == "Library/Preferences/.GlobalPreferences.plist"
+            || rel == "Library/Preferences/com.apple.PeoplePicker.plist"
     };
     let relative = |path: &str| {
         path.strip_prefix(root)

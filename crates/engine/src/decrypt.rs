@@ -97,6 +97,24 @@ pub fn ready(ipa: &Path, source: Option<&str>, out: &mut impl Write) -> Result<P
     Ok(decrypted)
 }
 
+/// Whether the app in an IPA is encrypted all through (FairPlay, for the
+/// Apple ID that got it), with no decrypted copy beside it: it opens only
+/// on a device signed in with that Apple ID.
+pub fn needs_apple_id(ipa: &Path) -> Result<bool, String> {
+    let stem = ipa.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    if ipa.with_file_name(format!("{stem} (decrypted).ipa")).is_file() {
+        return Ok(false);
+    }
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(ipa).map_err(fail)?).map_err(fail)?;
+    let b = bundle(&mut zip)?;
+    let mut exe = Vec::new();
+    zip.by_name(&format!("{}{}", b.dir, b.executable))
+        .map_err(fail)?
+        .read_to_end(&mut exe)
+        .map_err(fail)?;
+    Ok(encrypted(&exe) == Some(true) && plain_slices(&exe).is_none())
+}
+
 /// What an IPA's app is: its folder in the archive, bundle ID and
 /// executable.
 pub(crate) struct Bundle {

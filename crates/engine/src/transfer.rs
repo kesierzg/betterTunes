@@ -505,6 +505,7 @@ fn restore_apps(
             || wanted.iter().any(|w| w == id || name.to_lowercase().starts_with(&w.to_lowercase()))
     };
     let mut problems = 0;
+    let mut encrypted: Vec<String> = Vec::new();
     // Apps first, then each one's data.
     if install {
         for ipa in entries.iter().filter(|p| {
@@ -517,13 +518,31 @@ fn restore_apps(
                 continue;
             }
             writeln!(out, "{name}").map_err(fail)?;
-            let done = crate::decrypt::ready(ipa, source, out)
-                .and_then(|file| crate::apps::install_one(device, &file, out));
+            // Without the old device to decrypt on, an encrypted app goes
+            // in as it is: it opens on the same device, or one signed in
+            // with the Apple ID that got it.
+            let as_is = source.is_none() && crate::decrypt::needs_apple_id(ipa).unwrap_or(false);
+            let done = if as_is {
+                encrypted.push(name.clone());
+                crate::apps::install_one(device, ipa, out)
+            } else {
+                crate::decrypt::ready(ipa, source, out).and_then(|file| crate::apps::install_one(device, &file, out))
+            };
             if let Err(e) = done {
                 writeln!(out, "  Not installed: {e}").map_err(fail)?;
                 problems += 1;
             }
         }
+    }
+    if !encrypted.is_empty() {
+        writeln!(
+            out,
+            "{} apps are encrypted for the Apple ID that got them and open once the device is signed in \
+             with it (App Store settings); on the same device they open as before. For another Apple ID, \
+             decrypt them on the old device first (bt apps decrypt).",
+            encrypted.len()
+        )
+        .map_err(fail)?;
     }
     for data in entries.iter().filter(|p| p.is_dir() && p.to_string_lossy().ends_with(" data")) {
         let name = data.file_name().map_or_else(String::new, |s| s.to_string_lossy().into_owned());

@@ -53,6 +53,12 @@ enum DeviceCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Print the device's system log as it's written (ctrl-c stops), or
+    /// for --seconds.
+    Syslog {
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
     /// Copy the device's music, database and artwork (`iTunes_Control`) to
     /// this computer.
     Backup,
@@ -219,6 +225,9 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             }
         };
     }
+    if let DeviceCommand::Syslog { seconds } = &args.command {
+        return Ok(report(syslog(&device, *seconds, out)));
+    }
     if let DeviceCommand::Restart { yes } = &args.command {
         let asked = crate::apps::confirm(
             "Restart the device? With a tethered jailbreak it won't start again by itself",
@@ -348,6 +357,7 @@ pub fn run(args: DeviceArgs, out: &mut impl Write) -> io::Result<ExitCode> {
         | DeviceCommand::FullRestore { .. }
         | DeviceCommand::SetClock
         | DeviceCommand::Restart { .. }
+        | DeviceCommand::Syslog { .. }
         | DeviceCommand::Info { .. }
         | DeviceCommand::Wifi { .. } => {
             unreachable!()
@@ -671,4 +681,43 @@ pub fn timestamp() -> String {
         rem / 60 % 60,
         rem % 60
     )
+}
+
+/// The device's system log (syslog_relay), line by line, until `seconds`
+/// have passed or the connection ends.
+fn syslog(device: &Device, seconds: Option<u64>, out: &mut impl Write) -> Result<(), String> {
+    use std::io::Read;
+    let mut stream = device
+        .start_service("com.apple.syslog_relay")
+        .map_err(|e| e.to_string())?;
+    let end = seconds.map(|s| std::time::Instant::now() + std::time::Duration::from_secs(s));
+    // A watchdog ends the read when the time is up (the stream blocks).
+    if let Some(s) = seconds {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(s));
+            std::process::exit(0);
+        });
+    }
+    let mut buf = [0u8; 4096];
+    let mut line = Vec::new();
+    loop {
+        if end.is_some_and(|e| std::time::Instant::now() >= e) {
+            return Ok(());
+        }
+        let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(());
+        }
+        for &b in &buf[..n] {
+            match b {
+                0 => {}
+                b'\n' => {
+                    writeln!(out, "{}", String::from_utf8_lossy(&line)).map_err(|e| e.to_string())?;
+                    line.clear();
+                }
+                _ => line.push(b),
+            }
+        }
+        let _ = out.flush();
+    }
 }

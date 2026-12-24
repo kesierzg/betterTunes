@@ -227,10 +227,11 @@ bt ipas install NAME|A.ipa ... [--decrypted]   # the newest version the device r
 bt apps archived DIR|A.ipa ...     # which ones the iPhoneOS Obscura collection lacks
 
 # Backups
-bt backup [PART ...]               # full, apps, app-data, photos, memos, music, jailbreak,
-                                   # settings, layout, contacts, calendars, bookmarks,
-                                   # messages, calls, notes, passwords
+bt backup [PART ...]               # everything, or full, apps, app-data, photos, memos,
+                                   # music, media, jailbreak, settings, layout, contacts,
+                                   # calendars, bookmarks, messages, calls, notes, passwords
 bt restore DIR [PART ...]          # put a `bt backup` folder on a device, parts chosen
+                                   # (everything: after a new jailbreak, or on another device)
 bt transfer --from OLD --to NEW [PART ...]   # move to a new phone, apps decrypted on the way
                                    # (or sources, packages, prefs); asks when none given
 bt device full-backup [--into DIR] [--full]
@@ -547,6 +548,37 @@ the new one in an order where each has what it needs:
 `bt backup` (the old phone needn't be there then, but App Store apps that
 are encrypted all through won't open on a phone with another Apple ID).
 
+### Everything into one folder, and back
+
+`bt backup everything --into DIR` saves the whole device into one folder
+on disk; `bt restore DIR everything` puts it back. That's for changing
+the jailbreak on the same device (say, from a tethered one to an
+untethered one on the same iOS version: restore iOS, jailbreak, then
+`bt restore`), or moving to another device, Wi-Fi model or cellular. It
+moves what iTunes can't: apps from outside the App Store (sideloaded,
+Veteris), the jailbreak's sources, tweaks and their settings.
+
+Everything is the full backup (kept in the folder), apps, the media
+folder, the jailbreak and passwords, put back in this order:
+
+1. **jailbreak**: the old jailbreak's packages that the new one hasn't
+   got, over SSH. The new jailbreak's own packages (its untether among
+   them) stay as they are.
+2. **apps**, so that their data has somewhere to go.
+3. **full**: settings, app data, messages, the Camera Roll. The backup's
+   settings are used, and what it doesn't have in the areas it restores is
+   removed. It's the device's own restore, the one iTunes uses for a
+   backup from another model. The device restarts.
+4. **media**: the media folder as it was (music and its database,
+   videos, books, synced photos), only onto the same iOS build. Other
+   versions get their music by syncing it from a library.
+5. **passwords**, after the restart, since the full backup replaced the
+   keychain.
+
+Then the device restarts once more, to load the music database. With a
+tethered jailbreak, `--no-restart` never restarts it: you restart it at
+the end, then put passwords back with `bt restore DIR passwords`.
+
 ### Backups
 
 `bt backup` saves the parts you pick into one folder, by default under
@@ -570,6 +602,8 @@ betterTunes' data folder in `backups/<udid>/<time>`:
   back.
 - **apps**, **app-data**, **photos** and **memos** are what `bt apps
   backup`, `bt photos export` and `bt memos export` save.
+- **media** copies the media folder as it is (resuming where an earlier
+  run stopped); see above.
 - **music** copies only the songs the library doesn't have (matched by the
   library's IDs, then by name, artist, album and length), as "Artist -
   Title" files. `bt device backup` still copies all of `iTunes_Control`.
