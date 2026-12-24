@@ -8,8 +8,9 @@
 //! writes its old copy back, then the files are given to mobile and the
 //! device resprings (no restart). What the device had is saved first.
 //!
-//! Passwords (Wi-Fi, Mail, accounts) stay behind: they're in the keychain,
-//! which is locked to the device. Wallpapers are redrawn for the other
+//! Passwords (Wi-Fi, Mail, accounts) aren't files here: they're in the
+//! keychain, which is locked to the device, and keychain.rs moves them
+//! item by item. Wallpapers are redrawn for the other
 //! screen's size, in the layout of the other device's own wallpaper file.
 
 use bettertunes_device::afc::Afc;
@@ -374,8 +375,12 @@ pub fn load(device: &Device, dir: &Path, only: &[String], yes: bool, out: &mut i
         )
         .map_err(fail)?;
     }
-    writeln!(out, "Passwords (Wi-Fi, Mail, accounts) don't move: they're locked to the old device.")
-        .map_err(fail)?;
+    writeln!(
+        out,
+        "Passwords (Wi-Fi, Mail, accounts) aren't among these settings: the passwords part of \
+         `bt backup` and `bt restore` moves them."
+    )
+    .map_err(fail)?;
     if !yes && !crate::device::confirm("Replace this device's settings and respring it?")? {
         writeln!(out, "Nothing changed.").map_err(fail)?;
         return Ok(());

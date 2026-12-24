@@ -626,8 +626,9 @@ accessibility, learned words and text shortcuts, notifications, wallpapers
 (redrawn for the other screen's size), and Apple apps' settings (Safari,
 Messages, alarms, Weather and Stocks lists, ...). `save` reads them through
 afc2; `load` saves the other phone's first, then puts them in over SSH and
-resprings. Passwords (Wi-Fi, Mail) stay behind: the keychain is locked to
-the phone.
+resprings. Passwords (Wi-Fi, Mail) aren't among them: the keychain is
+locked to the phone, so the `passwords` part of `bt backup`, `bt restore`
+and `bt transfer` moves them one by one over SSH.
 
 App Store apps are encrypted for the Apple ID that bought them. Copied to
 another device (with AppSync), they quit as soon as they open, because
