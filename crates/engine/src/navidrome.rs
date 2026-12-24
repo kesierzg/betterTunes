@@ -1,11 +1,13 @@
 //! Using a Navidrome (Subsonic) server as the library: downloading the
-//! songs a device needs before syncing or converting them.
+//! songs a device needs before syncing, converted by the server where the
+//! device's settings ask for smaller ones.
 
 use crate::push::Event;
 use bettertunes_core::profile::{self, Profile, Settings};
 use bettertunes_core::pull::{Changes, Pending};
-use bettertunes_core::sync::{self, Remap};
-use bettertunes_core::Library;
+use bettertunes_core::subsonic::Wanted;
+use bettertunes_core::sync::{self, Action, Remap};
+use bettertunes_core::{transcode, Library};
 
 /// Downloads the songs `profile` would put on its device that aren't in
 /// the cache yet. Returns the ones that failed, as messages.
@@ -22,10 +24,27 @@ pub fn fetch(
         return vec!["the library is from a Navidrome server that isn't set up any more (`bt library --navidrome URL`)".into()];
     };
     let plan = sync::plan(lib, &profile.selection, profile.conversion, remap, false);
-    let tracks: Vec<_> = plan.items.iter().map(|i| i.track).collect();
+    let there = Settings::load().ok().and_then(|s| s.server_conversion) != Some(false);
+    let cache = match profile::cache_dir() {
+        Ok(c) => c,
+        Err(e) => return vec![e.to_string()],
+    };
+    let wanted: Vec<Wanted> = plan
+        .items
+        .iter()
+        .map(|i| Wanted {
+            track: i.track,
+            converted: match i.action {
+                Action::Convert { to } if there => {
+                    Some((to, transcode::cached_path(&cache, i.track, to)))
+                }
+                _ => None,
+            },
+        })
+        .collect();
     progress(Event::Step("Downloading songs from the server"));
     server
-        .fetch(&tracks, |done, total, _| {
+        .fetch(&wanted, |done, total| {
             if total > 0 {
                 progress(Event::Downloading { done, total });
             }

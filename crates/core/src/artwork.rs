@@ -410,7 +410,10 @@ impl Cache {
     /// for `track` (its persistent ID) under `itunes_artwork`, iTunes'
     /// "Album Artwork" folder.
     pub fn prepare(&self, path: &Path, track: u64, itunes_artwork: Option<&Path>) -> Option<Cover> {
-        let meta = std::fs::metadata(path).ok()?;
+        // A server's song that came converted has only its cover here.
+        let meta = std::fs::metadata(path)
+            .or_else(|_| std::fs::metadata(server_cover(path)))
+            .ok()?;
         let mtime = meta
             .modified()
             .ok()

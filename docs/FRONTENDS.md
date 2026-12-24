@@ -99,7 +99,7 @@ A `*` marks those that talk to a device: they take from a moment to a minute, ar
 
 The library is the one chosen with `bt library`: iTunes, Music, or a Navidrome server.
 
-**`library.info`** → `{path, source, tracks, playlists, aac_rates}`; `source` is `file` or `navidrome`. The first call opens the library, which can take seconds.
+**`library.info`** → `{path, source, tracks, playlists, conversions}`; `source` is `file` or `navidrome`, and `conversions` the formats a device can be set to: `[{id: "lossless", name: "Lossless (songs as they are)"}, {id: "aac-256", ...}, {id: "mp3-192", ...}]`, in the order to offer them. The first call opens the library, which can take seconds.
 
 **`library.reload`** → the same, after reading it again. Call it after a `library` or `pull` job.
 
@@ -127,7 +127,7 @@ betterTunes keeps a profile for each device, also while it's away.
 ```json
 {"device":"...","name":"My iPhone","model":"iPhone 5",
  "storage":{"total":16000000000,"free":8000000000,"music":1000000000},
- "conversion_kbps":0,"remove_others":false,"replaces_music":false,
+ "conversion":"lossless","remove_others":false,"replaces_music":false,
  "selection":{"everything":false,
    "playlists":[{"id":"00000000000000B1","name":"Some List"}],
    "artists":["Some Artist"],
@@ -140,12 +140,12 @@ betterTunes keeps a profile for each device, also while it's away.
 - An album is its name and **album artist, or artist where there's no album artist**. Group your album view the same way. Without `artist` it means every album of that name.
 - `kinds` takes every podcast, audiobook, voice memo or ringtone.
 - `videos` are files and folders outside the library, songs too, as full paths.
-- `conversion_kbps`: 0 converts only what the device can't play; one of `aac_rates` also converts lossless songs and those above that rate.
+- `conversion` is each device's own: an `id` from `conversions`. `lossless` converts only what the device can't play (FLAC to Apple Lossless); the others also convert lossless songs and those above the rate, and leave the rest as they are. With a Navidrome library the server does the converting if it's set up to, so only the small files are downloaded. Songs already on a device stay in the format they have: a new setting is for songs added from then on. Say so next to it.
 - `remove_others` also removes music other libraries put there. `replaces_music` can't be set: it says whether a sync leaves only the selection on the device, which on some devices is always so. **Say so on the screen when it's true.**
 
-**`profile.set`** `{device, selection?, conversion_kbps?, remove_others?}` → the new profile. What you leave out stays, inside `selection` too. A list you give replaces the old one. Nothing happens on the device until a sync.
+**`profile.set`** `{device, selection?, conversion?, remove_others?}` → the new profile. What you leave out stays, inside `selection` too. A list you give replaces the old one. Nothing happens on the device until a sync.
 
-**`plan.get`** `{device, selection?, conversion_kbps?, remove_others?, check_files?}` → what a sync would put on the device. The settings you give are tried out, not saved. It's fast enough to call at every tick of a checkbox.
+**`plan.get`** `{device, selection?, conversion?, remove_others?, check_files?}` → what a sync would put on the device. The settings you give are tried out, not saved. It's fast enough to call at every tick of a checkbox.
 
 ```json
 {"songs":312,"videos":2,"voice_memos":0,"ringtones":0,"playlists":4,"bytes":2100000000,

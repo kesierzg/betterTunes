@@ -15,7 +15,7 @@
 use bettertunes_core::artwork::{self, Format};
 use bettertunes_core::itunesdb::{media, Database, DbPlaylist, DbTrack};
 use bettertunes_core::profile::{self, Profile};
-use bettertunes_core::sync::{self, Action, Remap, Skip};
+use bettertunes_core::sync::{self, Action, Encoding, Remap, Skip};
 use bettertunes_core::transcode::{self, Encoder};
 use bettertunes_core::{hash58, par_map, text, Library, MediaKind, Track, VideoKind};
 use bettertunes_device::afc::{self, Afc};
@@ -430,7 +430,7 @@ pub fn run(
             }
             let id = 100 + tracks.len() as u32;
             db_ids.insert(c.track.persistent_id, id);
-            let mut t = db_track(c.track, id, &c.dest, c.size, c.kbps, now);
+            let mut t = db_track(c.track, id, &c.dest, c.size, c.converted, now);
             t.artwork = covers
                 .get(&c.track.persistent_id)
                 .map(|cover| (0, cover.source_size));
@@ -485,7 +485,7 @@ pub struct Copy<'a> {
     pub source: PathBuf,
     pub dest: String,
     pub size: u64,
-    pub kbps: Option<u32>,
+    pub converted: Option<Encoding>,
 }
 
 /// Converts what the plan needs converted (songs to AAC, videos to
@@ -541,8 +541,8 @@ pub fn prepare_copies<'a>(
         if not_converted.contains(&t.persistent_id) {
             continue;
         }
-        let (source, kbps) = match item.action {
-            Action::Convert { kbps } => (transcode::cached_path(&cache, t, kbps), Some(kbps)),
+        let (source, converted) = match item.action {
+            Action::Convert { to } => (transcode::cached_path(&cache, t, to), Some(to)),
             Action::Copy => (remap.apply(t.location.as_ref().unwrap()), None),
             Action::Video => (transcode::video_path(&cache, t, target), None),
         };
@@ -565,7 +565,7 @@ pub fn prepare_copies<'a>(
             source,
             dest,
             size: meta.len(),
-            kbps,
+            converted,
         });
     }
     Ok(copies)
@@ -920,32 +920,25 @@ pub fn db_track(
     id: u32,
     dest: &str,
     size: u64,
-    kbps: Option<u32>,
+    converted: Option<Encoding>,
     now: u64,
 ) -> DbTrack {
     let ext = dest.rsplit('.').next().unwrap_or_default();
     let video = matches!(ext, "m4v" | "mp4" | "mov");
     let tv = video && t.video_kind_or_guess() == VideoKind::TvShow;
-    let kind = match (ext, kbps) {
+    let kind = match (ext, converted) {
         _ if video => "MPEG-4 video file",
         ("mp3", _) => "MPEG audio file",
         ("wav", _) => "WAV audio file",
         ("aif" | "aiff", _) => "AIFF audio file",
-        (_, Some(sync::ALAC_16)) => "Apple Lossless audio file",
+        (_, Some(Encoding::Alac16)) => "Apple Lossless audio file",
         (_, None) if t.bit_rate.is_some_and(|r| r > 500) => "Apple Lossless audio file",
         _ => "AAC audio file",
     };
-    // Conversion resamples above 48 kHz to 44.1 or 48 kHz.
-    let sample_rate = match (kbps, t.sample_rate) {
-        (Some(_), Some(r)) if r > 48_000 => {
-            if r % 44_100 == 0 {
-                44_100
-            } else {
-                48_000
-            }
-        }
-        (_, r) => r.unwrap_or(44_100),
-    };
+    let sample_rate = converted
+        .and_then(|to| to.resampled(t.sample_rate))
+        .or(t.sample_rate)
+        .unwrap_or(44_100);
     DbTrack {
         id,
         dbid: t.persistent_id,
@@ -972,13 +965,13 @@ pub fn db_track(
         disc_number: t.disc_number.map_or(0, u32::from),
         disc_count: t.disc_count.map_or(0, u32::from),
         year: t.year.unwrap_or(0),
-        bit_rate: match kbps {
+        bit_rate: match converted {
             // Lossless: what the file came to.
-            Some(sync::ALAC_16) => t
+            Some(Encoding::Alac16) => t
                 .duration_ms
                 .filter(|&ms| ms > 0)
                 .map_or(0, |ms| (size * 8 / u64::from(ms)) as u32),
-            _ => kbps.or(t.bit_rate).unwrap_or(0),
+            _ => converted.and_then(Encoding::kbps).or(t.bit_rate).unwrap_or(0),
         },
         sample_rate,
         added: now,
@@ -1075,7 +1068,7 @@ mod tests {
             100,
             "/iTunes_Control/Music/F21/00000000000000AB.m4a",
             9_000_000,
-            Some(256),
+            Some(Encoding::Aac(256)),
             0,
         );
         assert_eq!(d.location, ":iTunes_Control:Music:F21:00000000000000AB.m4a");

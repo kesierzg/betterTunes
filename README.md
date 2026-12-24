@@ -148,7 +148,7 @@ Anything saved from the view goes into `~/Documents/betterTunes/<device>/`.
 | space | choose or unchoose |
 | enter | sync |
 | `/` | search |
-| `c` / `C` | conversion: off, or AAC 128 to 320 kbps |
+| `c` / `C` | format: lossless, or AAC or MP3 at 320 to 128 kbps |
 | `r` | also remove what other libraries put on the device (on/off) |
 | `p` / `P` | convert now / bring device changes back |
 | `v` / `t` | add a video file or folder / set what a folder's videos are |
@@ -178,7 +178,7 @@ bt pair                            # pair a device only betterTunes can reach
 # Music and videos
 bt sync select                     # choose, interactively
 bt sync select -p "Road trip" --artist "Some Artist" --genre Trance
-bt sync convert 256                # off, 128, 160, 192, 224, 256 or 320
+bt sync convert aac-256            # this device's format: lossless, aac-128 to -320, mp3-128 to -320
 bt sync remove-others on           # also remove other libraries' songs (off by default)
 bt sync videos add [--as tv] ~/Movies/TV
 bt sync select --kind podcasts     # also audiobooks, voice-memos (into Voice Memos), ringtones
@@ -285,7 +285,10 @@ ssh -f -N -L /tmp/other.sock:/tmp/bt-relay.sock other-mac
 
 Each device has its own profile: what to sync and how to convert it.
 Playlists are remembered by ID, so renaming one doesn't lose it. Formats the
-devices can't play (FLAC, Ogg) are always converted. Profiles and pairing
+devices can't play are always converted: FLAC to Apple Lossless, Ogg to AAC.
+A Navidrome server converts songs itself if it's set up to, so only the small
+files are downloaded (`bt settings server-conversion off` converts here
+instead). Changing the format doesn't replace songs already on a device. Profiles and pairing
 records live in `~/Library/Application Support/betterTunes`
 (`~/.local/share/bettertunes` on Linux), and converted files in
 `~/Library/Caches/betterTunes` (`~/.cache/bettertunes`).
@@ -698,6 +701,13 @@ Next:
 
 Later: a desktop app on top of `core`. After 1.0, maybe non-Apple devices
 (Pocket PC, Nokia and Sony Ericsson phones).
+
+## Front ends
+
+`bt serve` lets other programs drive betterTunes: graphical apps, web pages,
+plug-ins. It speaks JSON over standard input and output or a Unix socket.
+[docs/FRONTENDS.md](docs/FRONTENDS.md) describes it for anyone who wants to
+write one, and [examples/frontend.py](examples/frontend.py) is a small one.
 
 ## Project layout
 

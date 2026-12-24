@@ -785,14 +785,24 @@ enum SettingsCommand {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Navidrome only: whether the server converts songs for devices set to
+    /// AAC or MP3, so only the small files are downloaded (on by default).
+    /// Off, the originals are downloaded and converted here.
+    ServerConversion {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 fn settings(change: Option<SettingsCommand>, out: &mut impl Write) -> io::Result<ExitCode> {
     let mut s = Settings::load().map_err(io::Error::other)?;
-    if let Some(SettingsCommand::FastTransfers { state }) = change {
-        let on = state == "on";
-        // On is the default: nothing kept for it.
-        s.fast_transfers = (!on).then_some(false);
+    // On is the default: nothing kept for it.
+    let kept = |state: String| (state != "on").then_some(false);
+    if let Some(change) = change {
+        match change {
+            SettingsCommand::FastTransfers { state } => s.fast_transfers = kept(state),
+            SettingsCommand::ServerConversion { state } => s.server_conversion = kept(state),
+        }
         s.save().map_err(io::Error::other)?;
     }
     let on = s.fast_transfers.unwrap_or(true);
@@ -805,6 +815,17 @@ fn settings(change: Option<SettingsCommand>, out: &mut impl Write) -> io::Result
             "off (bt settings fast-transfers on)"
         }
     )?;
+    if s.navidrome.is_some() {
+        writeln!(
+            out,
+            "Songs converted by: {}",
+            if s.server_conversion.unwrap_or(true) {
+                "the Navidrome server"
+            } else {
+                "this computer (bt settings server-conversion on)"
+            }
+        )?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 

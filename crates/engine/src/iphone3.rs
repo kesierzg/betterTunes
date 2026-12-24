@@ -591,7 +591,7 @@ fn sync_with(
                         t.id,
                         &afc_path(&t.location),
                         u64::from(t.size),
-                        c.kbps,
+                        c.converted,
                         now,
                     );
                     fresh.dbid = t.dbid;
@@ -615,7 +615,7 @@ fn sync_with(
                     continue;
                 }
             }
-            let t = push::db_track(c.track, next_id, &c.dest, c.size, c.kbps, now);
+            let t = push::db_track(c.track, next_id, &c.dest, c.size, c.converted, now);
             if itunesdb::media::is_video(t.media_type) {
                 report.videos += 1;
             }

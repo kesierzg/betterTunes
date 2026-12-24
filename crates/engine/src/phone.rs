@@ -979,8 +979,8 @@ pub fn run(
             }
             continue;
         }
-        let (source, kbps) = match actions[&t.persistent_id] {
-            Action::Convert { kbps } => (transcode::cached_path(&cache, t, kbps), Some(kbps)),
+        let (source, converted) = match actions[&t.persistent_id] {
+            Action::Convert { to } => (transcode::cached_path(&cache, t, to), Some(to)),
             _ => (original.clone(), None),
         };
         let extension = source
@@ -988,7 +988,7 @@ pub fn run(
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let Some(audio) = Audio::of(t, &extension, kbps) else {
+        let Some(audio) = Audio::of(t, &extension, converted) else {
             unsendable.insert(
                 t.persistent_id,
                 format!("{}: .{extension} files can't be sent", track_name(t)),
@@ -1007,6 +1007,11 @@ pub fn run(
                 itunes_art
                     .as_deref()
                     .and_then(|d| artwork::from_itunes_cache(d, t.persistent_id))
+            })
+            .or_else(|| {
+                std::fs::read(artwork::server_cover(&original))
+                    .ok()
+                    .filter(|b| !b.is_empty())
             })
             .and_then(jpeg)
             .map(|jpeg| {

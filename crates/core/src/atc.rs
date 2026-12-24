@@ -25,6 +25,7 @@
 //!   - {operation: delete_track | delete_playlist, pid}
 //! ```
 
+use crate::sync::Encoding;
 use crate::{MediaKind, Track, VideoKind};
 use plist::{Date, Dictionary, Value};
 use std::time::SystemTime;
@@ -99,20 +100,16 @@ pub struct Audio {
 
 impl Audio {
     /// For the file at `extension` that will be sent: the track's own file,
-    /// or its conversion to AAC at `converted_kbps`.
-    pub fn of(t: &Track, extension: &str, converted_kbps: Option<u32>) -> Option<Audio> {
-        let rate = match (converted_kbps, t.sample_rate) {
-            // Conversion resamples above 48 kHz.
-            (Some(_), Some(r)) if r > 48_000 => {
-                if r % 44_100 == 0 {
-                    44_100
-                } else {
-                    48_000
-                }
-            }
-            (_, r) => r.unwrap_or(44_100),
+    /// or its conversion.
+    pub fn of(t: &Track, extension: &str, converted: Option<Encoding>) -> Option<Audio> {
+        let rate = converted
+            .and_then(|to| to.resampled(t.sample_rate))
+            .or(t.sample_rate)
+            .unwrap_or(44_100);
+        let lossless = match converted {
+            Some(to) => to == Encoding::Alac16,
+            None => t.bit_rate.is_some_and(|r| r > 500),
         };
-        let lossless = converted_kbps.is_none() && t.bit_rate.is_some_and(|r| r > 500);
         let (format, kind) = match extension.to_ascii_lowercase().as_str() {
             "mp3" if rate >= 32_000 => (301, "MPEG audio file"),
             "mp3" if rate >= 16_000 => (302, "MPEG audio file"),
@@ -126,7 +123,7 @@ impl Audio {
         Some(Audio {
             format,
             kind,
-            bit_rate: converted_kbps.or(t.bit_rate).unwrap_or(0),
+            bit_rate: converted.and_then(Encoding::kbps).or(t.bit_rate).unwrap_or(0),
             sample_rate: rate,
             duration_ms: t.duration_ms.unwrap_or(0),
         })
@@ -537,11 +534,13 @@ mod tests {
         };
         assert_eq!(Audio::of(&lossless, "m4a", None).unwrap().format, 601);
         // Converted: AAC at the target rate, resampled.
-        let converted = Audio::of(&lossless, "m4a", Some(256)).unwrap();
+        let converted = Audio::of(&lossless, "m4a", Some(Encoding::Aac(256))).unwrap();
         assert_eq!(
             (converted.format, converted.bit_rate, converted.sample_rate),
             (502, 256, 48_000)
         );
+        let flac = Audio::of(&lossless, "m4a", Some(Encoding::Alac16)).unwrap();
+        assert_eq!((flac.format, flac.sample_rate), (601, 44_100));
         assert_eq!(Audio::of(&t, "MP3", None).unwrap().format, 301);
         assert_eq!(Audio::of(&t, "flac", None), None);
     }

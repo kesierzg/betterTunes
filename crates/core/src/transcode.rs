@@ -1,9 +1,9 @@
-//! Converting tracks to AAC with the system's encoder: `afconvert` (Apple's
+//! Converting tracks to AAC (or MP3) with the system's encoder: `afconvert` (Apple's
 //! AAC encoder, part of macOS) or `ffmpeg`, preferring its best AAC encoder.
-//! Converted files are cached per bit rate under their persistent ID, so
+//! Converted files are cached per format and bit rate under their persistent ID, so
 //! each track is encoded once.
 
-use crate::sync::{Action, Plan, Remap};
+use crate::sync::{Action, Encoding, Plan, Remap};
 use crate::{Error, Result, Track};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,46 +47,40 @@ impl Encoder {
         }
     }
 
-    /// The best of `encoders` that can read `source`.
-    pub fn pick<'a>(encoders: &'a [Encoder], source: &Path) -> Option<&'a Encoder> {
+    /// The best of `encoders` that can read `source` and make `to`.
+    pub fn pick<'a>(encoders: &'a [Encoder], source: &Path, to: Encoding) -> Option<&'a Encoder> {
         let ext = source
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let ffmpeg_only = FFMPEG_ONLY.contains(&ext.as_str());
+        let ffmpeg_only =
+            FFMPEG_ONLY.contains(&ext.as_str()) || matches!(to, Encoding::Mp3(_));
         encoders
             .iter()
             .find(|e| !(ffmpeg_only && **e == Encoder::AfConvert))
     }
 
-    /// Encodes `source` to AAC at `kbps` into `dest` (an .m4a file), or
-    /// with `kbps` `sync::ALAC_16` to 16-bit Apple Lossless. Writes to a
+    /// Encodes `source` into `dest` (named by [`cached_path`]). Writes to a
     /// temporary file first, so `dest` is never left half-written.
     pub fn convert(
         &self,
         source: &Path,
         dest: &Path,
-        kbps: u32,
+        to: Encoding,
         sample_rate: Option<u32>,
     ) -> Result<()> {
         if let Some(dir) = dest.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = dest.with_extension("part.m4a");
-        let alac = kbps == crate::sync::ALAC_16;
-        // AAC goes up to 48 kHz; resample higher rates to their base rate.
-        // 16-bit lossless for old iPods is always CD's 44.1 kHz.
-        let resample = if alac {
-            Some(44_100)
-        } else {
-            sample_rate
-                .filter(|&r| r > 48_000)
-                .map(|r| if r % 44_100 == 0 { 44_100 } else { 48_000 })
-        };
+        let tmp = dest.with_extension(format!("part.{}", to.extension()));
+        let resample = to.resampled(sample_rate);
         let mut cmd;
-        match self {
-            Encoder::AfConvert if alac => {
+        match (self, to) {
+            (Encoder::AfConvert, Encoding::Mp3(_)) => {
+                return Err(Error::format("afconvert can't make MP3; install ffmpeg"));
+            }
+            (Encoder::AfConvert, Encoding::Alac16) => {
                 // Flag 1: from 16-bit samples.
                 let format = match resample {
                     Some(rate) => format!("alac@{rate}/1"),
@@ -97,7 +91,7 @@ impl Encoder {
                     .arg(source)
                     .arg(&tmp);
             }
-            Encoder::Ffmpeg(_) if alac => {
+            (Encoder::Ffmpeg(_), Encoding::Alac16) => {
                 cmd = Command::new("ffmpeg");
                 cmd.args(["-nostdin", "-hide_banner", "-v", "error", "-y", "-i"])
                     .arg(source)
@@ -107,7 +101,7 @@ impl Encoder {
                 }
                 cmd.args(["-f", "ipod"]).arg(&tmp);
             }
-            Encoder::AfConvert => {
+            (Encoder::AfConvert, Encoding::Aac(kbps)) => {
                 let format = match resample {
                     Some(r) => format!("aac@{r}"),
                     None => "aac".into(),
@@ -119,7 +113,11 @@ impl Encoder {
                     .arg(source)
                     .arg(&tmp);
             }
-            Encoder::Ffmpeg(enc) => {
+            (Encoder::Ffmpeg(enc), Encoding::Aac(kbps) | Encoding::Mp3(kbps)) => {
+                let (enc, container) = match to {
+                    Encoding::Mp3(_) => ("libmp3lame", "mp3"),
+                    _ => (enc.as_str(), "ipod"),
+                };
                 cmd = Command::new("ffmpeg");
                 cmd.args(["-nostdin", "-hide_banner", "-v", "error", "-y", "-i"])
                     .arg(source)
@@ -127,7 +125,7 @@ impl Encoder {
                 if let Some(r) = resample {
                     cmd.args(["-ar", &r.to_string()]);
                 }
-                cmd.args(["-f", "ipod"]).arg(&tmp);
+                cmd.args(["-f", container]).arg(&tmp);
             }
         }
         let out = cmd.output()?;
@@ -153,7 +151,8 @@ pub struct Job<'a> {
     pub track: &'a Track,
     pub source: PathBuf,
     pub dest: PathBuf,
-    pub kbps: u32,
+    /// Not used for videos.
+    pub to: Encoding,
 }
 
 /// The conversions a plan still needs, and how many are already cached.
@@ -161,19 +160,20 @@ pub fn jobs<'a>(plan: &Plan<'a>, cache: &Path, remap: &Remap) -> (Vec<Job<'a>>, 
     let mut todo = Vec::new();
     let mut cached = 0;
     for item in plan.converted() {
-        let (Action::Convert { kbps }, Some(location)) = (item.action, &item.track.location) else {
+        let (Action::Convert { to }, Some(location)) = (item.action, &item.track.location) else {
             continue;
         };
         let source = remap.apply(location);
-        let dest = cached_path(cache, item.track, kbps);
-        if is_fresh(&dest, &source) {
+        let dest = cached_path(cache, item.track, to);
+        // A server's song may have come converted, with no original.
+        if is_fresh(&dest, &source) || (item.track.remote_id.is_some() && dest.is_file()) {
             cached += 1;
         } else {
             todo.push(Job {
                 track: item.track,
                 source,
                 dest,
-                kbps,
+                to,
             });
         }
     }
@@ -198,9 +198,9 @@ pub fn run(
                     let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else {
                         break;
                     };
-                    let result = match Encoder::pick(encoders, &job.source) {
+                    let result = match Encoder::pick(encoders, &job.source, job.to) {
                         Some(enc) => enc
-                            .convert(&job.source, &job.dest, job.kbps, job.track.sample_rate)
+                            .convert(&job.source, &job.dest, job.to, job.track.sample_rate)
                             .map_err(|e| e.to_string()),
                         None => Err(format!(
                             "no encoder here reads {} (install ffmpeg)",
@@ -470,7 +470,7 @@ pub fn video_jobs<'a>(
                 track: item.track,
                 source,
                 dest,
-                kbps: 0,
+                to: Encoding::Aac(0),
             });
         }
     }
@@ -846,17 +846,107 @@ fn video_encoders() -> Vec<&'static str> {
         .collect()
 }
 
-/// Where the converted copy of `track` at `kbps` lives.
-pub fn cached_path(cache: &Path, track: &Track, kbps: u32) -> PathBuf {
-    let folder = if kbps == crate::sync::ALAC_16 {
+/// Where the converted copy of `track` lives.
+pub fn cached_path(cache: &Path, track: &Track, to: Encoding) -> PathBuf {
+    let folder = match to {
         // "alac-16" held copies kept at 48 kHz.
-        "alac-16-44".to_owned()
-    } else {
-        format!("aac-{kbps}")
+        Encoding::Alac16 => "alac-16-44".to_owned(),
+        Encoding::Aac(kbps) => format!("aac-{kbps}"),
+        Encoding::Mp3(kbps) => format!("mp3-{kbps}"),
     };
     cache
         .join(folder)
-        .join(format!("{:016X}.m4a", track.persistent_id))
+        .join(format!("{:016X}.{}", track.persistent_id, to.extension()))
+}
+
+/// What an MP3 or raw (ADTS) AAC file holds, by walking its frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frames {
+    pub mp3: bool,
+    pub sample_rate: u32,
+    pub duration_ms: u64,
+}
+
+impl Frames {
+    /// `None` when it's neither. Counts whole frames only, so a file cut
+    /// short shows by its length.
+    pub fn read(mut bytes: &[u8]) -> Option<Frames> {
+        if let [b'I', b'D', b'3', _, _, _, a, b, c, d, ..] = *bytes {
+            let size = [a, b, c, d].iter().fold(0, |n, &b| n << 7 | usize::from(b & 0x7F));
+            bytes = bytes.get(10 + size..)?;
+        }
+        let first = Self::frame(bytes)?;
+        let mut samples = 0u64;
+        while let Some((mp3, rate, length, count)) = Self::frame(bytes) {
+            if (mp3, rate) != (first.0, first.1) || length > bytes.len() {
+                break;
+            }
+            samples += count;
+            bytes = &bytes[length..];
+        }
+        (samples > 0).then(|| Frames {
+            mp3: first.0,
+            sample_rate: first.1,
+            duration_ms: samples * 1000 / u64::from(first.1),
+        })
+    }
+
+    /// The frame `b` starts with: whether it's MP3, its sample rate, its
+    /// length in bytes and its samples.
+    fn frame(b: &[u8]) -> Option<(bool, u32, usize, u64)> {
+        let &[0xFF, b1, b2, b3, b4, b5, b6, ..] = b else {
+            return None;
+        };
+        if b1 & 0xF6 == 0xF0 {
+            const RATES: [u32; 13] = [
+                96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000,
+                11_025, 8_000, 7_350,
+            ];
+            let rate = *RATES.get(usize::from(b2 >> 2 & 15))?;
+            let length =
+                usize::from(b3 & 3) << 11 | usize::from(b4) << 3 | usize::from(b5 >> 5);
+            return (length > 7).then_some((false, rate, length, 1024 * u64::from((b6 & 3) + 1)));
+        }
+        // Layer III of MPEG-1, -2 or -2.5.
+        if b1 & 0xE6 != 0xE2 {
+            return None;
+        }
+        const V1: [usize; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+        const V2: [usize; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+        let (rates, divide, samples) = match b1 >> 3 & 3 {
+            3 => (V1, 1, 1152),
+            2 => (V2, 2, 576),
+            0 => (V2, 4, 576),
+            _ => return None,
+        };
+        let kbps = *rates.get(usize::from(b2 >> 4)).filter(|&&k| k > 0)?;
+        let rate = [44_100, 48_000, 32_000].get(usize::from(b2 >> 2 & 3))? / divide;
+        let padding = usize::from(b2 >> 1 & 1);
+        let length = samples / 8 * kbps * 1000 / rate as usize + padding;
+        Some((true, rate, length, samples as u64))
+    }
+}
+
+/// Puts raw (ADTS) AAC into an .m4a, without encoding it again.
+pub fn wrap_aac(source: &Path, dest: &Path) -> Result<()> {
+    let tmp = dest.with_extension("part.m4a");
+    let mut cmd;
+    if cfg!(target_os = "macos") && Path::new("/usr/bin/afconvert").exists() {
+        cmd = Command::new("/usr/bin/afconvert");
+        cmd.args(["-f", "m4af", "-d", "0"]).arg(source).arg(&tmp);
+    } else {
+        cmd = Command::new("ffmpeg");
+        cmd.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(source);
+        cmd.args(["-c", "copy", "-f", "ipod"]).arg(&tmp);
+    }
+    let out = cmd.output()?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(Error::format(format!("couldn't make an .m4a: {why}")));
+    }
+    std::fs::rename(&tmp, dest)?;
+    Ok(())
 }
 
 /// Whether a cached copy exists and is no older than its source.
@@ -935,18 +1025,18 @@ mod tests {
         assert_eq!(pcm_format(&alac), Some((24, 96_000)));
         let out = dir.join("out.m4a");
         Encoder::Ffmpeg("aac".into())
-            .convert(&alac, &out, crate::sync::ALAC_16, Some(96_000))
+            .convert(&alac, &out, Encoding::Alac16, Some(96_000))
             .unwrap();
         assert_eq!(pcm_format(&out), Some((16, 44_100)));
         if cfg!(target_os = "macos") {
             Encoder::AfConvert
-                .convert(&wav, &out, crate::sync::ALAC_16, Some(96_000))
+                .convert(&wav, &out, Encoding::Alac16, Some(96_000))
                 .unwrap();
             assert_eq!(pcm_format(&out), Some((16, 44_100)));
             // 48 kHz 16-bit comes down to 44.1 too.
             let w48 = make("b.wav", &["-c:a", "pcm_s16le", "-ar", "48000"]);
             Encoder::AfConvert
-                .convert(&w48, &out, crate::sync::ALAC_16, Some(48_000))
+                .convert(&w48, &out, Encoding::Alac16, Some(48_000))
                 .unwrap();
             assert_eq!(pcm_format(&out), Some((16, 44_100)));
         }
@@ -1014,17 +1104,39 @@ mod tests {
     }
 
     #[test]
+    fn walks_mp3_and_aac_frames() {
+        // MPEG-1 Layer III, 192 kbps, 44.1 kHz: 626 bytes, 1152 samples.
+        let mut mp3 = vec![0u8; 626];
+        mp3[..4].copy_from_slice(&[0xFF, 0xFB, 0xB0, 0]);
+        let mut file = b"ID3\x04\0\0\0\0\0\x03abc".to_vec();
+        file.extend(mp3.repeat(100));
+        let whole = Frames { mp3: true, sample_rate: 44_100, duration_ms: 2612 };
+        assert_eq!(Frames::read(&file), Some(whole));
+        // Cut in the last frame.
+        let cut = Frames::read(&file[..file.len() - 9]).unwrap();
+        assert!(cut.duration_ms < whole.duration_ms);
+        // ADTS, 44.1 kHz, 100 bytes a frame.
+        let mut aac = [0u8; 100];
+        aac[..7].copy_from_slice(&[0xFF, 0xF1, 0x50, 0x80, 0x0C, 0x9F, 0xFC]);
+        let whole = Frames { mp3: false, sample_rate: 44_100, duration_ms: 232 };
+        assert_eq!(Frames::read(&aac.repeat(10)), Some(whole));
+        assert_eq!(Frames::read(b"\0\0\0\x20ftypM4A "), None);
+        assert_eq!(Frames::read(b""), None);
+    }
+
+    #[test]
     fn picks_an_encoder_that_reads_the_source() {
         let both = [Encoder::AfConvert, Encoder::Ffmpeg("aac".into())];
-        assert_eq!(Encoder::pick(&both, Path::new("a.flac")), Some(&both[0]));
-        assert_eq!(Encoder::pick(&both, Path::new("a.OGG")), Some(&both[1]));
-        assert_eq!(Encoder::pick(&both[..1], Path::new("a.opus")), None);
+        assert_eq!(Encoder::pick(&both, Path::new("a.flac"), Encoding::Aac(256)), Some(&both[0]));
+        assert_eq!(Encoder::pick(&both, Path::new("a.OGG"), Encoding::Aac(256)), Some(&both[1]));
+        assert_eq!(Encoder::pick(&both[..1], Path::new("a.opus"), Encoding::Alac16), None);
+        assert_eq!(Encoder::pick(&both, Path::new("a.flac"), Encoding::Mp3(192)), Some(&both[1]));
         let t = Track {
             persistent_id: 0xAB,
             ..Track::default()
         };
         assert_eq!(
-            cached_path(Path::new("/c"), &t, 256),
+            cached_path(Path::new("/c"), &t, Encoding::Aac(256)),
             Path::new("/c/aac-256/00000000000000AB.m4a")
         );
     }

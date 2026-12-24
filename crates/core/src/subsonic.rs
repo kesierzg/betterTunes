@@ -2,7 +2,8 @@
 //!
 //! Songs, playlists, play counts and ratings come from the server's
 //! Subsonic API; the song files are downloaded into the cache when a sync
-//! needs them (`download` gives the original file, untouched). Each track's
+//! needs them: the original, untouched (`download`), or a smaller copy the
+//! server makes (`stream`) for a device set to AAC or MP3. Each track's
 //! `location` is where its download goes, and `remote_id` the server's ID,
 //! so a track whose file isn't there yet is fetched (see [`Server::fetch`]).
 //!
@@ -15,17 +16,40 @@
 //! so they stay the same from one run to the next and differ between
 //! servers.
 
+use crate::sync::Encoding;
+use crate::transcode::Frames;
 use crate::{Error, Library, Playlist, Result, Track};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 const CLIENT: &str = "bettertunes";
 const API: &str = "1.16.1";
 /// Songs fetched per search page.
 const PAGE: usize = 500;
+
+/// Files downloaded at once.
+const DOWNLOADS: usize = 4;
+
+/// A song a device needs, and what to have it converted to, with where that
+/// copy goes.
+#[derive(Debug, Clone)]
+pub struct Wanted<'a> {
+    pub track: &'a Track,
+    pub converted: Option<(Encoding, PathBuf)>,
+}
+
+/// Why a song didn't come converted.
+enum NotConverted {
+    /// The server doesn't make this format.
+    Unsupported,
+    /// Something about this song, or the connection.
+    ThisOne,
+}
 
 /// A server and the account's login token, as saved in the settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -310,67 +334,162 @@ impl Server {
         })
     }
 
-    /// Downloads the original file of every track in `tracks` whose file
-    /// isn't in the cache yet. `progress` hears (done, total, track); it
-    /// returns false to stop. Returns the tracks that failed, with why.
+    /// Downloads what isn't in the cache yet: a song's converted copy, made
+    /// by the server, where one is wanted, else its original file. A song
+    /// whose original is here already is left to be converted here, and so
+    /// is one the server doesn't convert as asked: its original comes down.
+    /// `progress` hears (done, total); it returns false to stop. Returns
+    /// the tracks that failed, with why.
     pub fn fetch<'a>(
         &self,
-        tracks: &[&'a Track],
-        mut progress: impl FnMut(usize, usize, &Track) -> bool,
+        wanted: &[Wanted<'a>],
+        progress: impl Fn(usize, usize) -> bool + Sync,
     ) -> Vec<(&'a Track, String)> {
-        let todo: Vec<&Track> = tracks
+        let here = |p: &Option<PathBuf>| p.as_ref().is_some_and(|p| p.is_file());
+        let todo: Vec<&Wanted> = wanted
             .iter()
-            .copied()
-            .filter(|t| t.remote_id.is_some())
-            .filter(|t| t.location.as_ref().is_some_and(|l| !l.is_file()))
+            .filter(|w| w.track.remote_id.is_some() && w.track.location.is_some())
+            .filter(|w| !here(&w.track.location) && !here(&w.converted.as_ref().map(|c| c.1.clone())))
             .collect();
         let agent = Self::agent();
-        let mut failed = Vec::new();
-        for (i, t) in todo.iter().enumerate() {
-            if !progress(i, todo.len(), t) {
-                break;
-            }
-            let (Some(id), Some(dest)) = (&t.remote_id, &t.location) else {
-                continue;
-            };
-            let result = (|| -> std::io::Result<()> {
-                if let Some(dir) = dest.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                let url = self.endpoint("download", &[("id", id)]);
-                let mut attempt = 0;
-                let reply = loop {
-                    match agent.get(&url).call() {
-                        Ok(r) => break r,
-                        Err(ureq::Error::Transport(_)) if attempt < 2 => {
-                            attempt += 1;
-                            std::thread::sleep(Duration::from_secs(2 * attempt));
-                        }
-                        Err(e) => return Err(std::io::Error::other(short(&e))),
+        let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let (stop, converts) = (AtomicBool::new(false), AtomicBool::new(true));
+        let failed = Mutex::new(Vec::new());
+        let one = |w: &Wanted| -> std::io::Result<()> {
+            if let Some((to, dest)) = &w.converted {
+                if converts.load(Ordering::Relaxed) {
+                    match self.fetch_converted(&agent, w.track, *to, dest) {
+                        Ok(()) => return Ok(()),
+                        // It won't do better with the next song.
+                        Err(NotConverted::Unsupported) => converts.store(false, Ordering::Relaxed),
+                        Err(NotConverted::ThisOne) => {}
                     }
-                };
-                // An error comes back as JSON instead of the file.
-                if reply.content_type().contains("json") {
-                    let body = reply.into_string().unwrap_or_default();
-                    return Err(std::io::Error::other(format!("the server refused: {body}")));
                 }
-                let tmp = dest.with_extension("part");
-                let mut file = std::fs::File::create(&tmp)?;
-                std::io::copy(&mut reply.into_reader(), &mut file)?;
-                drop(file);
-                std::fs::rename(&tmp, dest)
-            })();
-            if let Err(e) = result {
-                failed.push((*t, e.to_string()));
             }
-        }
-        progress(
-            todo.len(),
-            todo.len(),
-            todo.last().copied().unwrap_or(&Track::default()),
-        );
-        self.fetch_covers(&agent, tracks);
+            self.fetch_original(&agent, w.track)
+        };
+        progress(0, todo.len());
+        std::thread::scope(|s| {
+            for _ in 0..DOWNLOADS.min(todo.len()) {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some(w) = todo.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        if let Err(e) = one(w) {
+                            failed.lock().unwrap().push((w.track, e.to_string()));
+                        }
+                        if !progress(done.fetch_add(1, Ordering::Relaxed) + 1, todo.len()) {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        let failed = failed.into_inner().unwrap();
+        let tracks: Vec<&Track> = wanted
+            .iter()
+            .map(|w| w.track)
+            .filter(|t| !failed.iter().any(|(f, _)| f.persistent_id == t.persistent_id))
+            .collect();
+        self.fetch_covers(&agent, &tracks);
         failed
+    }
+
+    fn fetch_original(&self, agent: &ureq::Agent, t: &Track) -> std::io::Result<()> {
+        let (Some(id), Some(dest)) = (&t.remote_id, &t.location) else {
+            return Ok(());
+        };
+        let reply = self.get(agent, &self.endpoint("download", &[("id", id)]))?;
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = dest.with_extension("part");
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::copy(&mut reply.into_reader(), &mut file)?;
+        drop(file);
+        std::fs::rename(&tmp, dest)
+    }
+
+    /// The song as the server converts it. It sends the original when it
+    /// isn't set up for the format, and can't say when it breaks off half
+    /// way, so what comes is checked before it's kept.
+    fn fetch_converted(
+        &self,
+        agent: &ureq::Agent,
+        t: &Track,
+        to: Encoding,
+        dest: &Path,
+    ) -> std::result::Result<(), NotConverted> {
+        let (format, kbps) = match to {
+            Encoding::Aac(k) => ("aac", k),
+            Encoding::Mp3(k) => ("mp3", k),
+            // Servers have no 16-bit Apple Lossless by default.
+            Encoding::Alac16 => return Err(NotConverted::ThisOne),
+        };
+        let id = t.remote_id.as_deref().ok_or(NotConverted::ThisOne)?;
+        let kbps = kbps.to_string();
+        let url = self.endpoint("stream", &[("id", id), ("format", format), ("maxBitRate", &kbps)]);
+        let reply = self.get(agent, &url).map_err(|_| NotConverted::ThisOne)?;
+        // Told by its start, so an original isn't downloaded for nothing.
+        let mut body = reply.into_reader();
+        let mut bytes = Vec::new();
+        let read = |r: &mut dyn std::io::Read, b: &mut Vec<u8>| {
+            r.read_to_end(b).map_err(|_| NotConverted::ThisOne)
+        };
+        read(&mut std::io::Read::take(&mut body, 64), &mut bytes)?;
+        let mp3 = format == "mp3";
+        let tagged = bytes.starts_with(b"ID3");
+        let frame = |mask: u8, is: u8| matches!(bytes[..], [0xFF, b, ..] if b & mask == is);
+        if !(if mp3 { tagged || frame(0xE6, 0xE2) } else { frame(0xF6, 0xF0) }) {
+            return Err(NotConverted::Unsupported);
+        }
+        read(&mut body, &mut bytes)?;
+        let frames = Frames::read(&bytes).ok_or(NotConverted::ThisOne)?;
+        let rate = to.resampled(t.sample_rate).or(t.sample_rate);
+        let enough = u64::from(t.duration_ms.unwrap_or(0)).saturating_sub(2500);
+        if frames.mp3 != mp3
+            || rate.is_some_and(|r| r != frames.sample_rate)
+            || frames.duration_ms < enough
+        {
+            return Err(NotConverted::ThisOne);
+        }
+        (|| -> Result<()> {
+            if let Some(dir) = dest.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = dest.with_extension(if mp3 { "part" } else { "part.aac" });
+            std::fs::write(&tmp, &bytes)?;
+            if mp3 {
+                std::fs::rename(&tmp, dest)?;
+                return Ok(());
+            }
+            let wrapped = crate::transcode::wrap_aac(&tmp, dest);
+            let _ = std::fs::remove_file(&tmp);
+            wrapped
+        })()
+        .map_err(|_| NotConverted::ThisOne)
+    }
+
+    /// Asks for a file, trying again when the connection fails.
+    fn get(&self, agent: &ureq::Agent, url: &str) -> std::io::Result<ureq::Response> {
+        let mut attempt = 0;
+        let reply = loop {
+            match agent.get(url).call() {
+                Ok(r) => break r,
+                Err(ureq::Error::Transport(_)) if attempt < 2 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_secs(2 * attempt));
+                }
+                Err(e) => return Err(std::io::Error::other(short(&e))),
+            }
+        };
+        // An error comes back as JSON instead of the file.
+        if reply.content_type().contains("json") {
+            let body = reply.into_string().unwrap_or_default();
+            return Err(std::io::Error::other(format!("the server refused: {body}")));
+        }
+        Ok(reply)
     }
 
     /// A song's cover from the server, at most `size` pixels wide; `None`
@@ -396,8 +515,12 @@ impl Server {
                 continue;
             };
             let dest = crate::artwork::server_cover(song);
-            if dest.exists() || !song.is_file() {
+            if dest.exists() {
                 continue;
+            }
+            // A song that came converted may be the first thing here.
+            if let Some(dir) = dest.parent() {
+                let _ = std::fs::create_dir_all(dir);
             }
             let url = self.endpoint("getCoverArt", &[("id", id), ("size", "600")]);
             let bytes = match agent.get(&url).call() {
@@ -595,5 +718,86 @@ mod tests {
                 .unwrap()
                 .persistent_id
         );
+    }
+
+    /// A server that answers `stream` with `streamed` and `download` with
+    /// "original"; returns its address and what it was asked for.
+    fn serve(streamed: Vec<u8>) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for mut c in listener.incoming().flatten() {
+                let mut lines = BufReader::new(c.try_clone().unwrap()).lines();
+                let line = lines.next().unwrap().unwrap();
+                lines.find(|l| l.as_ref().is_ok_and(String::is_empty));
+                let what = line.split(['/', '?']).nth(2).unwrap_or_default().to_owned();
+                let (kind, body) = match what.as_str() {
+                    "stream" => ("audio/mpeg", streamed.clone()),
+                    "download" => ("audio/mp4", b"original".to_vec()),
+                    _ => ("application/json", b"{}".to_vec()),
+                };
+                if what == "stream" {
+                    assert!(line.contains("&id=s1&format=mp3&maxBitRate=192"), "{line}");
+                }
+                if what != "getCoverArt" {
+                    log.lock().unwrap().push(what);
+                }
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = c.write_all(&body);
+            }
+        });
+        (url, asked)
+    }
+
+    #[test]
+    fn takes_songs_the_server_converted() {
+        let mut frame = vec![0u8; 626];
+        frame[..4].copy_from_slice(&[0xFF, 0xFB, 0xB0, 0]);
+        let mp3 = frame.repeat(1000); // 26 seconds
+        let dir = std::env::temp_dir().join(format!("bt-served-{}", std::process::id()));
+        let original = b"\0\0\0\x20ftypM4A ".to_vec();
+        // What the server streams, how long the song is, what's asked for,
+        // and whether the converted copy is there at the end.
+        for (i, (streamed, ms, asked, converted)) in [
+            (mp3.clone(), 26_000, vec!["stream"], true),
+            // Broken off half way.
+            (mp3, 60_000, vec!["stream", "download"], false),
+            // Not set up to convert.
+            (original, 26_000, vec!["stream", "download"], false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = dir.join(i.to_string());
+            let (url, log) = serve(streamed);
+            let s = Server { url, ..server() };
+            let t = Track {
+                remote_id: Some("s1".into()),
+                location: Some(dir.join("s1.m4a")),
+                duration_ms: Some(ms),
+                sample_rate: Some(44_100),
+                ..Track::default()
+            };
+            let made = dir.join("mp3-192/s1.mp3");
+            let wanted = [Wanted {
+                track: &t,
+                converted: Some((Encoding::Mp3(192), made.clone())),
+            }];
+            assert!(s.fetch(&wanted, |_, _| true).is_empty());
+            assert_eq!(*log.lock().unwrap(), asked);
+            assert_eq!(made.is_file(), converted);
+            assert_eq!(dir.join("s1.m4a").is_file(), !converted);
+            // Nothing more to ask for the next time.
+            s.fetch(&wanted, |_, _| true);
+            assert_eq!(log.lock().unwrap().len(), asked.len());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

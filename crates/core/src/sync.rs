@@ -4,22 +4,59 @@
 //! The selection is a union: playlists (all their tracks), artists, albums
 //! and genres, or the whole library. Conversion follows iTunes' "Convert
 //! higher bit rate songs to AAC": a track is re-encoded when its bit rate is
-//! above the target or it is lossless. Formats iPods can't play (FLAC, Ogg
-//! and so on) are always converted, at the target rate or 256 kbps.
+//! above the target or it is lossless; MP3 can be the target too. Formats
+//! iPods can't play are always converted: FLAC and other lossless ones to
+//! Apple Lossless when conversion is off, the rest (Ogg...) to AAC.
 
 use crate::{Library, MediaKind, Playlist, Track, VideoKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// Bit rates offered for AAC conversion, in kbit/s.
-pub const AAC_RATES: [u32; 6] = [128, 160, 192, 224, 256, 320];
-/// Rate for formats that must be converted when conversion is off.
+/// Bit rates offered for AAC and MP3, in kbit/s.
+pub const RATES: [u32; 6] = [128, 160, 192, 224, 256, 320];
+/// AAC rate for lossy formats that must be converted when conversion is off.
 pub const FALLBACK_KBPS: u32 = 256;
-/// `Action::Convert { kbps: ALAC_16 }`: lossless still, but 16-bit at
-/// 44.1 kHz (CD quality), for classic iPods, which skip or stutter on
-/// anything higher.
-pub const ALAC_16: u32 = 0;
+
+/// What a song is converted to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Encoding {
+    /// Lossless still, but 16-bit at 44.1 kHz (CD quality): every device
+    /// plays it, while classic iPods skip or stutter on anything higher.
+    Alac16,
+    /// At this many kbit/s.
+    Aac(u32),
+    Mp3(u32),
+}
+
+impl Encoding {
+    /// kbit/s; `None` for lossless, where it depends on the song.
+    pub fn kbps(self) -> Option<u32> {
+        match self {
+            Encoding::Alac16 => None,
+            Encoding::Aac(k) | Encoding::Mp3(k) => Some(k),
+        }
+    }
+
+    /// The converted file's extension.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Encoding::Mp3(_) => "mp3",
+            _ => "m4a",
+        }
+    }
+
+    /// The sample rate to resample to, if a song at `rate` needs it: AAC
+    /// and MP3 go up to 48 kHz here, and higher rates to their base rate.
+    pub fn resampled(self, rate: Option<u32>) -> Option<u32> {
+        match self {
+            Encoding::Alac16 => Some(44_100),
+            _ => rate
+                .filter(|&r| r > 48_000)
+                .map(|r| if r % 44_100 == 0 { 44_100 } else { 48_000 }),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -137,6 +174,70 @@ pub enum Conversion {
     Off,
     /// Re-encode lossless files and anything above this many kbit/s to AAC.
     Aac { kbps: u32 },
+    /// The same, to MP3.
+    Mp3 { kbps: u32 },
+}
+
+impl Conversion {
+    /// Every setting, in the order to offer them.
+    pub fn all() -> Vec<Conversion> {
+        let mut all = vec![Conversion::Off];
+        all.extend(RATES.iter().rev().map(|&kbps| Conversion::Aac { kbps }));
+        all.extend(RATES.iter().rev().map(|&kbps| Conversion::Mp3 { kbps }));
+        all
+    }
+
+    /// "lossless", "aac-256", "mp3-192".
+    pub fn id(self) -> String {
+        match self {
+            Conversion::Off => "lossless".into(),
+            Conversion::Aac { kbps } => format!("aac-{kbps}"),
+            Conversion::Mp3 { kbps } => format!("mp3-{kbps}"),
+        }
+    }
+
+    /// Reads an [`id`](Self::id) or what a person may type: "off",
+    /// "256", "aac 256", "mp3 192k".
+    pub fn parse(s: &str) -> Option<Conversion> {
+        let s = s.trim().to_ascii_lowercase();
+        if ["off", "lossless", "original", "alac"].contains(&s.as_str()) {
+            return Some(Conversion::Off);
+        }
+        let (mp3, rate) = match (s.strip_prefix("mp3"), s.strip_prefix("aac")) {
+            (Some(rate), _) => (true, rate),
+            (_, rate) => (false, rate.unwrap_or(&s)),
+        };
+        let kbps = rate
+            .trim_start_matches(['-', ' '])
+            .trim_end_matches("kbps")
+            .trim_end_matches('k')
+            .trim_end()
+            .parse()
+            .ok()
+            .filter(|k| RATES.contains(k))?;
+        Some(if mp3 {
+            Conversion::Mp3 { kbps }
+        } else {
+            Conversion::Aac { kbps }
+        })
+    }
+
+    /// A few words for a menu.
+    pub fn name(self) -> String {
+        match self {
+            Conversion::Off => "Lossless (songs as they are)".into(),
+            Conversion::Aac { kbps } => format!("AAC {kbps} kbps"),
+            Conversion::Mp3 { kbps } => format!("MP3 {kbps} kbps"),
+        }
+    }
+
+    fn target(self) -> Option<Encoding> {
+        match self {
+            Conversion::Off => None,
+            Conversion::Aac { kbps } => Some(Encoding::Aac(kbps)),
+            Conversion::Mp3 { kbps } => Some(Encoding::Mp3(kbps)),
+        }
+    }
 }
 
 /// Audio formats as far as syncing cares.
@@ -183,7 +284,7 @@ impl Format {
 pub enum Action {
     Copy,
     Convert {
-        kbps: u32,
+        to: Encoding,
     },
     /// A video, rewrapped or re-encoded for the device (see
     /// `transcode::prepare_video`).
@@ -424,24 +525,22 @@ fn decide(
     if check_files && t.remote_id.is_none() && !remap.apply(path).is_file() {
         return Err(Skip::Missing);
     }
-    let action = match (format, conversion) {
+    let action = match (format, conversion.target()) {
         (Format::Video, _) => Action::Video,
-        (Format::Unplayable, Conversion::Off) => Action::Convert {
-            kbps: FALLBACK_KBPS,
+        (Format::Unplayable, None) => Action::Convert {
+            to: if lossless_but_unplayable(path) {
+                Encoding::Alac16
+            } else {
+                Encoding::Aac(FALLBACK_KBPS)
+            },
         },
-        (Format::Unplayable | Format::Lossless, Conversion::Aac { kbps }) => {
-            Action::Convert { kbps }
-        }
-        (Format::Mp3 | Format::Aac, Conversion::Aac { kbps })
-            if t.bit_rate.is_some_and(|r| r > kbps) =>
-        {
-            Action::Convert { kbps }
-        }
+        (Format::Unplayable | Format::Lossless, Some(to)) => Action::Convert { to },
+        (Format::Mp3 | Format::Aac, Some(to)) if t.bit_rate > to.kbps() => Action::Convert { to },
         _ => Action::Copy,
     };
     let size = match action {
         Action::Copy => t.size.unwrap_or(0),
-        Action::Convert { kbps } => estimate_aac_size(t, kbps),
+        Action::Convert { to } => estimate_size(t, to),
         // Re-encoded videos come out around 1.5 Mbit/s; never bigger.
         Action::Video => {
             let encoded = t
@@ -465,6 +564,13 @@ fn as_is(t: &Track, remap: &Remap, check_files: bool) -> Result<(Action, u64), S
     Ok((Action::Copy, t.size.unwrap_or(0)))
 }
 
+/// Lossless formats Apple's devices can't play.
+fn lossless_but_unplayable(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["flac", "ape", "wv"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
 /// Whether a ringtone's file is one devices take as a tone.
 pub fn is_aac_tone(path: &Path) -> bool {
     let ext = path
@@ -475,20 +581,21 @@ pub fn is_aac_tone(path: &Path) -> bool {
     matches!(ext.as_str(), "m4r" | "m4a")
 }
 
-/// Encoded audio at `kbps`, plus 12%: Apple's constrained VBR averages
+/// A song's size once converted. For AAC its bit rate plus 12%: Apple's constrained VBR averages
 /// about 10% above the nominal rate (measured: 1078 MB for a 976 MB nominal
-/// playlist), and the container adds a little.
-pub fn estimate_aac_size(t: &Track, kbps: u32) -> u64 {
-    if kbps == ALAC_16 {
+/// playlist), and the container adds a little. MP3 has a constant rate.
+pub fn estimate_size(t: &Track, to: Encoding) -> u64 {
+    let Some(kbps) = to.kbps() else {
         // At most the size of 16-bit 44.1 kHz stereo PCM; usually ~60%.
         let raw = t.duration_ms.map(|ms| u64::from(ms) * 1411 / 8);
         return match (raw, t.size) {
             (Some(r), Some(s)) => r.min(s),
             (r, s) => r.or(s).unwrap_or(0),
         };
-    }
+    };
+    let percent = if matches!(to, Encoding::Mp3(_)) { 101 } else { 112 };
     match t.duration_ms {
-        Some(ms) => u64::from(ms) * u64::from(kbps) / 8 * 112 / 100,
+        Some(ms) => u64::from(ms) * u64::from(kbps) / 8 * percent / 100,
         None => t.size.unwrap_or(0),
     }
 }
@@ -672,7 +779,7 @@ mod tests {
         let off = plan(&lib, &sel, Conversion::Off, &Remap::default(), false);
         assert_eq!(action(&off, 1), Some(Action::Copy));
         assert_eq!(action(&off, 3), Some(Action::Copy));
-        assert_eq!(action(&off, 4), Some(Action::Convert { kbps: 256 }));
+        assert_eq!(action(&off, 4), Some(Action::Convert { to: Encoding::Alac16 }));
         assert_eq!(action(&off, 6), None);
 
         let aac = plan(
@@ -682,9 +789,9 @@ mod tests {
             &Remap::default(),
             false,
         );
-        assert_eq!(action(&aac, 1), Some(Action::Convert { kbps: 256 }));
+        assert_eq!(action(&aac, 1), Some(Action::Convert { to: Encoding::Aac(256) }));
         assert_eq!(action(&aac, 2), Some(Action::Copy));
-        assert_eq!(action(&aac, 3), Some(Action::Convert { kbps: 256 }));
+        assert_eq!(action(&aac, 3), Some(Action::Convert { to: Encoding::Aac(256) }));
         assert_eq!(action(&aac, 7), Some(Action::Copy));
         let converted = aac
             .items
@@ -692,6 +799,25 @@ mod tests {
             .find(|i| i.track.persistent_id == 1)
             .unwrap();
         assert_eq!(converted.size, 7_168_000);
+
+        let to = Conversion::Mp3 { kbps: 192 };
+        let mp3 = plan(&lib, &sel, to, &Remap::default(), false);
+        let made = Some(Action::Convert { to: Encoding::Mp3(192) });
+        assert_eq!([1, 2, 3, 4].map(|id| action(&mp3, id)), [made; 4]);
+        assert_eq!(action(&mp3, 7), Some(Action::Copy));
+    }
+
+    #[test]
+    fn names_conversions() {
+        for c in Conversion::all() {
+            assert_eq!(Conversion::parse(&c.id()), Some(c));
+        }
+        assert_eq!(Conversion::parse("off"), Some(Conversion::Off));
+        assert_eq!(Conversion::parse("256"), Some(Conversion::Aac { kbps: 256 }));
+        assert_eq!(Conversion::parse("MP3 192k"), Some(Conversion::Mp3 { kbps: 192 }));
+        for bad in ["", "mp3", "aac-100", "ogg-192"] {
+            assert_eq!(Conversion::parse(bad), None, "{bad}");
+        }
     }
 
     #[test]

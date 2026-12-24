@@ -3,7 +3,7 @@
 
 use bettertunes_engine::sync::{self as cli, Seen};
 use bettertunes_core::profile::{self, Profile, Storage};
-use bettertunes_core::sync::{self, AlbumRef, Conversion, PlaylistRef, Remap, Skip, AAC_RATES};
+use bettertunes_core::sync::{self, AlbumRef, Conversion, PlaylistRef, Remap, Skip};
 use bettertunes_core::transcode::{self, Encoder};
 use bettertunes_core::{Library, VideoKind};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -71,9 +71,7 @@ impl Pane {
 
 /// Conversion settings in the order `c` steps through them.
 fn conversions() -> Vec<Conversion> {
-    let mut all = vec![Conversion::Off];
-    all.extend(AAC_RATES.iter().map(|&kbps| Conversion::Aac { kbps }));
-    all
+    Conversion::all()
 }
 
 /// What a row stands for in the selection.
@@ -2013,7 +2011,7 @@ mod tests {
         assert!(s.contains("too much"), "{s}");
 
         // Converting to 128 kbps makes it fit.
-        press(&mut app, &[KeyCode::Char('c')]);
+        press(&mut app, &[KeyCode::Char('c'); 6]);
         let s = screen(&mut app, 90, 16);
         assert!(s.contains("128 kbps AAC"), "{s}");
         assert!(s.contains("fits"), "{s}");

@@ -139,6 +139,11 @@ pub struct Settings {
     /// on unless turned off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_transfers: Option<bool>,
+    /// Whether a Navidrome server converts the songs a device wants
+    /// smaller, so only those are downloaded (`bt settings
+    /// server-conversion`); on unless turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_conversion: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

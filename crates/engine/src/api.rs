@@ -13,7 +13,7 @@
 
 use crate::library::remap;
 use bettertunes_core::profile::{self, Profile, Storage};
-use bettertunes_core::sync::{self, AlbumRef, Conversion, PlaylistRef, Selection, AAC_RATES};
+use bettertunes_core::sync::{self, AlbumRef, Conversion, PlaylistRef, Selection};
 use bettertunes_core::{artwork, transcode, Library, MediaKind, Track, VideoKind};
 use bettertunes_device::{apps::Installer, find_devices, ipod, model_name, Device};
 use serde_json::{json, Value};
@@ -213,7 +213,9 @@ impl Api {
             "source": if server { "navidrome" } else { "file" },
             "tracks": lib.lib.tracks.len(),
             "playlists": lib.lib.playlists.iter().filter(|p| p.is_user()).count(),
-            "aac_rates": AAC_RATES,
+            "conversions": Conversion::all().iter()
+                .map(|c| json!({ "id": c.id(), "name": c.name() }))
+                .collect::<Vec<_>>(),
         }))
     }
 
@@ -544,11 +546,8 @@ fn profile_json(p: &Profile) -> Value {
         ("remove_others", Some(json!(p.remove_others))),
         ("replaces_music", Some(json!(p.replaces_music()))),
         (
-            "conversion_kbps",
-            Some(json!(match p.conversion {
-                Conversion::Off => 0,
-                Conversion::Aac { kbps } => kbps,
-            })),
+            "conversion",
+            Some(json!(p.conversion.id())),
         ),
         (
             "selection",
@@ -575,22 +574,15 @@ fn profile_json(p: &Profile) -> Value {
 /// Changes what `params` names and leaves the rest as it is.
 fn change_profile(profile: &mut Profile, params: &Value, others: &[&str]) -> Result<(), ApiError> {
     let p = Params(params);
-    let mut known = vec!["selection", "conversion_kbps", "remove_others"];
+    let mut known = vec!["selection", "conversion", "remove_others"];
     known.extend(others);
     p.only(&known)?;
     if let Some(on) = p.bool("remove_others")? {
         profile.remove_others = on;
     }
-    if let Some(kbps) = p.number("conversion_kbps")? {
-        profile.conversion = match u32::try_from(kbps).unwrap_or(u32::MAX) {
-            0 => Conversion::Off,
-            kbps if AAC_RATES.contains(&kbps) => Conversion::Aac { kbps },
-            _ => {
-                return Err(ApiError::Params(format!(
-                    "conversion_kbps: 0 (off) or one of {AAC_RATES:?}"
-                )))
-            }
-        };
+    let conversion = |v: &'_ Value| v.as_str().and_then(Conversion::parse);
+    if let Some(c) = p.read("conversion", "an id from library.info's conversions", conversion)? {
+        profile.conversion = c;
     }
     if let Some(s) = p.read("selection", "an object", |v| v.is_object().then_some(v))? {
         change_selection(&mut profile.selection, s)?;
@@ -766,7 +758,7 @@ mod tests {
         };
         let change = json!({
             "device": "x",
-            "conversion_kbps": 256,
+            "conversion": "aac-256",
             "selection": {
                 "playlists": [{ "id": "00000000000000AB", "name": "Some List" }],
                 "albums": [{ "album": "Some Album" }],
@@ -792,7 +784,7 @@ mod tests {
     fn refuses_mistakes() {
         let mut p = Profile::default();
         for bad in [
-            json!({ "conversion_kbps": 100 }),
+            json!({ "conversion": "aac-100" }),
             json!({ "removeOthers": true }),
             json!({ "selection": { "artist": ["x"] } }),
             json!({ "selection": { "kinds": ["music"] } }),

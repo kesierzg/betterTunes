@@ -3,7 +3,7 @@
 
 use bettertunes_core::profile::{self, Profile, Storage};
 use bettertunes_core::sync::{
-    self, Action, AlbumRef, Conversion, Plan, PlaylistRef, Remap, Selection, Skip, AAC_RATES,
+    self, Action, AlbumRef, Conversion, Encoding, Plan, PlaylistRef, Remap, Selection, Skip, RATES,
 };
 use bettertunes_core::transcode::{self, Encoder};
 use bettertunes_core::{Library, MediaKind};
@@ -39,10 +39,12 @@ enum SyncCommand {
         #[command(subcommand)]
         action: VideosCommand,
     },
-    /// Set conversion: `off`, or an AAC bit rate (128, 160, 192, 224, 256 or
-    /// 320). Lossless songs and songs above the rate are converted.
+    /// The format of songs on this device: `lossless` (songs as they are),
+    /// or `aac-256`, `mp3-192` and so on (128, 160, 192, 224, 256 or 320),
+    /// which converts lossless songs and those above the rate. A Navidrome
+    /// server does the converting if it can.
     Convert {
-        #[arg(value_name = "off|KBPS")]
+        #[arg(value_name = "FORMAT")]
         setting: String,
     },
     /// Whether syncing also removes songs and playlists another library put
@@ -184,8 +186,8 @@ pub fn run(
         return Ok(ExitCode::SUCCESS);
     }
     if let SyncCommand::Convert { setting } = &args.command {
-        let Some(conversion) = parse_conversion(setting) else {
-            crate::note!("bt: conversion is `off` or one of {AAC_RATES:?} kbps");
+        let Some(conversion) = Conversion::parse(setting) else {
+            crate::note!("bt: conversion is `lossless`, or `aac-` or `mp3-` and one of {RATES:?}");
             return Ok(ExitCode::FAILURE);
         };
         profile.conversion = conversion;
@@ -381,27 +383,16 @@ pub fn resolve(wanted: Option<&str>, refresh: bool) -> Option<Profile> {
     }
 }
 
-fn parse_conversion(s: &str) -> Option<Conversion> {
-    if s.eq_ignore_ascii_case("off") {
-        return Some(Conversion::Off);
-    }
-    let kbps = s
-        .trim_end_matches("kbps")
-        .trim_end_matches('k')
-        .parse()
-        .ok()?;
-    AAC_RATES
-        .contains(&kbps)
-        .then_some(Conversion::Aac { kbps })
-}
-
 pub fn describe_conversion(c: Conversion) -> String {
     match c {
         Conversion::Off => {
-            "No conversion (only formats the device can't play are converted)".into()
+            "Lossless: songs as they are (only formats the device can't play are converted)".into()
         }
         Conversion::Aac { kbps } => {
             format!("Convert lossless and higher bit rate songs to {kbps} kbps AAC")
+        }
+        Conversion::Mp3 { kbps } => {
+            format!("Convert lossless and higher bit rate songs to {kbps} kbps MP3")
         }
     }
 }
@@ -558,29 +549,18 @@ fn toggle<T: PartialEq>(list: &mut Vec<T>, item: T, remove: bool) {
 fn pick(lib: &Library, profile: &mut Profile) -> io::Result<bool> {
     let host = crate::host::get();
 
-    let mut options = vec!["Keep songs as they are".to_owned()];
-    options.extend(AAC_RATES.iter().map(|r| format!("Convert to {r} kbps AAC")));
-    let current = match profile.conversion {
-        Conversion::Off => 0,
-        Conversion::Aac { kbps } => AAC_RATES
-            .iter()
-            .position(|&r| r == kbps)
-            .map_or(0, |i| i + 1),
-    };
+    let all = Conversion::all();
+    let options: Vec<String> = all.iter().map(|c| c.name()).collect();
+    let current = all.iter().position(|c| *c == profile.conversion).unwrap_or(0);
     let Some(choice) = host.choose_one(
-        "Conversion (applies to lossless and higher bit rate songs)",
+        "Format on this device (AAC and MP3 apply to lossless and higher bit rate songs)",
         &options,
         current,
     )?
     else {
         return Ok(false);
     };
-    profile.conversion = match choice {
-        0 => Conversion::Off,
-        i => Conversion::Aac {
-            kbps: AAC_RATES[i - 1],
-        },
-    };
+    profile.conversion = all[choice];
 
     let playlists: Vec<_> = lib.playlists.iter().filter(|p| p.is_user()).collect();
     let size_of = |sel: &Selection| {
@@ -757,9 +737,9 @@ fn summary(
     }
     writeln!(out, "Does NOT fit: {} too much.", size(total - room))?;
     // Show what lower bit rates would do.
-    for &kbps in AAC_RATES.iter().rev() {
+    for &kbps in RATES.iter().rev() {
         let current = match profile.conversion {
-            Conversion::Aac { kbps: k } => k,
+            Conversion::Aac { kbps: k } | Conversion::Mp3 { kbps: k } => k,
             Conversion::Off => u32::MAX,
         };
         if kbps >= current {
@@ -784,10 +764,11 @@ fn list_tracks(plan: &Plan, out: &mut impl Write) -> io::Result<()> {
     for item in &plan.items {
         let action = match item.action {
             Action::Copy => "copy       ".to_owned(),
-            Action::Convert {
-                kbps: sync::ALAC_16,
-            } => "alac 16-bit".to_owned(),
-            Action::Convert { kbps } => format!("aac {kbps:<7}"),
+            Action::Convert { to } => match to {
+                Encoding::Alac16 => "alac 16-bit".to_owned(),
+                Encoding::Aac(kbps) => format!("aac {kbps:<7}"),
+                Encoding::Mp3(kbps) => format!("mp3 {kbps:<7}"),
+            },
             Action::Video => "video      ".to_owned(),
         };
         writeln!(

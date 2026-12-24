@@ -31,7 +31,7 @@ use bettertunes_core::artwork::{self, Format};
 use bettertunes_core::itunesdb::{self, Database, DbPlaylist, DbTrack, Update};
 use bettertunes_core::profile::{self, Profile};
 use bettertunes_core::pull::{Pending, PhoneStats, Plays, Seen};
-use bettertunes_core::sync::{self, Action, Remap, Skip};
+use bettertunes_core::sync::{self, Action, Encoding, Remap, Skip};
 use bettertunes_core::transcode::{self, Encoder};
 use bettertunes_core::{par_map, text, Library, Track};
 use bettertunes_device::ipod::{self, Ipod};
@@ -373,9 +373,9 @@ fn lossless_to_16_bit(plan: &mut sync::Plan, remap: &Remap) -> usize {
         };
         if bits > 16 || rate > 44_100 {
             item.action = Action::Convert {
-                kbps: sync::ALAC_16,
+                to: Encoding::Alac16,
             };
-            item.size = sync::estimate_aac_size(item.track, sync::ALAC_16);
+            item.size = sync::estimate_size(item.track, Encoding::Alac16);
             changed += 1;
         }
     }
@@ -548,7 +548,7 @@ pub fn run(
         /// Relative to the mount point.
         dest: String,
         size: u64,
-        kbps: Option<u32>,
+        converted: Option<Encoding>,
     }
     let mut copies = Vec::new();
     for item in &c.add {
@@ -556,8 +556,8 @@ pub fn run(
         if failed.contains(&t.persistent_id) {
             continue;
         }
-        let (source, kbps) = match item.action {
-            Action::Convert { kbps } => (transcode::cached_path(&cache, t, kbps), Some(kbps)),
+        let (source, converted) = match item.action {
+            Action::Convert { to } => (transcode::cached_path(&cache, t, to), Some(to)),
             Action::Copy => (remap.apply(t.location.as_ref().unwrap()), None),
             Action::Video => (
                 transcode::video_path(&cache, t, transcode::VideoTarget::SD),
@@ -581,7 +581,7 @@ pub fn run(
             source,
             dest: format!("{MUSIC}/{folder}/{:016X}.{ext}", t.persistent_id),
             size: meta.len(),
-            kbps,
+            converted,
         });
     }
 
@@ -681,7 +681,7 @@ pub fn run(
             next_id,
             &format!("/{}", copy.dest),
             copy.size,
-            copy.kbps,
+            copy.converted,
             now,
         );
         t.artwork = covers
