@@ -238,7 +238,7 @@ bt device full-restore [--from DIR] [--source UDID]   # asks about a backup firs
 bt jailbreak list [--all]
 bt jailbreak backup DIR [--only sources,packages,prefs] [--packages ...] [--prefs ...]
 bt jailbreak restore DIR [--ssh]   # --ssh: install now with dpkg and respring (tethered)
-bt jailbreak setup DIR|FILE.deb    # afc2 and AppSync Unified over SSH
+bt jailbreak setup [DIR|FILE.deb|FILE.tar ...]   # OpenSSH, afc2, AppSync Unified; no network needed
 bt jailbreak ssh [COMMAND]         # a root shell or command over USB
 bt jailbreak settings save DIR | load DIR [--only general,sounds,...]   # move settings to a new phone
 
@@ -597,7 +597,22 @@ resprings instead. `bt jailbreak setup` installs afc2 and AppSync Unified
 the same way, from a jailbreak backup or .deb files; where lockdownd no
 longer starts services the old way (iOS 6 put on newer hardware), it makes
 afc2 an XPC service like afc. The root password is asked by ssh (or taken
-from `BT_SSH_PASSWORD`). On such devices, when the installation service
+from `BT_SSH_PASSWORD`).
+
+A device that has no SSH yet gets OpenSSH (and OpenSSL) first, with no
+network, as Legacy-iOS-Kit does it. The packages go into Cydia's AutoInstall
+folder, and Cydia installs them as the device starts. With afc2, bt copies
+them there and restarts the device, twice if launchd only starts sshd the
+second time. Without afc2 either (iPhone OS 2 and 3), bt backs the device up,
+adds the packages to that backup and restores it, so the device's data stays as
+it was. The device checks a backup only against the SHA-1 hashes in its manifest, which bt
+recomputes. That way has worked once, on an iPhone 3G with iPhone OS 3.1.3; three later tries
+on the same phone put nothing on it, and why isn't known yet. The OpenSSH packages come from what you name (a .deb, a backup
+folder, or a .tar of .debs) or, by default, from Legacy-iOS-Kit's
+`resources/jailbreak/sshdeb.tar`. From iOS 4 on, a device with neither SSH nor
+afc2 has to get one of them from Cydia first. `bt device restart` restarts a
+device. Before iOS 4 that only works on a jailbroken device with OpenSSH, and
+it goes over SSH. On such devices, when the installation service
 doesn't start, `bt apps install` and `restore-data` use SSH too: IPA
 Installer Console (`installipa`) installs, and data goes into the app's
 folder.
@@ -666,11 +681,8 @@ executable back decrypted. The decrypted IPA then holds the slice the device
 ran (armv6 on those), which opens on every 32-bit device. Apps that are armv7
 only don't install on an armv6 device in the first place.
 
-A device with no SSH yet gets it without a network the way Legacy-iOS-Kit does
-it: copy OpenSSH's .deb into Cydia's AutoInstall folder
-(`bt files --root put openssh.deb --to /var/root/Media/Cydia/AutoInstall`) and
-run `bt device restart` twice. Cydia installs the package as the device
-starts, and launchd loads sshd at the next start.
+A device with no SSH yet gets it from `bt jailbreak setup` (see Jailbreak), with no
+network needed.
 
 `--data` also saves each app's data, as a tar file in `DIR/data`. `--delete`
 removes each app from the device once both its IPAs are saved and read back

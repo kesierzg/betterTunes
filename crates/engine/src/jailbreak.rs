@@ -66,17 +66,20 @@ enum JailbreakCommand {
         #[arg(long)]
         ssh: bool,
     },
-    /// Install afc2 and AppSync Unified over SSH, on a jailbroken device
-    /// that has OpenSSH but not those. afc2 gives betterTunes the whole
-    /// filesystem (for jailbreak backups and restores), AppSync lets apps
-    /// backed up from another device install. The packages come from a
-    /// jailbreak backup of another device (`backup ... --packages all`) or
-    /// from .deb files. The device isn't restarted: only the daemons that
-    /// load them are. Asks for the device's root password (`alpine` unless
+    /// Install OpenSSH, afc2 and AppSync Unified on a jailbroken device,
+    /// with no network. afc2 gives betterTunes the whole filesystem (for
+    /// jailbreak backups and restores), AppSync lets apps backed up from
+    /// another device install. A device without SSH gets OpenSSH (and
+    /// OpenSSL) first: through afc2 into Cydia's AutoInstall folder and a
+    /// restart, or, with no afc2 either (iPhone OS 2 and 3), inside a
+    /// backup of the device restored to it. The rest goes over SSH, with no
+    /// restart. The packages come from jailbreak backups of another device
+    /// (`backup ... --packages all`), .deb files, or tar files of them
+    /// (Legacy-iOS-Kit's resources/jailbreak/sshdeb.tar, used by default
+    /// for OpenSSH). Asks for the device's root password (`alpine` unless
     /// changed; or set BT_SSH_PASSWORD).
     Setup {
-        /// Jailbreak backup folders or .deb files to take the packages from.
-        #[arg(required = true)]
+        /// Jailbreak backup folders, .deb files or tar files of them.
         from: Vec<PathBuf>,
         /// Install without asking.
         #[arg(long)]
@@ -104,6 +107,9 @@ const SETUP_PACKAGES: &[(&str, &str)] = &[
     ("com.saurik.afc2d", "afc2"),
     ("ai.akemi.appsyncunified", "AppSync Unified"),
 ];
+
+/// What a device without SSH gets first, in this order.
+const SSH_PACKAGES: &[(&str, &str)] = &[("openssl", "OpenSSL"), ("openssh", "OpenSSH")];
 
 #[derive(Args, Clone, Default)]
 pub struct ChoiceArgs {
@@ -1144,43 +1150,247 @@ fn finish_over_ssh(
 
 /// `setup`: afc2 and AppSync Unified installed over SSH.
 fn setup(device: &Device, from: &[PathBuf], yes: bool, out: &mut impl Write) -> Result<(), String> {
+    let temp = std::env::temp_dir().join(format!("bt-setup-{}", std::process::id()));
+    let result = setup_from(device, from, &temp, yes, out);
+    let _ = std::fs::remove_dir_all(&temp);
+    result
+}
+
+/// The packages bt sets up that are in `from` (backup folders, .debs, tar
+/// files of .debs, which are unpacked into `temp`), by package ID; later
+/// ones win.
+fn setup_packages(from: &[PathBuf], temp: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let wanted = |id: &str| SETUP_PACKAGES.iter().chain(SSH_PACKAGES).any(|(w, _)| *w == id);
     let mut debs: Vec<(String, PathBuf)> = Vec::new();
+    let mut add = |id: String, path: PathBuf| {
+        debs.retain(|(have, _)| *have != id);
+        debs.push((id, path));
+    };
     for path in from {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if path.is_dir() {
             let manifest: Dictionary = plist::from_file(path.join(MANIFEST))
                 .map_err(|e| format!("{}: not a jailbreak backup ({e})", path.display()))?;
             for v in manifest.get("Packages").and_then(Value::as_array).into_iter().flatten() {
                 let Some(d) = v.as_dictionary() else { continue };
                 let get = |k: &str| d.get(k).and_then(Value::as_string).unwrap_or("");
-                if let Some((id, _)) = SETUP_PACKAGES.iter().find(|(id, _)| *id == get("ID")) {
-                    if !debs.iter().any(|(have, _)| have == id) {
-                        debs.push((id.to_string(), path.join("packages").join(get("File"))));
-                    }
+                if wanted(get("ID")) {
+                    add(get("ID").to_owned(), path.join("packages").join(get("File")));
+                }
+            }
+        } else if name.ends_with(".tar") && path.is_file() {
+            // Named id_version_arch.deb inside, maybe after an order
+            // number ("2-openssh_...").
+            let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut tar = tar::Archive::new(file);
+            std::fs::create_dir_all(temp).map_err(fail)?;
+            for entry in tar.entries().map_err(fail)? {
+                let mut entry = entry.map_err(fail)?;
+                let inner = entry.path().map_err(fail)?.to_string_lossy().into_owned();
+                let base = inner.rsplit('/').next().unwrap_or("").to_owned();
+                if !base.ends_with(".deb") {
+                    continue;
+                }
+                let id = deb_id(&base);
+                if wanted(&id) {
+                    let to = temp.join(&base);
+                    entry.unpack(&to).map_err(fail)?;
+                    add(id, to);
                 }
             }
         } else {
-            // Named id_version_arch.deb, as package managers save them.
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !name.ends_with(".deb") || !path.is_file() {
-                return Err(format!("{}: not a .deb file or backup folder", path.display()));
+                return Err(format!("{}: not a .deb or .tar file or backup folder", path.display()));
             }
-            let id = name.split('_').next().unwrap_or(name).trim_end_matches(".deb").to_owned();
-            debs.retain(|(have, _)| *have != id);
-            debs.push((id, path.clone()));
+            add(deb_id(name), path.clone());
         }
     }
+    Ok(debs)
+}
+
+/// A package ID from a .deb's name, `[N-]id_version_arch.deb`.
+fn deb_id(name: &str) -> String {
+    let name = name.trim_end_matches(".deb");
+    let name = match name.split_once('-') {
+        Some((n, rest)) if n.chars().all(|c| c.is_ascii_digit()) => rest,
+        _ => name,
+    };
+    name.split('_').next().unwrap_or(name).to_owned()
+}
+
+/// Gets OpenSSH (`debs`, OpenSSL first) onto a device that has no SSH,
+/// with no network, the way Legacy-iOS-Kit does: into Cydia's AutoInstall
+/// folder, whose packages Cydia installs as the device starts. Through afc2
+/// when it's there; otherwise (iPhone OS 2 and 3) inside a backup of the
+/// device, restored to it (see backup1::add_files). Returns the device
+/// once SSH answers.
+fn install_ssh(
+    device: &Device,
+    debs: &[(String, PathBuf)],
+    temp: &Path,
+    yes: bool,
+    out: &mut impl Write,
+) -> Result<Device, String> {
+    let via_afc2 = root_fs(device).is_ok();
+    let major = crate::apps::ios_major(device);
+    if !via_afc2 && !(1..4).contains(&major) {
+        return Err("the device has neither SSH nor afc2, and from iOS 4 on bt can't put packages on it \
+                    without one of them: install OpenSSH or afc2 from Cydia"
+            .into());
+    }
+    let names: Vec<&str> = debs
+        .iter()
+        .map(|(id, _)| SSH_PACKAGES.iter().find(|(s, _)| s == id).map_or(id.as_str(), |(_, n)| *n))
+        .collect();
+    let names = names.join(" and ");
+    if via_afc2 {
+        writeln!(
+            out,
+            "The device has no SSH. {names} go into Cydia's AutoInstall folder through afc2, then the \
+             device restarts, Cydia installs them as it starts, and the device restarts once more \
+             for sshd to start."
+        )
+        .map_err(fail)?;
+    } else {
+        writeln!(
+            out,
+            "The device has no SSH or afc2. It's backed up, {names} are added to that backup (for \
+             Cydia's AutoInstall folder) and it's restored, so its data stays as it is now. It \
+             restarts at the end, Cydia installs them as it starts, and it restarts once more for \
+             sshd to start."
+        )
+        .map_err(fail)?;
+    }
+    if !yes && !crate::device::confirm("Go ahead? (With a tethered jailbreak, the device won't start again by itself)")? {
+        return Err("nothing changed".into());
+    }
+    let files: Vec<(String, Vec<u8>)> = debs
+        .iter()
+        .enumerate()
+        .map(|(i, (id, path))| {
+            let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok((format!("{}-{id}.deb", i + 1), data))
+        })
+        .collect::<Result<_, String>>()?;
+    let mut files = files;
+    files.push((format!("{}-org.bettertunes.restart.deb", files.len() + 1), restart_deb()?));
+    let mut restarted = false;
+    if via_afc2 {
+        let mut afc = root_fs(device)?;
+        ensure_dirs(&mut afc, AUTO_INSTALL)?;
+        for (name, data) in &files {
+            afc.write_file(&format!("{AUTO_INSTALL}/{name}"), &data[..]).map_err(fail)?;
+        }
+        restarted = device.restart().is_ok();
+        if !restarted {
+            writeln!(out, "Restart the device now (hold the power button, then slide to power off and \
+                           start it again).")
+                .map_err(fail)?;
+        }
+    } else {
+        use bettertunes_device::backup1;
+        let dir = temp.join("backup");
+        // As iTunes does, and bt's full backups and restores: inside a sync
+        // session, with its lock held.
+        let mut afc = Afc::new(device.start_service(bettertunes_device::afc::SERVICE).map_err(fail)?);
+        writeln!(out, "Backing the device up...").map_err(fail)?;
+        let lock = crate::push::begin(device, &mut afc).map_err(fail)?;
+        let backed = backup1::backup(device, &dir, |_| ());
+        let _ = crate::push::end(device, &mut afc, lock);
+        backed.map_err(|e| format!("backing up: {e}"))?;
+        let paths: Vec<String> = files.iter().map(|(name, _)| format!("Media/Cydia/AutoInstall/{name}")).collect();
+        let extras: Vec<backup1::Extra> = files
+            .iter()
+            .zip(&paths)
+            .map(|((_, data), path)| backup1::Extra {
+                domain: "RootDomain",
+                path,
+                data,
+                mode: 0o644,
+                owner: 0,
+            })
+            .collect();
+        backup1::add_files(&dir, &extras).map_err(fail)?;
+        writeln!(out, "Restoring it with {names}...").map_err(fail)?;
+        let flags = backup1::RestoreFlags { notify_springboard: true, preserve_settings: true };
+        let lock = crate::push::begin(device, &mut afc).map_err(fail)?;
+        let restored = backup1::restore(device, &dir, flags, |_| ());
+        let _ = crate::push::end(device, &mut afc, lock);
+        restored.map_err(|e| format!("restoring: {e}"))?;
+    }
+    writeln!(out, "Waiting for the device to start twice and answer on SSH (a few minutes)...").map_err(fail)?;
+    let _ = out.flush();
+    if let Some(d) = crate::ssh::wait(&device.udid, 600) {
+        return Ok(d);
+    }
+    // launchd may have read its daemons before Cydia installed sshd's: it
+    // does at the next start.
+    if restarted {
+        if let Some(d) = crate::device::pick(Some(&device.udid)) {
+            if d.restart().is_ok() {
+                writeln!(out, "Restarting once more, for launchd to start sshd...").map_err(fail)?;
+                if let Some(d) = crate::ssh::wait(&device.udid, 600) {
+                    return Ok(d);
+                }
+            }
+        }
+    }
+    Err("SSH doesn't answer: restart the device by hand and run this again (Cydia may have \
+         installed OpenSSH, and sshd starts at the next start)"
+        .into())
+}
+
+/// Legacy-iOS-Kit's OpenSSH and OpenSSL, where it usually is.
+fn default_ssh_packages() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let tar = Path::new(&home).join("Legacy-iOS-Kit/resources/jailbreak/sshdeb.tar");
+    tar.is_file().then_some(tar)
+}
+
+fn setup_from(device: &Device, from: &[PathBuf], temp: &Path, yes: bool, out: &mut impl Write) -> Result<(), String> {
+    let mut debs = setup_packages(from, temp)?;
+    let mut reconnected = None;
+    if !crate::ssh::available(device) {
+        let mut ssh: Vec<(String, PathBuf)> = Vec::new();
+        for (id, _) in SSH_PACKAGES {
+            if let Some(i) = debs.iter().position(|(have, _)| have == id) {
+                ssh.push(debs.remove(i));
+            }
+        }
+        if !ssh.iter().any(|(id, _)| id == "openssh") {
+            if let Some(tar) = default_ssh_packages() {
+                let more = setup_packages(&[tar], &temp.join("default"))?;
+                for (id, _) in SSH_PACKAGES {
+                    if !ssh.iter().any(|(have, _)| have == id) {
+                        ssh.extend(more.iter().filter(|(have, _)| have == id).cloned());
+                    }
+                }
+            }
+        }
+        if !ssh.iter().any(|(id, _)| id == "openssh") {
+            return Err("the device has no SSH, and no OpenSSH package was given: name its .deb, or \
+                        Legacy-iOS-Kit's resources/jailbreak/sshdeb.tar"
+                .into());
+        }
+        reconnected = Some(install_ssh(device, &ssh, temp, yes, out)?);
+    } else {
+        debs.retain(|(id, _)| !SSH_PACKAGES.iter().any(|(s, _)| s == id));
+    }
+    let device = reconnected.as_ref().unwrap_or(device);
     let missing: Vec<&str> = SETUP_PACKAGES
         .iter()
         .filter(|(id, _)| !debs.iter().any(|(have, _)| have == id))
         .map(|(_, name)| *name)
         .collect();
     if debs.is_empty() {
+        if reconnected.is_some() {
+            writeln!(out, "Done: SSH works. (No afc2 or AppSync Unified package given, so they weren't installed.)")
+                .map_err(fail)?;
+            return Ok(());
+        }
         return Err("no afc2 or AppSync Unified package there (a jailbreak backup made with \
                     `--packages all`, or their .deb files)"
             .into());
-    }
-    if !crate::ssh::available(device) {
-        return Err("the device doesn't answer on its SSH port (install OpenSSH on it from Cydia)".into());
     }
     for (id, path) in &debs {
         writeln!(out, "Install {id} from {}", path.display()).map_err(fail)?;
@@ -1415,12 +1625,6 @@ fn ensure_dirs(afc: &mut Afc, path: &str) -> Result<(), String> {
 
 /// A package with no files whose install script gives `paths` to mobile.
 fn owner_fix_deb(paths: &[String]) -> Result<Vec<u8>, String> {
-    let version = crate::push::unix_now();
-    let control = format!(
-        "Package: org.bettertunes.prefs-owner\nName: betterTunes preferences owner\n\
-         Version: {version}\nArchitecture: iphoneos-arm\nSection: System\n\
-         Maintainer: betterTunes\nDescription: Gives restored preference files back to mobile.\n"
-    );
     let quoted: Vec<String> = paths
         .iter()
         .map(|p| format!("'{}'", p.replace('\'', "'\\''")))
@@ -1428,6 +1632,35 @@ fn owner_fix_deb(paths: &[String]) -> Result<Vec<u8>, String> {
     let postinst = format!(
         "#!/bin/sh\nchown mobile:mobile {} 2>/dev/null\nexit 0\n",
         quoted.join(" ")
+    );
+    script_deb(
+        "org.bettertunes.prefs-owner",
+        "betterTunes preferences owner",
+        "Gives restored preference files back to mobile.",
+        &postinst,
+    )
+}
+
+/// A package that restarts the device once Cydia has installed what was
+/// queued with it, and takes itself off again. launchd reads its daemons
+/// before Cydia installs anything, so sshd only starts at the next start;
+/// before iOS 4 nothing else can restart a device with no SSH.
+fn restart_deb() -> Result<Vec<u8>, String> {
+    script_deb(
+        "org.bettertunes.restart",
+        "betterTunes restart",
+        "Restarts the device once Cydia has installed the packages queued with it.",
+        "#!/bin/sh\n( sleep 90; dpkg -r org.bettertunes.restart; reboot ) </dev/null >/dev/null 2>&1 &\nexit 0\n",
+    )
+}
+
+/// A package with no files, only an install script.
+fn script_deb(id: &str, name: &str, description: &str, postinst: &str) -> Result<Vec<u8>, String> {
+    let version = crate::push::unix_now();
+    let control = format!(
+        "Package: {id}\nName: {name}\n\
+         Version: {version}\nArchitecture: iphoneos-arm\nSection: System\n\
+         Maintainer: betterTunes\nDescription: {description}\n"
     );
     let mut tar = dpkg::tar_gz(Vec::new());
     let add = |tar: &mut dpkg::TarGz<Vec<u8>>, name: &str, kind, mode| {
@@ -1466,6 +1699,20 @@ fn owner_fix_deb(paths: &[String]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_ids_from_deb_names() {
+        assert_eq!(deb_id("2-openssh_6.7p1-13_iphoneos-arm.deb"), "openssh");
+        assert_eq!(deb_id("com.saurik.afc2d_1.2_iphoneos-arm.deb"), "com.saurik.afc2d");
+        assert_eq!(deb_id("ai.akemi.appsyncunified.deb"), "ai.akemi.appsyncunified");
+        assert_eq!(deb_id("x-y_1_arm.deb"), "x-y");
+    }
+
+    #[test]
+    fn the_restart_package_is_a_package() {
+        let deb = restart_deb().unwrap();
+        assert!(deb.starts_with(b"!<arch>\n"));
+    }
 
     #[test]
     fn stashed_folders_are_parents_in_the_list() {
