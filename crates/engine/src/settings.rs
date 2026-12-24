@@ -256,7 +256,7 @@ fn chosen(only: &[String]) -> Result<Vec<&'static Group>, String> {
 }
 
 fn afc2(device: &Device) -> Result<Afc, String> {
-    bettertunes_device::apps::root_filesystem(device)
+    crate::afc2::root_filesystem(device)
         .map_err(|e| format!("settings need afc2 on the device (`bt jailbreak setup`): {e}"))
 }
 

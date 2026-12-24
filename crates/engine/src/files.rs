@@ -111,7 +111,7 @@ impl Place {
 fn open(device: &Device, root: bool, app: Option<&str>) -> Result<(Afc, Place), String> {
     use bettertunes_device::apps;
     if root {
-        return apps::root_filesystem(device)
+        return crate::afc2::root_filesystem(device)
             .map(|afc| (afc, Place::whole("/")))
             .map_err(|e| e.to_string());
     }
@@ -141,7 +141,7 @@ fn open(device: &Device, root: bool, app: Option<&str>) -> Result<(Afc, Place), 
             return Ok((afc, place));
         }
     }
-    match (apps::root_filesystem(device), found.container.as_deref()) {
+    match (crate::afc2::root_filesystem(device), found.container.as_deref()) {
         (Ok(afc), Some(c)) => Ok((afc, Place::whole(c))),
         _ => Err(whole.to_string()),
     }

@@ -866,7 +866,7 @@ fn backup_data(
                     return Ok((got, "Documents only"));
                 }
             }
-            if let (Ok(mut afc), Some(c)) = (apps::root_filesystem(device), a.container.as_deref())
+            if let (Ok(mut afc), Some(c)) = (crate::afc2::root_filesystem(device), a.container.as_deref())
             {
                 return Ok((download_tree(&mut afc, c, dest)?, "container, through afc2"));
             }
@@ -910,7 +910,7 @@ fn backup_ipa(
         let _ = afc.remove(&path);
         return Ok(data.len() as u64);
     }
-    let mut afc = apps::root_filesystem(device).map_err(|_| {
+    let mut afc = crate::afc2::root_filesystem(device).map_err(|_| {
         "iOS 7 and later only give out an app through a jailbreak's afc2".to_string()
     })?;
     let bundle = a
@@ -1064,7 +1064,7 @@ pub fn restore_data(
     }
     let (mut afc, root) = match apps::container(device, &a.id, false) {
         Ok(afc) => (afc, String::new()),
-        Err(e) => match (apps::root_filesystem(device), a.container.clone()) {
+        Err(e) => match (crate::afc2::root_filesystem(device), a.container.clone()) {
             (Ok(afc), Some(c)) => (afc, c),
             _ => return Err(e.to_string()),
         },

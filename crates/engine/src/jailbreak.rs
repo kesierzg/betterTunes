@@ -16,7 +16,6 @@
 
 use bettertunes_core::dpkg::{self, Package, TarKind};
 use bettertunes_device::afc::Afc;
-use bettertunes_device::apps;
 use bettertunes_device::Device;
 use clap::{Args, Subcommand};
 use plist::{Dictionary, Value};
@@ -241,7 +240,7 @@ pub fn run(args: JailbreakArgs, out: &mut impl Write) -> io::Result<ExitCode> {
 }
 
 fn root_fs(device: &Device) -> Result<Afc, String> {
-    apps::root_filesystem(device).map_err(fail)
+    crate::afc2::root_filesystem(device)
 }
 
 fn under(root: &str, path: &str) -> String {

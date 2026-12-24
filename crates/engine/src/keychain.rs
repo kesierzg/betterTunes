@@ -97,7 +97,7 @@ fn signed_helper(device: &Device, groups: &[String]) -> Result<PathBuf, String> 
 /// The keychain groups the device's items are in, from its keychain
 /// database (copied off through afc2).
 fn device_groups(device: &Device) -> Result<Vec<String>, String> {
-    let mut afc = bettertunes_device::apps::root_filesystem(device)
+    let mut afc = crate::afc2::root_filesystem(device)
         .map_err(|e| format!("passwords need afc2 on the device (`bt jailbreak setup`): {e}"))?;
     let dir = std::env::temp_dir().join(format!("bt-keychain-db-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(fail)?;

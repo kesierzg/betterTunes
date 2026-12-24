@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod apps;
+pub mod afc2;
 pub mod archived;
 pub mod backupall;
 pub mod books;
