@@ -60,31 +60,34 @@ screen; – not possible there; empty: not tested, or no record of it.
 
 | | 1.1.2 | 3.1.3 | 4.2.1 | 6.1.3 | 8.4.1 | 9.3.6 | 10.3.3 |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| Songs and playlists | ✅ | ✅ | ✅ | ✅ | ✅ | | ✅ |
-| Removing unticked songs | ✅ | ✅ | ✅ | | ✅ | | ✅ |
-| Videos | ✅ | 🟡 | ✅ | | ✅ | | ✅ |
-| Podcasts, audiobooks | | | ✅ | | | | |
-| Ringtones | – | | ✅ | | | | |
+| Songs and playlists | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 | ✅ |
+| Removing unticked songs | ✅ | ✅ | ✅ | | ✅ | ✅ | ✅ |
+| Videos | ✅ | 🟡 | ✅ | | ✅ | 🟡 | ✅ |
+| Podcasts, audiobooks | | | ✅ | | | 🟡 | |
+| Ringtones | – | | ✅ | | | 🟡 | |
 | Play counts back | ✅ | ✅ | ✅ | ✅ | | | |
-| Photos off | – | ✅ | ✅ | ✅ | ✅ | | |
-| Photos on | ✅ | ✅ | | ✅ | ✅ | | |
-| New photos copied by `bt watch` | – | ✅ | ✅ | | | | |
-| Voice memos | – | ✅ | 🟡 | ✅ | ✅ | | |
-| Books | – | | 🟡 | | | | |
-| Contacts, calendars, bookmarks | ✅ | ✅ | ✅ | | | | |
-| Home screen layout | – | ✅ | ✅ | | | | |
-| Files | | ✅ | ✅ | | | | |
-| Device info, rename, clock | | ✅ | ✅ | | ✅ | | |
+| Photos off | – | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| Photos on | ✅ | ✅ | | ✅ | ✅ | ✅ | |
+| New photos copied by `bt watch` | – | ✅ | ✅ | | | ✅ | |
+| Voice memos | – | ✅ | 🟡 | ✅ | ✅ | – | |
+| Books | – | | 🟡 | | | 🟡 | |
+| Contacts, calendars, bookmarks | ✅ | ✅ | ✅ | | | 🟡 | |
+| Home screen layout | – | ✅ | ✅ | | | 🟡 | |
+| Files | | ✅ | ✅ | | | ✅ | |
+| Device info, rename, clock | | ✅ | ✅ | | ✅ | ✅ | |
 | Full backup | ✅ | ✅ | ✅ | | | ✅ | |
-| Full restore | ✅ | ✅ | ✅ | | | | |
-| Backing up and restoring parts | | ✅ | ✅ | | | | |
+| Full restore | ✅ | ✅ | ✅ | | | ✅ | |
+| Backing up and restoring parts | | ✅ | ✅ | | | ✅ | |
 | Wi-Fi | – | – | – | ✅ | ✅ | | |
-| Apps: install, back up, data | – | ✅ | | | ✅ | | |
+| Apps: install, back up, data | – | ✅ | | | ✅ | ✅ | |
 | Apps saved decrypted (jailbreak) | – | | | ✅ | | ✅ | |
-| iOS settings, messages, calls, notes, passwords (jailbreak) | | | 🟡 | | | | |
+| iOS settings, messages, calls, notes, passwords (jailbreak) | | | 🟡 | | | 🟡 | |
 
 - iPod (3rd generation): songs and playlists synced onto a disk with a
   database iTunes 12.8 wrote.
+- iPad mini (1st generation) on 9.3.6: apps saved with their data, and
+  passwords loaded back onto the device. Its afc2 stops at every restart;
+  betterTunes starts it again over SSH. A full restore keeps the jailbreak.
 - iPhone 4S on 7.1.2: songs and playlists.
 - Photos onto iOS 4.2.1: they showed once its photo library was rebuilt by
   hand; betterTunes doing that itself hasn't been run on a device yet.
