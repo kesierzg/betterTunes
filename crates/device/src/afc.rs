@@ -303,6 +303,27 @@ impl Afc {
         self.remove(path)
     }
 
+    /// The first `max` bytes of a file (all of a smaller one).
+    pub fn read_start(&mut self, path: &str, max: usize) -> Result<Vec<u8>> {
+        let handle = self.open(path, MODE_READ_ONLY)?.to_le_bytes().to_vec();
+        let mut data = Vec::new();
+        let result = loop {
+            let want = (max - data.len()).min(READ_CHUNK as usize) as u64;
+            if want == 0 {
+                break Ok(());
+            }
+            let mut args = handle.clone();
+            args.extend(want.to_le_bytes());
+            match self.request(OP_FILE_READ, &args, &[]) {
+                Ok(chunk) if chunk.is_empty() => break Ok(()),
+                Ok(chunk) => data.extend(chunk),
+                Err(e) => break Err(e),
+            }
+        };
+        self.request(OP_FILE_CLOSE, &handle, &[])?;
+        result.map(|()| data)
+    }
+
     pub fn read_file(&mut self, path: &str) -> Result<Vec<u8>> {
         let mut contents = Vec::new();
         self.read_file_to(path, &mut contents)?;

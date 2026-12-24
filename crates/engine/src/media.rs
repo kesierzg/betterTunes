@@ -63,6 +63,9 @@ enum PhotosCommand {
         /// A synced album instead of the Camera Roll.
         #[arg(long)]
         album: Option<String>,
+        /// Only these, by their path on the device ("DCIM/100APPLE/IMG_0001.JPG").
+        #[arg(long, value_name = "PATH", conflicts_with = "album")]
+        only: Vec<String>,
     },
     /// Put photos and videos from this computer into the Camera Roll. The
     /// device restarts and rebuilds its photo library (albums made on it
@@ -120,7 +123,11 @@ enum MemosCommand {
     List,
     /// Copy the voice memos to a folder here, named by date and label.
     /// Ones already there are skipped.
-    Export { dir: PathBuf },
+    Export {
+        dir: PathBuf,
+        /// Only these, by the name `list` shows (or its start).
+        names: Vec<String>,
+    },
     /// Add audio files (.m4a) to Voice Memos, labelled with their file
     /// names and dated by their modification times. Close Voice Memos on
     /// the device first.
@@ -375,7 +382,8 @@ pub fn photos(args: PhotosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                     .into())
             }
         }
-        PhotosCommand::Export { dir, album } => export_photos(&device, &dir, album.as_deref(), out),
+        PhotosCommand::Export { dir, only, .. } if !only.is_empty() => export_some(&device, &dir, &only, out),
+        PhotosCommand::Export { dir, album, .. } => export_photos(&device, &dir, album.as_deref(), out),
         PhotosCommand::Import { paths, yes } => import_photos(&device, &paths, yes, out),
         PhotosCommand::MoveToCameraRoll { album, yes } => move_album(&device, &album, yes, out),
         PhotosCommand::Auto { dir, off } => auto_photos(&device, dir, off, out),
@@ -475,6 +483,76 @@ fn dcim_files(afc: &mut Afc) -> Result<Vec<String>, String> {
         .collect();
     files.sort();
     Ok(files)
+}
+
+/// Copies the chosen Camera Roll photos, straight into `dir`.
+fn export_some(device: &Device, dir: &Path, only: &[String], out: &mut impl Write) -> Result<(), String> {
+    let mut afc = afc_of(device)?;
+    let all = dcim_files(&mut afc)?;
+    if let Some(no) = only.iter().find(|p| !all.contains(p)) {
+        return Err(format!("no {no} in the Camera Roll"));
+    }
+    let files: Vec<(String, String)> = only
+        .iter()
+        .map(|p| (format!("/{p}"), p.rsplit('/').next().unwrap_or(p).to_owned()))
+        .collect();
+    let (copied, there) = crate::ondevice::copy_off(&mut afc, &files, dir)?;
+    writeln!(out, "Copied {copied} files to {} ({there} were there already).", dir.display()).map_err(fail)
+}
+
+/// An album: its name, whether a computer put it there, how many photos.
+pub type Album = (String, bool, usize);
+
+/// The Camera Roll's files, the newest first, and the albums.
+pub fn photo_items(device: &Device) -> Result<(Vec<crate::ondevice::Item>, Vec<Album>), String> {
+    let mut afc = afc_of(device)?;
+    if crate::photodb::applies(device) {
+        let albums = crate::photodb::albums(&mut afc)?;
+        return Ok((Vec::new(), albums.into_iter().map(|(t, n)| (t, true, n)).collect()));
+    }
+    let sizes: HashMap<String, u64> = afc
+        .walk("/DCIM")
+        .map_err(fail)?
+        .into_iter()
+        .filter_map(|e| Some((e.path.trim_start_matches('/').to_owned(), e.size?)))
+        .collect();
+    let lib = library_of(device, &mut afc)?;
+    let mut items: Vec<_> = lib
+        .camera_roll
+        .iter()
+        .map(|a| crate::ondevice::Item {
+            id: a.path.clone(),
+            name: a.path.rsplit('/').next().unwrap_or(&a.path).to_owned(),
+            path: Some(a.path.clone()),
+            size: sizes.get(&a.path).copied(),
+            ..Default::default()
+        })
+        .collect();
+    items.reverse();
+    Ok((items, lib.albums.into_iter().map(|(t, synced, p)| (t, synced, p.len())).collect()))
+}
+
+/// The voice memos; an item's ID is its file name on the device.
+pub fn memo_items(device: &Device) -> Result<Vec<crate::ondevice::Item>, String> {
+    let mut afc = afc_of(device)?;
+    let memos = load_memos(&mut afc)?.0;
+    Ok(memos
+        .iter()
+        .rev()
+        .map(|m| {
+            let path = format!("{RECORDINGS}/{}", m.file);
+            crate::ondevice::Item {
+                id: m.file.clone(),
+                name: m.label.clone().unwrap_or_else(|| "Voice memo".into()),
+                size: crate::ondevice::file_size(&mut afc, &path),
+                path: Some(path),
+                seconds: (m.duration > 0.0).then_some(m.duration),
+                date: (m.date > 0.0).then_some(m.date),
+                removable: true,
+                ..Default::default()
+            }
+        })
+        .collect())
 }
 
 pub fn export_photos(
@@ -1204,7 +1282,15 @@ pub fn memos(args: MemosArgs, out: &mut impl Write) -> io::Result<ExitCode> {
                 }
                 writeln!(out, "{} voice memos", memos.len()).map_err(fail)?;
             }
-            MemosCommand::Export { dir } => {
+            MemosCommand::Export { dir, names } => {
+                let mut memos = memos;
+                memos.retain(|m| {
+                    let shown = memo_name(m);
+                    names.is_empty() || names.iter().any(|n| shown.starts_with(n.as_str()) || m.file == *n)
+                });
+                if memos.is_empty() && !names.is_empty() {
+                    return Err("no voice memo matches (see `bt memos list`)".into());
+                }
                 let (copied, skipped) = export_memos(&mut afc, &memos, &dir)?;
                 writeln!(
                     out,
@@ -1318,7 +1404,7 @@ fn edit_memo_db(
 }
 
 /// Length of an audio file in seconds, from ffprobe or afinfo.
-fn audio_seconds(path: &Path) -> Option<f64> {
+pub fn audio_seconds(path: &Path) -> Option<f64> {
     let out = std::process::Command::new("ffprobe")
         .args([
             "-v",

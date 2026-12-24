@@ -174,6 +174,11 @@ pub fn run(args: AppsArgs, out: &mut impl Write) -> io::Result<ExitCode> {
             .and_then(|kinds| {
                 let options = crate::dump::Options { tools: tools.as_deref(), again, data, delete, yes };
                 crate::dump::dump(&device, &dir, &apps, &kinds, &options, out)
+            })
+            .map(|()| {
+                if crate::ipas::remember(&dir) == Ok(true) {
+                    crate::note!("`bt ipas list` shows this folder's IPAs from now on.");
+                }
             }),
         AppsCommand::Decrypt { .. } | AppsCommand::Archived { .. } => unreachable!(),
         AppsCommand::Layout { command } => layout(&device, command, out),

@@ -204,6 +204,7 @@ dependencies = [
  "md-5",
  "plist",
  "rusqlite",
+ "serde",
  "serde_json",
  "tar",
  "unicode-normalization",

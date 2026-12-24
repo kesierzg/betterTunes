@@ -4,7 +4,7 @@ use bettertunes_core::{clones, Library, Track};
 use bettertunes_device::{find_devices, ipod, lockdown::Lockdown, model_name, Device};
 use bettertunes_engine::library::{open_library, remap};
 use bettertunes_engine::{
-    apps, backupall, books, device, files, host, jailbreak, media, navidrome, pim, pull, ssh, store, sync,
+    apps, backupall, books, device, files, host, jailbreak, media, navidrome, pim, pull, ipas, ondevice, ssh, store, sync,
     transfer, watch,
 };
 use bettertunes_engine::note;
@@ -123,6 +123,15 @@ enum Command {
     /// list what's bought, search, and download IPAs, also older versions
     /// for old devices. Uses ipatool.
     Store(store::StoreArgs),
+    /// The IPAs on this computer: downloaded, dumped off devices, or in
+    /// folders of yours. List them, add some, install them.
+    Ipas(ipas::IpasArgs),
+    /// The movies, TV shows and music videos on a device: list them, copy
+    /// them off, take them off. `bt sync videos` puts them on.
+    Videos(ondevice::VideosArgs),
+    /// Ringtones: list them, add them from any sound file, copy them off,
+    /// take them off.
+    Ringtones(ondevice::RingtonesArgs),
     /// Jailbreak: list, back up and restore package manager sources,
     /// installed packages (as .deb files) and tweak preferences (afc2).
     Jailbreak(jailbreak::JailbreakArgs),
@@ -327,6 +336,9 @@ fn run(cli: Cli, mut out: Box<dyn Write>) -> ExitCode {
         Command::Bookmarks(args) => pim::bookmarks_cmd(args, out),
         Command::Apps(args) => apps::run(args, out),
         Command::Store(args) => store::run(args, out),
+        Command::Ipas(args) => ipas::run(args, out),
+        Command::Videos(args) => ondevice::run_videos(args, out),
+        Command::Ringtones(args) => ondevice::run_ringtones(args, out),
         Command::Jailbreak(args) => jailbreak::run(args, out),
         Command::Files(args) => files::run(args, out),
         Command::Watch {
@@ -767,6 +779,9 @@ fn report(
         | Command::Bookmarks(_)
         | Command::Apps(_)
         | Command::Store(_)
+        | Command::Ipas(_)
+        | Command::Videos(_)
+        | Command::Ringtones(_)
         | Command::Jailbreak(_)
         | Command::Files(_)
         | Command::Watch { .. }

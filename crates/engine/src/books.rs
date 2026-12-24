@@ -257,6 +257,27 @@ fn put_unpacked(
     Ok(())
 }
 
+/// The books, those a computer synced too; only betterTunes' own (and
+/// other tools') can be taken off. An item's ID is its path, or its name.
+pub fn items(device: &Device) -> Result<Vec<crate::ondevice::Item>, String> {
+    let mut afc = afc_of(device)?;
+    let mut all = Vec::new();
+    for (own, path) in std::iter::once((true, LIST)).chain(SYNCED_LISTS.iter().map(|p| (false, *p))) {
+        for b in read_list(&mut afc, path)? {
+            let (name, file, by) = (text(&b, "Name"), text(&b, "Path"), text(&b, "Artist"));
+            all.push(crate::ondevice::Item {
+                id: if file.is_empty() { name.clone() } else { file },
+                name,
+                by: Some(by).filter(|b| !b.is_empty()),
+                removable: own,
+                ..Default::default()
+            });
+        }
+    }
+    all.sort_by_cached_key(|b| b.name.to_lowercase());
+    Ok(all)
+}
+
 fn remove(afc: &mut Afc, names: &[String], yes: bool, out: &mut impl Write) -> Result<(), String> {
     let books = read_list(afc, LIST)?;
     let (gone, keep): (Vec<_>, Vec<_>) = books.into_iter().partition(|b| {

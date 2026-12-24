@@ -166,13 +166,20 @@ impl Write for Output {
         self.0.extend_from_slice(data);
         while let Some(end) = self.0.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.0.drain(..=end).collect();
-            say(String::from_utf8_lossy(&line[..end]).as_ref());
+            // What was written over in a terminal was shown as progress.
+            let line = String::from_utf8_lossy(&line[..end]).into_owned();
+            say(line.rsplit('\r').next().unwrap_or(&line).trim_end());
         }
         Ok(data.len())
     }
 
-    /// An unfinished line waits for its end.
+    /// An unfinished line waits for its end, but tells how far things are.
     fn flush(&mut self) -> io::Result<()> {
+        let line = String::from_utf8_lossy(&self.0);
+        let now = line.rsplit('\r').next().unwrap_or_default().trim();
+        if !now.is_empty() {
+            send(json!({ "event": "progress", "state": "step", "label": now }));
+        }
         Ok(())
     }
 }

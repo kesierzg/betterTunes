@@ -88,8 +88,6 @@ enum StoreCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// List the IPAs downloaded so far.
-    Downloads,
 }
 
 /// An app in the store.
@@ -178,7 +176,11 @@ pub enum Ask {
 }
 
 /// Signs in. `ask` is called for each thing the store wants; `None` stops.
-pub fn login(mut ask: impl FnMut(Ask) -> io::Result<Option<String>>) -> Result<Account, String> {
+/// `tell` gets what ipatool says meanwhile.
+pub fn login(
+    mut ask: impl FnMut(Ask) -> io::Result<Option<String>>,
+    tell: impl Fn(&str),
+) -> Result<Account, String> {
     use std::os::fd::{FromRawFd, OwnedFd};
     let (mut ours, mut theirs) = (0, 0);
     // Safety: openpty fills in two descriptors, owned from here on.
@@ -202,11 +204,20 @@ pub fn login(mut ask: impl FnMut(Ask) -> io::Result<Option<String>>) -> Result<A
         .map_err(start_error)?;
     drop(theirs);
 
-    let (mut said, mut seen) = (Vec::new(), 0);
+    let (mut said, mut seen, mut told) = (Vec::new(), 0, 0);
     let mut buf = [0; 4096];
     // Reading fails (Linux) or ends (macOS) when ipatool has.
     while let Ok(n @ 1..) = ours.read(&mut buf) {
         said.extend(&buf[..n]);
+        while let Some(end) = said[told..].iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&said[told..told + end]).into_owned();
+            told += end + 1;
+            // Only its messages: a line can hold the typed Apple ID too.
+            let v = line.find('{').and_then(|at| serde_json::from_str::<Value>(line[at..].trim()).ok());
+            if let Some(m) = v.as_ref().and_then(|v| v["message"].as_str()) {
+                tell(m);
+            }
+        }
         let new = String::from_utf8_lossy(&said[seen..]).into_owned();
         let wants = [
             ("enter Apple ID", Ask::AppleId),
@@ -391,7 +402,7 @@ pub fn folder() -> Result<PathBuf, String> {
 }
 
 /// What an IPA says about itself.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Ipa {
     pub path: PathBuf,
     /// Its number in the store.
@@ -402,7 +413,10 @@ pub struct Ipa {
     pub min_ios: Option<String>,
     pub size: u64,
     /// Processors it has code for: "armv6", "armv7", "arm64".
-    pub processors: Vec<&'static str>,
+    pub processors: Vec<String>,
+    /// Whether it opens only with the Apple ID that got it; none if its
+    /// program can't be read.
+    pub encrypted: Option<bool>,
 }
 
 impl Ipa {
@@ -423,7 +437,7 @@ impl Ipa {
         };
         let mut start = Vec::new();
         if let Ok(exe) = zip.by_name(&format!("{}{}", b.dir, b.executable)) {
-            let _ = exe.take(4096).read_to_end(&mut start);
+            let _ = exe.take(1 << 30).read_to_end(&mut start);
         }
         Ok(Ipa {
             path: path.to_owned(),
@@ -438,7 +452,8 @@ impl Ipa {
             min_ios: text(&info, "MinimumOSVersion"),
             bundle_id: b.id,
             size,
-            processors: processors(&start),
+            processors: processors(&start).into_iter().map(str::to_owned).collect(),
+            encrypted: crate::decrypt::encrypted(&start),
         })
     }
 
@@ -457,17 +472,34 @@ impl Ipa {
             p if p.starts_with("arm64") => &["armv6", "armv7", "arm64"],
             _ => return None,
         };
-        if self.processors.is_empty() || self.processors.iter().any(|p| runs.contains(p)) {
+        if self.processors.is_empty() || self.processors.iter().any(|p| runs.contains(&p.as_str())) {
             return None;
         }
         Some(format!("is only for {} processors", self.processors.join(" and ")))
     }
 
-    /// Its icon (`iTunesArtwork`, in App Store IPAs), as a small JPEG.
-    pub fn icon(&self) -> Option<Vec<u8>> {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(&self.path).ok()?).ok()?;
+    /// Its icon: `iTunesArtwork`, in App Store IPAs, as a small JPEG, else
+    /// the app's biggest icon as it is (a PNG, often Apple's own variant,
+    /// which macOS and iOS read).
+    pub fn icon(path: &Path) -> Option<Vec<u8>> {
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(path).ok()?).ok()?;
         let mut data = Vec::new();
-        zip.by_name("iTunesArtwork").ok()?.take(1 << 24).read_to_end(&mut data).ok()?;
+        if let Ok(f) = zip.by_name("iTunesArtwork") {
+            f.take(1 << 24).read_to_end(&mut data).ok()?;
+        }
+        if data.is_empty() {
+            let icons: Vec<String> = zip
+                .file_names()
+                .filter(|n| {
+                    let parts: Vec<String> = n.split('/').map(str::to_lowercase).collect();
+                    parts.len() == 3 && parts[1].ends_with(".app") && parts[2].contains("icon") && parts[2].ends_with(".png")
+                })
+                .map(str::to_owned)
+                .collect();
+            let best = icons.into_iter().max_by_key(|n| zip.by_name(n).map_or(0, |f| f.size()))?;
+            zip.by_name(&best).ok()?.take(1 << 22).read_to_end(&mut data).ok()?;
+            return Some(data);
+        }
         let small = image::load_from_memory(&data).ok()?.thumbnail(128, 128).to_rgb8();
         let mut out = io::Cursor::new(Vec::new());
         small.write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
@@ -476,7 +508,7 @@ impl Ipa {
 }
 
 /// Compares versions number by number.
-fn numbers(v: &str) -> Vec<u32> {
+pub fn numbers(v: &str) -> Vec<u32> {
     let mut n: Vec<u32> = v.split('.').map(|p| p.parse().unwrap_or(0)).collect();
     while n.last() == Some(&0) {
         n.pop();
@@ -505,21 +537,6 @@ fn processors(b: &[u8]) -> Vec<&'static str> {
     };
     found.dedup();
     found
-}
-
-/// The IPAs in betterTunes' folder, by name.
-pub fn downloads() -> Result<Vec<Ipa>, String> {
-    let Ok(files) = std::fs::read_dir(folder()?) else {
-        return Ok(Vec::new());
-    };
-    let mut all: Vec<Ipa> = files
-        .flatten()
-        .map(|f| f.path())
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ipa")))
-        .filter_map(|p| Ipa::read(&p).ok())
-        .collect();
-    all.sort_by_cached_key(|a| (a.name.to_lowercase(), numbers(&a.version)));
-    Ok(all)
 }
 
 /// A device to find a version for.
@@ -756,14 +773,29 @@ pub fn run(args: StoreArgs, out: &mut impl Write) -> io::Result<ExitCode> {
 /// Signs in, asking through the host for what isn't given.
 pub fn login_asking(apple_id: Option<String>) -> Result<Account, String> {
     let mut apple_id = apple_id;
-    login(|what| match what {
-        Ask::AppleId => match apple_id.take() {
-            Some(id) => Ok(Some(id)),
-            None => host::get().text("Apple ID"),
+    let step = |text: &str| host::get().progress(host::Progress::Step(text.into()));
+    step("Starting ipatool");
+    let result = login(
+        |what| {
+            let answer = match what {
+                Ask::AppleId => match apple_id.take() {
+                    Some(id) => Ok(Some(id)),
+                    None => host::get().text("Apple ID"),
+                },
+                Ask::Password => host::get().password("Password for the Apple ID"),
+                Ask::Code => host::get().text("Code Apple sent to your devices (6 digits)"),
+            };
+            step(match what {
+                Ask::AppleId => "Apple ID entered",
+                Ask::Password => "Password sent; waiting for Apple (the first time this can take a few minutes)",
+                Ask::Code => "Code sent; waiting for Apple",
+            });
+            answer
         },
-        Ask::Password => host::get().password("Password for the Apple ID"),
-        Ask::Code => host::get().text("Code Apple sent to your devices (6 digits)"),
-    })
+        |text| crate::note!("ipatool: {text}"),
+    );
+    host::get().progress(host::Progress::End);
+    result
 }
 
 fn command(command: StoreCommand, out: &mut impl Write) -> Result<(), String> {
@@ -863,14 +895,6 @@ fn command(command: StoreCommand, out: &mut impl Write) -> Result<(), String> {
                 n => Err(format!("{n} of {} apps failed", apps.len())),
             }
         }
-        StoreCommand::Downloads => {
-            for a in downloads()? {
-                let needs = a.min_ios.map(|v| format!(", iOS {v}")).unwrap_or_default();
-                writeln!(out, "{}  {}  ({}{needs}, {})", a.name, a.version, a.bundle_id, crate::sync::size(a.size))
-                    .map_err(fail)?;
-            }
-            writeln!(out, "In {}", folder()?.display()).map_err(fail)
-        }
     }
 }
 
@@ -900,9 +924,9 @@ mod tests {
     #[test]
     fn tells_what_a_device_runs() {
         let on = |ios: &str, processor: &str| Target { ios: ios.into(), processor: processor.into() };
-        let ipa = |min: &str, processors: &[&'static str]| Ipa {
+        let ipa = |min: &str, processors: &[&str]| Ipa {
             min_ios: Some(min.into()),
-            processors: processors.to_vec(),
+            processors: processors.iter().map(|p| p.to_string()).collect(),
             ..Ipa::default()
         };
         assert_eq!(ipa("4.2", &["armv6"]).problem(&on("4.2.1", "armv6")), None);
@@ -1012,21 +1036,26 @@ esac
 
         assert_eq!(account(), Ok(None));
         let mut asked = Vec::new();
-        let who = login(|what| {
-            asked.push(what);
-            Ok(Some(match what {
-                Ask::AppleId => "some@example.com".into(),
-                Ask::Password => "pass \"word\"".into(),
-                Ask::Code => "123456".into(),
-            }))
-        })
+        let told = std::cell::RefCell::new(Vec::new());
+        let who = login(
+            |what| {
+                asked.push(what);
+                Ok(Some(match what {
+                    Ask::AppleId => "some@example.com".into(),
+                    Ask::Password => "pass \"word\"".into(),
+                    Ask::Code => "123456".into(),
+                }))
+            },
+            |text| told.borrow_mut().push(text.to_owned()),
+        )
         .unwrap();
+        assert_eq!(*told.borrow(), ["preparing authentication"]);
         assert_eq!(asked, [Ask::AppleId, Ask::Password, Ask::Code]);
         assert_eq!((who.name.as_str(), who.apple_id.as_str()), ("Some One", "some@example.com"));
         // Nothing secret on the command line.
         assert!(!std::fs::read_to_string(dir.join("log")).unwrap().contains("word"));
         // Stopping at the password.
-        assert!(login(|w| Ok((w == Ask::AppleId).then(|| "x@example.com".into()))).is_err());
+        assert!(login(|w| Ok((w == Ask::AppleId).then(|| "x@example.com".into())), |_| ()).is_err());
 
         let ids: Vec<u64> = purchases().unwrap().iter().map(|a| a.id).collect();
         assert_eq!(ids, [3, 1]);

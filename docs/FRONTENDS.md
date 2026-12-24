@@ -95,6 +95,10 @@ A `*` marks those that talk to a device: they take from a moment to a minute, ar
 
 **`apps.icons`** * `{device, apps: [ID...]}` → `{icons: {ID: base64 of a PNG}}`, without those that have none. Ask for some 20 at a time.
 
+**`media.list`** * `{device, kind}` → `{items, albums}`. `kind` is `video`, `ringtone`, `voice-memo`, `photo` (the Camera Roll, the newest first) or `book`. An item is `{id, name, by, kind, season, episode, path, size, seconds, date, removable}`; `id` is what the jobs in the table below take, and `kind` a video's (`movie`, `tv-show`, `music-video`), missing when the device doesn't say. `albums` are `{name, synced, count}`, for photos.
+
+**`media.thumbnails`** * `{device, paths}` → `{icons: {path: base64 of a JPEG}}` for `photo` items, some 12 at a time.
+
 **`files.list`** * `{device, path?, root?, app?}` → `{path, entries: [{name, folder, link, size, modified}]}`. The media area by default; `root: true` is the whole filesystem (jailbreak with afc2), `app: "com.example.app"` an app's files.
 
 ### Library
@@ -143,6 +147,7 @@ betterTunes keeps a profile for each device, also while it's away.
 - `kinds` takes every podcast, audiobook, voice memo or ringtone.
 - `videos` are files and folders outside the library, songs too, as full paths.
 - `conversion` is each device's own: an `id` from `conversions`. `lossless` converts only what the device can't play (FLAC to Apple Lossless); the others also convert lossless songs and those above the rate, and leave the rest as they are. With a Navidrome library the server does the converting if it's set up to, so only the small files are downloaded. Songs already on a device stay in the format they have: a new setting is for songs added from then on. Say so next to it.
+- `take_off`, when there, are the IDs of videos on the device that the next sync removes; the job `videos remove ID...` sets them, with `--undo` unsets.
 - `remove_others` also removes music other libraries put there. `replaces_music` can't be set: it says whether a sync leaves only the selection on the device, which on some devices is always so. **Say so on the screen when it's true.**
 
 **`profile.set`** `{device, selection?, conversion?, remove_others?}` → the new profile. What you leave out stays, inside `selection` too. A list you give replaces the old one. Nothing happens on the device until a sync.
@@ -158,11 +163,9 @@ betterTunes keeps a profile for each device, also while it's away.
 
 `room` and `fits` are missing when the device's storage was never read. `check_files: true` also looks whether each file exists, which is slow on a network disk.
 
-### Others
-
 ### The App Store
 
-These need `ipatool` in the `PATH` (or its path in `BT_IPATOOL`) and, but for `store.search`, `store.lookup` and `store.downloads`, someone signed in: run the job `store login`, which asks for the Apple ID and the code as `text` questions and the password as a `password` one. ipatool keeps the login in the keychain. They ask Apple, so some take seconds.
+These need `ipatool` in the `PATH` (or its path in `BT_IPATOOL`) and, but for `store.search` and `store.lookup`, someone signed in: run the job `store login`, which asks for the Apple ID and the code as `text` questions and the password as a `password` one. ipatool keeps the login in the keychain. They ask Apple, so some take seconds.
 
 **`store.account`** → `{signed_in, name, apple_id}`
 
@@ -176,7 +179,13 @@ These need `ipatool` in the `PATH` (or its path in `BT_IPATOOL`) and, but for `s
 
 **`store.version`** `{app, version}` → `{version, released}`; one request to Apple each, so ask for those on screen
 
-**`store.downloads`** → `{folder, apps: [{path, store_id, id, name, version, min_ios, size, processors, icon}]}`, the IPAs in betterTunes' folder; `icon` is a base64 JPEG
+### IPAs on this computer
+
+**`ipas.list`** → `{folder, folders, missing, apps: [{path, store_id, id, name, version, min_ios, size, processors, encrypted}]}`: those in betterTunes' own `folder` (downloads) and in the `folders` added with the job `ipas add`; `missing` are those of them that aren't there now. `encrypted: true` is an original, which opens only with the Apple ID that got it. The first time takes a while with many.
+
+**`ipas.icons`** `{paths}` → `{icons: {path: base64 of a JPEG or PNG}}`, without those that have none. The PNGs can be Apple's variant, which macOS and iOS read and few others do.
+
+### Others
 
 **`backups.list`** → `{backups}` in betterTunes' folder, newest first: `{kind: "full", path, device, name, product, version, made}` or `{kind: "parts", path, device, name, parts: ["apps", "photos"], made}`.
 
@@ -246,6 +255,10 @@ If your program ends, its jobs go on to their end by themselves. Nobody can answ
 | Contacts, calendars, bookmarks | `contacts`, `calendars`, `bookmarks`, each with `list`, `export FILE`, `add FILE...` |
 | Apps | `apps.list`, then `apps install IPA...`, `apps uninstall ID...`, `apps backup DIR ID...` |
 | App Store | `store login`, `store logout`, `store get APP... [--version ID] [--device UDID --install]` (with a device, the newest version it runs) |
+| IPAs | `ipas.list`, then `ipas add FILE\|FOLDER...`, `ipas forget FOLDER`, `ipas install --device UDID IPA...` (one IPA for each app, the newest the device runs) |
+| Videos | `media.list`, then `videos export DIR ID...`, `videos remove ID...`; to add some, put them in the profile's `videos` and sync |
+| Ringtones | `media.list`, then `ringtones add FILE...` (any sound), `ringtones export DIR ID...`, `ringtones remove ID...` |
+| Photos, memos | `media.list`, then `photos export DIR --only=ID ...`, `memos export DIR ID...`, `memos delete ID...` |
 | Files | `files.list`, then `files get PATH... --to DIR`, `files put FILE... --to DIR`, `files rm PATH...` |
 | Back up | `backup PART...` (without parts, it asks) |
 | Restore | `restore DIR`, or `device full-restore --source UDID` for a full backup |

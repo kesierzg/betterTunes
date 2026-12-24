@@ -47,6 +47,8 @@ pub const METHODS: &[(&str, bool)] = &[
     ("device.info", true),
     ("apps.list", true),
     ("apps.icons", true),
+    ("media.list", true),
+    ("media.thumbnails", true),
     ("files.list", true),
     ("library.info", false),
     ("library.reload", false),
@@ -64,7 +66,8 @@ pub const METHODS: &[(&str, bool)] = &[
     ("store.lookup", false),
     ("store.versions", false),
     ("store.version", false),
-    ("store.downloads", false),
+    ("ipas.list", false),
+    ("ipas.icons", false),
 ];
 
 /// Held while a profile is read, changed and written.
@@ -157,9 +160,10 @@ impl Api {
                 let (version, date) = store::version(p.str("app")?, p.str("version")?)?;
                 Ok(json!({ "version": version, "released": date }))
             }
-            "store.downloads" => {
+            "ipas.list" => {
                 p.only(&[])?;
-                let apps: Vec<Value> = store::downloads()?.iter().map(|a| object([
+                let shelf = crate::ipas::shelf()?;
+                let apps: Vec<Value> = shelf.ipas.iter().map(|a| object([
                     ("path", Some(json!(a.path))),
                     ("store_id", a.id.map(|i| json!(i))),
                     ("id", Some(json!(a.bundle_id))),
@@ -168,9 +172,60 @@ impl Api {
                     ("min_ios", a.min_ios.as_ref().map(|v| json!(v))),
                     ("size", Some(json!(a.size))),
                     ("processors", Some(json!(a.processors))),
-                    ("icon", a.icon().map(|i| json!(base64(&i)))),
+                    ("encrypted", a.encrypted.map(|e| json!(e))),
                 ])).collect();
-                Ok(json!({ "folder": store::folder()?, "apps": apps }))
+                Ok(json!({ "folder": store::folder()?, "folders": shelf.folders, "missing": shelf.missing, "apps": apps }))
+            }
+            "ipas.icons" => {
+                p.only(&["paths"])?;
+                let paths = p.strings("paths")?.unwrap_or_default();
+                let icons = bettertunes_core::par_map(&paths, |f| store::Ipa::icon(Path::new(f)).map(|i| base64(&i)));
+                Ok(json!({ "icons": pictures(paths, icons) }))
+            }
+            "media.list" => {
+                p.only(&["device", "kind"])?;
+                let kind = p.str("kind")?;
+                let known = ["video", "ringtone", "voice-memo", "photo", "book"];
+                if !known.contains(&kind) {
+                    return Err(ApiError::Params(format!("kind: one of {}", known.join(", "))));
+                }
+                let device = device(p.str("device")?)?;
+                let mut albums = Vec::new();
+                let items = match kind {
+                    "video" => crate::ondevice::videos(&device)?,
+                    "ringtone" => crate::tones::list(&mut crate::ondevice::afc_of(&device)?)?,
+                    "voice-memo" => crate::media::memo_items(&device)?,
+                    "book" => crate::books::items(&device)?,
+                    _ => {
+                        let (items, found) = crate::media::photo_items(&device)?;
+                        albums = found;
+                        items
+                    }
+                };
+                let items: Vec<Value> = items.iter().map(|i| object([
+                    ("id", Some(json!(i.id))),
+                    ("name", Some(json!(i.name))),
+                    ("by", i.by.as_ref().map(|v| json!(v))),
+                    ("kind", i.kind.map(|v| json!(v))),
+                    ("season", i.season.map(|v| json!(v))),
+                    ("episode", i.episode.as_ref().map(|v| json!(v))),
+                    ("path", i.path.as_ref().map(|v| json!(v))),
+                    ("size", i.size.map(|v| json!(v))),
+                    ("seconds", i.seconds.map(|v| json!(v))),
+                    ("date", i.date.map(|v| json!(v))),
+                    ("removable", Some(json!(i.removable))),
+                ])).collect();
+                let albums: Vec<Value> = albums.iter()
+                    .map(|(name, synced, count)| json!({ "name": name, "synced": synced, "count": count }))
+                    .collect();
+                Ok(json!({ "items": items, "albums": albums }))
+            }
+            "media.thumbnails" => {
+                p.only(&["device", "paths"])?;
+                let paths = p.strings("paths")?.unwrap_or_default();
+                let mut afc = crate::ondevice::afc_of(&device(p.str("device")?)?)?;
+                let small: Vec<_> = paths.iter().map(|f| crate::ondevice::thumbnail(&mut afc, f).map(|i| base64(&i))).collect();
+                Ok(json!({ "icons": pictures(paths, small) }))
             }
             "files.list" => {
                 p.only(&["device", "path", "root", "app"])?;
@@ -559,6 +614,11 @@ fn base64(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
 }
 
+/// Pictures by what they're of, without those there's none for.
+fn pictures(of: Vec<String>, data: Vec<Option<String>>) -> Value {
+    of.into_iter().zip(data).filter_map(|(k, d)| Some((k, json!(d?)))).collect::<serde_json::Map<_, _>>().into()
+}
+
 fn store_apps(apps: &[store::App]) -> Value {
     let text = |v: &Option<String>| v.as_ref().map(|v| json!(v));
     let apps: Vec<Value> = apps.iter().map(|a| object([
@@ -642,6 +702,7 @@ fn profile_json(p: &Profile) -> Value {
         ("storage", p.storage.as_ref().map(storage_json)),
         ("remove_others", Some(json!(p.remove_others))),
         ("replaces_music", Some(json!(p.replaces_music()))),
+        ("take_off", (!p.take_off.is_empty()).then(|| json!(p.take_off.iter().map(|&i| hex(i)).collect::<Vec<_>>()))),
         (
             "conversion",
             Some(json!(p.conversion.id())),

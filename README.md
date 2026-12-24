@@ -181,6 +181,8 @@ bt sync select -p "Road trip" --artist "Some Artist" --genre Trance
 bt sync convert aac-256            # this device's format: lossless, aac-128 to -320, mp3-128 to -320
 bt sync remove-others on           # also remove other libraries' songs (off by default)
 bt sync videos add [--as tv] ~/Movies/TV
+bt videos list | export DIR [ID ...] | remove ID ... [--undo]   # those on the device
+bt ringtones list | add FILE ... | export DIR [NAME ...] | remove NAME ...   # any sound file
 bt sync select --kind podcasts     # also audiobooks, voice-memos (into Voice Memos), ringtones
 bt settings fast-transfers off     # if a device has trouble with faster copying (on by default)
 bt sync plan [--tracks]            # what would go on, and whether it fits
@@ -216,7 +218,9 @@ bt store purchases [FILTER]             # every app it owns, delisted ones too
 bt store search TERM [--country us]
 bt store versions APP
 bt store get APP ... [--version ID] [--device UDID] [--install]
-bt store downloads
+bt ipas list [FILTER]                   # IPAs here: downloads, dumps, folders added
+bt ipas add FILE|FOLDER ... | forget FOLDER
+bt ipas install NAME|A.ipa ... [--decrypted]   # the newest version the device runs
 bt apps archived DIR|A.ipa ...     # which ones the iPhoneOS Obscura collection lacks
 
 # Backups
@@ -602,6 +606,14 @@ It needs [ipatool](https://github.com/majd/ipatool) (`brew install
 ipatool`), which keeps the login, password included, in the keychain until
 `bt store logout`. `bt tui` has the same under App Store. Signing in to
 Apple's servers and installing from there are not tested yet.
+
+`bt ipas` lists every IPA on this computer: downloads, dumps (`bt apps dump`
+adds its folder by itself) and folders you add, which stay where they are.
+
+`bt videos remove` marks videos to come off at the next sync, also ones that
+were taken off the `bt sync videos` list earlier, which otherwise stay on the
+device. `bt ringtones add` makes a ringtone from the first 40 seconds of any
+sound file (with ffmpeg). Neither is tested on a device yet.
 
 `bt apps layout` saves, loads or copies the home screen layout through
 SpringBoard's service, as iTunes arranges it, leaving out apps the device

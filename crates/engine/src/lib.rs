@@ -34,6 +34,8 @@ pub mod pull;
 pub mod push;
 pub mod settings;
 pub mod ssh;
+pub mod ipas;
+pub mod ondevice;
 pub mod store;
 pub mod sync;
 pub mod tones;

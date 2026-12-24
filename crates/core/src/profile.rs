@@ -22,6 +22,10 @@ pub struct Profile {
     /// songs only get added, except on the iPod touch 1G, which is always
     /// synced to match the selection.
     pub remove_others: bool,
+    /// Videos on the device to take off at the next sync, by ID: ones
+    /// that aren't in the library or in `selection` any more.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub take_off: std::collections::BTreeSet<u64>,
 }
 
 impl Profile {
@@ -144,6 +148,9 @@ pub struct Settings {
     /// server-conversion`); on unless turned off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_conversion: Option<bool>,
+    /// Folders of IPAs `bt ipas` lists besides its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipa_folders: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -277,6 +284,7 @@ mod tests {
                 ..Selection::default()
             },
             conversion: Conversion::Aac { kbps: 256 },
+            take_off: [0xB7B7_0000_0000_0001].into(),
             ..Profile::default()
         };
         let mut xml = Vec::new();

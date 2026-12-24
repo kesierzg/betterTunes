@@ -872,6 +872,9 @@ fn run_sync(
     out: &mut impl Write,
 ) -> io::Result<ExitCode> {
     if dry_run {
+        let mut with = lib.clone();
+        add_take_off(&mut with, profile);
+        let lib = &with;
         let preview = match crate::classic::find(&profile.id) {
             Some(pod) => crate::classic::preview(&pod, lib, profile, remap),
             None => match crate::push::find(&profile.id) {
@@ -996,6 +999,13 @@ fn run_sync(
 
 /// Adds the videos from these files and folders to the library, for
 /// planning and syncing.
+/// Adds stand-ins for the videos to take off the device: a sync removes the
+/// library's tracks that aren't chosen, and these are then such.
+pub fn add_take_off(lib: &mut Library, profile: &Profile) {
+    let gone: Vec<u64> = profile.take_off.iter().copied().filter(|&id| lib.track(id).is_none()).collect();
+    lib.tracks.extend(gone.into_iter().map(|id| bettertunes_core::Track { persistent_id: id, ..Default::default() }));
+}
+
 pub fn add_videos(
     lib: &mut Library,
     paths: &[PathBuf],
@@ -1130,5 +1140,26 @@ pub fn size(bytes: u64) -> String {
         format!("{:.2} GB", b / 1e9)
     } else {
         format!("{:.0} MB", b / 1e6)
+    }
+}
+
+#[cfg(test)]
+mod take_off_tests {
+    use super::*;
+
+    /// Videos to take off count as the library's own, unchosen.
+    #[test]
+    fn takes_off_what_was_asked() {
+        let mut p = Profile::default();
+        p.take_off = [5, 7].into();
+        let mut lib = Library::default();
+        lib.tracks.push(bettertunes_core::Track { persistent_id: 7, title: Some("kept".into()), ..Default::default() });
+        add_take_off(&mut lib, &p);
+        assert_eq!(lib.tracks.len(), 2);
+        assert!(lib.track(5).is_some());
+        assert_eq!(lib.track(7).unwrap().title.as_deref(), Some("kept"));
+        p.selection.everything = true;
+        let plan = sync::plan(&lib, &p.selection, p.conversion, &Remap::default(), false);
+        assert!(plan.items.is_empty());
     }
 }

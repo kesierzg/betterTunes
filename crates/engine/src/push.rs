@@ -113,7 +113,15 @@ pub fn sync(
     } else {
         let device =
             find(&profile.id).ok_or_else(|| format!("{} isn't connected", profile.name))?;
-        run(&device, lib, profile, remap, progress)?
+        let report = run(&device, lib, profile, remap, progress)?;
+        if !profile.take_off.is_empty() {
+            // Done; what was added to the list meanwhile stays on it.
+            if let Ok(Some(mut p)) = Profile::load(&profile.id) {
+                p.take_off.retain(|id| !profile.take_off.contains(id));
+                let _ = p.save();
+            }
+        }
+        report
     };
     report.failed.extend(not_downloaded);
     Ok(report)
@@ -210,7 +218,7 @@ pub fn run(
     // The device's videos from outside the library, scanned afresh so files
     // added to its folders since are included.
     let with_videos;
-    let lib = if profile.selection.videos.is_empty() {
+    let lib = if profile.selection.videos.is_empty() && profile.take_off.is_empty() {
         lib
     } else {
         let mut l = lib.clone();
@@ -221,6 +229,7 @@ pub fn run(
             &profile.selection.videos,
             &profile.selection.video_kinds,
         );
+        crate::sync::add_take_off(&mut l, profile);
         with_videos = l;
         &with_videos
     };
