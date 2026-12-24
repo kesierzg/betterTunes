@@ -13,7 +13,7 @@
 //! item by item. Wallpapers are redrawn for the other
 //! screen's size, in the layout of the other device's own wallpaper file.
 
-use bettertunes_device::afc::Afc;
+use crate::afc2::Root;
 use bettertunes_device::Device;
 use clap::Subcommand;
 use plist::{Dictionary, Value};
@@ -255,9 +255,9 @@ fn chosen(only: &[String]) -> Result<Vec<&'static Group>, String> {
         .collect()
 }
 
-fn afc2(device: &Device) -> Result<Afc, String> {
-    crate::afc2::root_filesystem(device)
-        .map_err(|e| format!("settings need afc2 on the device (`bt jailbreak setup`): {e}"))
+fn afc2(device: &Device) -> Result<Root<'_>, String> {
+    Root::open(device)
+        .map_err(|e| format!("settings need afc2 or SSH on the device (`bt jailbreak setup`): {e}"))
 }
 
 fn value(device: &Device, key: &str) -> String {
@@ -278,7 +278,7 @@ fn local(dir: &Path, path: &str) -> PathBuf {
 /// files by group, and the device they came from.
 fn save(
     device: &Device,
-    afc: &mut Afc,
+    afc: &mut Root,
     dir: &Path,
     groups: &[&Group],
     out: &mut impl Write,
@@ -290,6 +290,17 @@ fn save(
     }
     let mut total = 0;
     let mut by_group = Dictionary::new();
+    // Over SSH, everything in two goes rather than file by file.
+    let named: Vec<String> = groups
+        .iter()
+        .flat_map(|g| g.prefs.iter().map(|p| format!("{PREFS}/{p}")).chain(g.files.iter().map(|f| f.to_string())))
+        .collect();
+    afc.prefetch(&named, false)?;
+    let folders: Vec<String> = groups
+        .iter()
+        .flat_map(|g| g.folders.iter().map(|f| f.to_string()))
+        .collect();
+    afc.prefetch(&folders, true)?;
     for g in groups {
         let mut paths: Vec<String> = Vec::new();
         for p in g.prefs {

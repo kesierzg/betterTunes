@@ -292,7 +292,7 @@ const NOTABLE: &[(&str, &str)] = &[
 
 /// What the jailbreak installed, read through afc2.
 fn jailbreak_section(device: &Device) -> Option<Section> {
-    let mut afc = bettertunes_device::apps::root_filesystem(device).ok()?;
+    let mut afc = crate::afc2::Root::Afc(bettertunes_device::apps::root_filesystem(device).ok()?);
     let found = jailbreak::survey(&mut afc).ok()?;
     let mut tools: Vec<&str> = MARKERS
         .iter()
@@ -399,7 +399,7 @@ const RAW_FILES: &[(&str, &str)] = &[
 /// lockdown store's private parts), and the dpkg package list.
 pub fn raw_jailbreak(device: &Device) -> Option<plist::Dictionary> {
     use plist::Value;
-    let mut afc = bettertunes_device::apps::root_filesystem(device).ok()?;
+    let mut afc = crate::afc2::Root::Afc(bettertunes_device::apps::root_filesystem(device).ok()?);
     let mut out = plist::Dictionary::new();
     for (name, path) in RAW_FILES {
         if let Ok(data) = afc.read_file(path) {

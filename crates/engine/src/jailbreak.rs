@@ -15,6 +15,7 @@
 //! under /var/mobile).
 
 use bettertunes_core::dpkg::{self, Package, TarKind};
+use crate::afc2::Root;
 use bettertunes_device::afc::Afc;
 use bettertunes_device::Device;
 use clap::{Args, Subcommand};
@@ -256,16 +257,29 @@ fn under(root: &str, path: &str) -> String {
     }
 }
 
-fn exists(afc: &mut Afc, path: &str) -> bool {
+fn exists(afc: &mut Root, path: &str) -> bool {
     matches!(afc.file_info(path), Ok(Some(_)))
 }
 
-fn is_file(afc: &mut Afc, path: &str) -> bool {
+fn is_file(afc: &mut Root, path: &str) -> bool {
     matches!(afc.file_info(path), Ok(Some(i)) if i.get("st_ifmt").map(String::as_str) == Some("S_IFREG"))
 }
 
 /// Looks through the device for what the jailbreak added.
-pub fn survey(afc: &mut Afc) -> Result<Found, String> {
+pub fn survey(afc: &mut Root) -> Result<Found, String> {
+    // Over SSH, the small places all in one go.
+    let first: Vec<String> = ["/var/jb/var/lib/dpkg/status", "/var/lib/dpkg/status"]
+        .iter()
+        .map(|p| p.to_string())
+        .chain(SOURCE_FILES.iter().flat_map(|(_, p)| [under("", p), under("/var/jb", p)]))
+        .collect();
+    afc.prefetch(&first, false)?;
+    let dirs: Vec<String> = SOURCE_DIRS
+        .iter()
+        .flat_map(|(_, d)| [under("", d), under("/var/jb", d)])
+        .chain([PREFS.to_owned()])
+        .collect();
+    afc.prefetch(&dirs, true)?;
     let root = if exists(afc, "/var/jb/var/lib/dpkg/status") {
         "/var/jb".to_owned()
     } else {
@@ -370,7 +384,7 @@ fn is_apple_pref(name: &str) -> bool {
 }
 
 fn list(device: &Device, all: bool, out: &mut impl Write) -> Result<(), String> {
-    let mut afc = root_fs(device)?;
+    let mut afc = Root::open(device)?;
     let found = survey(&mut afc)?;
     let w = |out: &mut dyn Write, s: String| writeln!(out, "{s}").map_err(fail);
     if !found.root.is_empty() {
@@ -444,7 +458,7 @@ fn list(device: &Device, all: bool, out: &mut impl Write) -> Result<(), String> 
 }
 
 /// Repository URLs in a source file on the device.
-fn repos_in(afc: &mut Afc, path: &str) -> Vec<String> {
+fn repos_in(afc: &mut Root, path: &str) -> Vec<String> {
     let Ok(data) = afc.read_file(path) else {
         return Vec::new();
     };
@@ -622,7 +636,7 @@ pub fn backup(
     choice: &ChoiceArgs,
     out: &mut impl Write,
 ) -> Result<(), String> {
-    let mut afc = root_fs(device)?;
+    let mut afc = Root::open(device)?;
     let found = survey(&mut afc)?;
     if found.packages.is_empty() && found.sources.is_empty() {
         return Err("no jailbreak package manager found on the device".into());
@@ -762,8 +776,9 @@ fn is_parent(listed: &[&str], path: &str) -> bool {
 
 /// Packs an installed package into a .deb from its files on the device.
 /// Returns how it went, in words.
-fn repack(afc: &mut Afc, root: &str, p: &Package, dest: &Path) -> Result<String, String> {
+fn repack(afc: &mut Root, root: &str, p: &Package, dest: &Path) -> Result<String, String> {
     let info = format!("{root}/var/lib/dpkg/info");
+    afc.prefetch(std::slice::from_ref(&info), true)?;
     let list_path = [
         format!("{info}/{}.list", p.id()),
         format!("{info}/{}:{}.list", p.id(), p.arch()),
@@ -773,6 +788,13 @@ fn repack(afc: &mut Afc, root: &str, p: &Package, dest: &Path) -> Result<String,
     .ok_or("dpkg has no file list for it")?;
     let list = String::from_utf8_lossy(&afc.read_file(&list_path).map_err(fail)?).into_owned();
     let script_base = list_path.trim_end_matches(".list").to_owned();
+    let paths: Vec<String> = list
+        .lines()
+        .map(str::trim)
+        .filter(|p| p.starts_with('/') && *p != "/.")
+        .map(str::to_owned)
+        .collect();
+    afc.prefetch(&paths, false)?;
 
     // data.tar.gz into a temporary file next to the .deb.
     let tmp = dest.with_extension("data.tar.gz");
@@ -931,7 +953,7 @@ pub fn restore(
             .unwrap_or("")
             .to_owned()
     };
-    let mut afc = root_fs(device)?;
+    let mut afc = Root::open(device)?;
     let found = survey(&mut afc)?;
 
     // What would change.
@@ -991,7 +1013,10 @@ pub fn restore(
             continue;
         };
         let device_path = relocate(path, &found.root);
-        let have = repos_in(&mut afc, &device_path);
+        let have = afc
+            .read_file(&device_path)
+            .map(|d| repos_in_data(&device_path, &d))
+            .unwrap_or_default();
         let missing: Vec<String> = repos_in_data(path, &data)
             .into_iter()
             .filter(|u| !have.contains(u))
@@ -1042,25 +1067,25 @@ pub fn restore(
         } else {
             merge_list(current.as_deref().unwrap_or_default(), data, missing)
         };
-        afc.write_file(path, &merged[..]).map_err(fail)?;
+        afc.write_file(path, &merged[..])?;
     }
     if !packages.is_empty() && !over_ssh {
         ensure_dirs(&mut afc, AUTO_INSTALL)?;
         for (id, file) in &packages {
             let local = dir.join("packages").join(file);
-            let f = std::fs::File::open(&local).map_err(|e| format!("{id}: {e}"))?;
-            afc.write_file(&format!("{AUTO_INSTALL}/{file}"), f)
+            let data = std::fs::read(&local).map_err(|e| format!("{id}: {e}"))?;
+            afc.write_file(&format!("{AUTO_INSTALL}/{file}"), &data)
                 .map_err(|e| format!("{id}: {e}"))?;
         }
     }
     let mut new_prefs = Vec::new();
     for name in &prefs {
         let path = format!("{PREFS}/{name}");
-        if !exists(&mut afc, &path) {
+        if !matches!(afc.file_info(&path), Ok(Some(_))) {
             new_prefs.push(path.clone());
         }
         let data = std::fs::read(dir.join("prefs").join(name)).map_err(fail)?;
-        afc.write_file(&path, &data[..]).map_err(fail)?;
+        afc.write_file(&path, &data[..])?;
     }
     if over_ssh {
         return finish_over_ssh(device, dir, &packages, &new_prefs, restart, out);
@@ -1073,8 +1098,7 @@ pub fn restore(
         afc.write_file(
             &format!("{AUTO_INSTALL}/org.bettertunes.prefs-owner.deb"),
             &deb[..],
-        )
-        .map_err(fail)?;
+        )?;
     }
     writeln!(out, "Done.").map_err(fail)?;
     if restart && (!packages.is_empty() || !prefs.is_empty()) {
@@ -1276,10 +1300,10 @@ fn install_ssh(
     files.push((format!("{}-org.bettertunes.restart.deb", files.len() + 1), restart_deb()?));
     let mut restarted = false;
     if via_afc2 {
-        let mut afc = root_fs(device)?;
+        let mut afc = Root::Afc(root_fs(device)?);
         ensure_dirs(&mut afc, AUTO_INSTALL)?;
         for (name, data) in &files {
-            afc.write_file(&format!("{AUTO_INSTALL}/{name}"), &data[..]).map_err(fail)?;
+            afc.write_file(&format!("{AUTO_INSTALL}/{name}"), &data[..])?;
         }
         restarted = device.restart().is_ok();
         if !restarted {
@@ -1611,13 +1635,13 @@ fn merge_cydia_metadata(current: Option<&[u8]>, backup: &[u8], key: &str) -> Res
     Ok(out)
 }
 
-fn ensure_dirs(afc: &mut Afc, path: &str) -> Result<(), String> {
+fn ensure_dirs(afc: &mut Root, path: &str) -> Result<(), String> {
     let mut at = String::new();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         at.push('/');
         at.push_str(part);
-        if !exists(afc, &at) {
-            afc.make_dir(&at).map_err(fail)?;
+        if !matches!(afc.file_info(&at), Ok(Some(_))) {
+            afc.make_dir(&at)?;
         }
     }
     Ok(())
