@@ -50,18 +50,22 @@ pub struct App {
 
 pub struct Installer {
     stream: Box<dyn Stream>,
+    /// The request being answered, for explaining its errors.
+    command: String,
 }
 
 impl Installer {
     pub fn connect(device: &Device) -> Result<Installer> {
         Ok(Installer {
             stream: device.start_service(INSTALLATION_PROXY)?,
+            command: String::new(),
         })
     }
 
     fn request(&mut self, command: &str, args: Dictionary) -> Result<()> {
         let mut msg = args;
         msg.insert("Command".into(), command.into());
+        self.command = command.to_owned();
         write_message(&mut self.stream, &msg)
     }
 
@@ -76,7 +80,7 @@ impl Installer {
                     .get("ErrorDescription")
                     .and_then(Value::as_string)
                     .unwrap_or_default();
-                return Err(Error::Refused(explain(e, detail)));
+                return Err(Error::Refused(explain(&self.command, e, detail)));
             }
             let status = reply.get("Status").and_then(Value::as_string).unwrap_or("");
             if let Some(p) = reply
@@ -201,10 +205,15 @@ impl Installer {
     }
 }
 
-fn explain(error: &str, detail: &str) -> String {
+fn explain(command: &str, error: &str, detail: &str) -> String {
     let why = match error {
-        "APIInternalError" | "UnknownCommand" if detail.is_empty() => {
+        "APIInternalError" | "UnknownCommand" if detail.is_empty() && command == "Archive" => {
             "the device doesn't do this (Archive is gone since iOS 7)"
+        }
+        // Seen on iOS 6 when installd wasn't running: AppSync's installer
+        // restarts it with launchctl, which can fail over SSH.
+        "APIInternalError" if detail.is_empty() && command == "Install" => {
+            "the device's installer isn't answering; restarting the device usually brings it back"
         }
         "ApplicationVerificationFailed" => {
             "the app's signature isn't accepted (a cracked or re-signed IPA needs AppSync on a jailbroken device)"
@@ -272,7 +281,9 @@ mod tests {
 
     #[test]
     fn explains_installer_errors() {
-        assert!(explain("ApplicationVerificationFailed", "").contains("AppSync"));
-        assert_eq!(explain("Weird", "x"), "Weird: x");
+        assert!(explain("Install", "ApplicationVerificationFailed", "").contains("AppSync"));
+        assert_eq!(explain("Install", "Weird", "x"), "Weird: x");
+        assert!(explain("Archive", "APIInternalError", "").contains("iOS 7"));
+        assert!(explain("Install", "APIInternalError", "").contains("restarting"));
     }
 }
