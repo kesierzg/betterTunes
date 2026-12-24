@@ -9,6 +9,15 @@
 //! and the home screen layout last, once the apps are there.
 //! Over SSH nothing restarts the device (a tethered jailbreak wouldn't
 //! come back): packages install with dpkg and it resprings.
+//!
+//! "everything" is the whole device in one folder, for a new jailbreak on
+//! the same device (tethered to untethered) or a move to another: the
+//! jailbreak, apps, the full backup (which restarts the device), the media
+//! folder as it is, and passwords, in that order. The full backup goes
+//! after the apps so that their data has somewhere to go, and before the
+//! media folder, as what it doesn't have of the folders it restores is
+//! removed; passwords wait for the restart, since the full backup replaces
+//! the keychain under the running system.
 
 use crate::backupall::{self, BackupArgs};
 use crate::jailbreak::ChoiceArgs;
@@ -23,9 +32,10 @@ use std::process::ExitCode;
 pub struct RestoreArgs {
     /// A folder made by `bt backup` (or `bt transfer`).
     dir: PathBuf,
-    /// What to put back (asked when left out): jailbreak, apps, app-data,
-    /// photos, memos, music, contacts, calendars, bookmarks, messages,
-    /// calls, notes, passwords, settings, layout.
+    /// What to put back (asked when left out): everything, or any of
+    /// jailbreak, apps, app-data, full, media, photos, memos, music,
+    /// contacts, calendars, bookmarks, messages, calls, notes, passwords,
+    /// settings, layout.
     #[arg(value_name = "PART")]
     parts: Vec<String>,
     /// UDID (or its start) of the device; needed only when several are
@@ -35,10 +45,20 @@ pub struct RestoreArgs {
     /// Only these apps, by bundle ID or name.
     #[arg(long = "app", value_name = "APP")]
     apps: Vec<String>,
+    /// Never restart the device (a tethered jailbreak wouldn't come back):
+    /// you restart it at the end, and put passwords back after that.
+    #[arg(long)]
+    no_restart: bool,
+    /// Password of an encrypted full backup (asked when needed).
+    #[arg(long)]
+    password: Option<String>,
     /// Go ahead without asking.
     #[arg(long)]
     yes: bool,
 }
+
+/// What "everything" puts back, of what the folder has.
+const EVERYTHING: &[&str] = &["jailbreak", "apps", "full", "media", "passwords"];
 
 #[derive(Args)]
 pub struct TransferArgs {
@@ -70,6 +90,8 @@ const ORDER: &[(&str, &str)] = &[
     ("jailbreak", "jailbreak"),
     ("apps", "apps"),
     ("app-data", "apps"),
+    ("full", "full"),
+    ("media", crate::mediacopy::MANIFEST),
     ("photos", "photos"),
     ("memos", "memos"),
     ("music", "music"),
@@ -129,8 +151,17 @@ fn choose(named: &[String], dir: Option<&Path>, yes: bool, verb: &str) -> Result
                 "sms" | "imessage" | "imessages" => "messages".to_owned(),
                 "call-history" | "phone" => "calls".to_owned(),
                 "keychain" | "wifi-passwords" => "passwords".to_owned(),
+                "full-backup" | "itunes" => "full".to_owned(),
                 _ => p,
             };
+            if p == "everything" || p == "all" {
+                for e in EVERYTHING {
+                    if there(e) && !parts.iter().any(|x| x == e) {
+                        parts.push((*e).to_owned());
+                    }
+                }
+                continue;
+            }
             if !ORDER.iter().any(|(o, _)| *o == p) {
                 let all: Vec<&str> = ORDER.iter().map(|(o, _)| *o).collect();
                 return Err(format!("unknown part {p:?} (one of: {})", all.join(", ")));
@@ -166,7 +197,8 @@ pub fn restore_cmd(args: RestoreArgs, out: &mut impl Write) -> io::Result<ExitCo
             return Ok(());
         }
         let device = crate::device::pick(args.device.as_deref()).ok_or("no device")?;
-        restore(&device, &args.dir, &parts, &apps, None, args.yes, out)
+        let how = How { yes: args.yes, no_restart: args.no_restart, password: args.password.clone() };
+        restore(&device, &args.dir, &parts, &apps, None, &how, out)
     })();
     Ok(finish(result))
 }
@@ -201,7 +233,8 @@ pub fn transfer_cmd(args: TransferArgs, library: Option<PathBuf>, out: &mut impl
         }
         let parts: Vec<String> = parts.into_iter().filter(|p| !failed.contains(p)).collect();
         writeln!(out, "\nPutting it on the new device").map_err(fail)?;
-        let done = restore(&to, &base, &parts, &[], Some(&from.udid), args.yes, out);
+        let how = How { yes: args.yes, no_restart: false, password: None };
+        let done = restore(&to, &base, &parts, &[], Some(&from.udid), &how, out);
         // Passwords are kept unencrypted only as long as they're needed.
         let passwords = base.join(crate::keychain::FILE);
         if done.is_ok() && passwords.exists() {
@@ -226,19 +259,48 @@ fn finish(result: Result<(), String>) -> ExitCode {
 
 /// Puts these parts of `dir` on the device. `source` is the old device,
 /// when connected, for decrypting App Store apps.
+/// How a restore goes.
+struct How {
+    yes: bool,
+    /// Nothing restarts the device.
+    no_restart: bool,
+    /// Of an encrypted full backup.
+    password: Option<String>,
+}
+
 fn restore(
     device: &Device,
     dir: &Path,
     parts: &[String],
     apps: &[String],
     source: Option<&str>,
-    yes: bool,
+    how: &How,
     out: &mut impl Write,
 ) -> Result<(), String> {
+    let yes = how.yes;
     let ssh = crate::ssh::available(device);
+    // Checked first, rather than finding out halfway.
+    let full = if parts.iter().any(|p| p == "full") { Some(full_backup(device, dir)?) } else { None };
+    if parts.iter().any(|p| p == "media") {
+        crate::mediacopy::fits(device, dir)?;
+    }
     writeln!(out, "Onto {}:", device.udid).map_err(fail)?;
     for p in parts {
         writeln!(out, "  {}", label(p)).map_err(fail)?;
+    }
+    if let Some((base, src)) = &full {
+        writeln!(
+            out,
+            "  (the full backup of {src} replaces the device's settings and data, and what it doesn't have there \
+             is removed{})",
+            if how.no_restart { "" } else { "; the device restarts after it" }
+        )
+        .map_err(fail)?;
+        crate::fullbackup::describe(&base.join(src), out);
+    }
+    if parts.iter().any(|p| p == "media") {
+        writeln!(out, "  (the media folder replaces the device's music, videos, books and synced photos)")
+            .map_err(fail)?;
     }
     if parts.iter().any(|p| p == "jailbreak") && !ssh {
         writeln!(
@@ -252,10 +314,39 @@ fn restore(
         return Ok(());
     }
     let mut failed = Vec::new();
+    // After a restart the device is a new connection.
+    let mut again: Option<Device> = None;
+    let mut restarted_unseen = false;
     for part in parts {
+        let device = again.as_ref().unwrap_or(device);
         writeln!(out, "== {} ==", label(part)).map_err(fail)?;
         let _ = out.flush();
+        if part == "passwords" && restarted_unseen {
+            writeln!(
+                out,
+                "Not yet: the full backup replaced the keychain, which loads at the next start. Restart the \
+                 device, then: bt restore \"{}\" passwords",
+                dir.display()
+            )
+            .map_err(fail)?;
+            failed.push(part.as_str());
+            continue;
+        }
         let result = match part.as_str() {
+            "full" => {
+                let (base, src) = full.clone().expect("checked above");
+                let r = restore_full(device, &base, &src, how, out);
+                if r.is_ok() && !how.no_restart {
+                    match wait_for(&device.udid, ssh, out) {
+                        Some(d) => again = Some(d),
+                        None => return Err("the device didn't come back after the restart".into()),
+                    }
+                } else if r.is_ok() {
+                    restarted_unseen = true;
+                }
+                r
+            }
+            "media" => crate::mediacopy::restore(device, dir, out),
             "jailbreak" => {
                 let choice = ChoiceArgs { yes, ..Default::default() };
                 // Over SSH: installed now, then a respring; never a restart.
@@ -282,10 +373,85 @@ fn restore(
             failed.push(part.as_str());
         }
     }
+    let device = again.as_ref().unwrap_or(device);
+    if parts.iter().any(|p| p == "media") && !failed.contains(&"media") {
+        if how.no_restart {
+            writeln!(out, "Restart the device so that it loads the music database.").map_err(fail)?;
+        } else {
+            writeln!(out, "Restarting the device so that it loads the music database.").map_err(fail)?;
+            device.restart().map_err(fail)?;
+        }
+    }
     if !failed.is_empty() {
         return Err(format!("not put back: {}", failed.join(", ")));
     }
     writeln!(out, "All done.").map_err(fail)
+}
+
+/// The full backup in `dir/full`: its folder and the UDID it was made
+/// from (this device's own if it's there, else the only one).
+fn full_backup(device: &Device, dir: &Path) -> Result<(PathBuf, String), String> {
+    let base = dir.join("full");
+    let made = |udid: &str| {
+        let d = base.join(udid);
+        d.join("Manifest.plist").exists() || d.join("Manifest.mbdb").exists()
+    };
+    if made(&device.udid) {
+        return Ok((base, device.udid.clone()));
+    }
+    let found: Vec<String> = std::fs::read_dir(&base)
+        .map_err(|e| format!("{}: {e}", base.display()))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| made(n))
+        .collect();
+    match found.as_slice() {
+        [one] => Ok((base, one.clone())),
+        [] => Err(format!("no full backup in {}", base.display())),
+        _ => Err(format!("{} holds full backups of several devices", base.display())),
+    }
+}
+
+/// The full backup put back as a move: the backup's settings too, and
+/// what it doesn't have of what it restores removed (a device's own newer
+/// -wal file would otherwise be read over a restored database).
+fn restore_full(device: &Device, base: &Path, src: &str, how: &How, out: &mut impl Write) -> Result<(), String> {
+    let mut password = how.password.clone();
+    if password.is_none() && crate::fullbackup::is_encrypted(&base.join(src)) {
+        password = crate::host::get().password("Password of the encrypted backup").map_err(fail)?;
+        if password.is_none() {
+            return Err("the backup is encrypted and needs its password".into());
+        }
+    }
+    let options = bettertunes_device::backup::RestoreOptions {
+        reboot: !how.no_restart,
+        system_files: true,
+        preserve_settings: false,
+        remove_not_restored: true,
+        password,
+    };
+    let args = crate::fullbackup::RestoreArgs { base: Some(base.to_path_buf()), source: Some(src.to_owned()), options };
+    crate::fullbackup::run_restore(device, args, out)
+}
+
+/// The device once it's back from a restart: answering lockdown, and SSH
+/// too if it had SSH before.
+fn wait_for(udid: &str, ssh: bool, out: &mut impl Write) -> Option<Device> {
+    let _ = writeln!(out, "Waiting for the device to start again...");
+    // Gone first: it may still answer for a moment.
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(600) {
+        if let Some(d) = crate::device::pick_quietly(udid) {
+            if d.session().is_ok() && (!ssh || crate::ssh::available(&d)) {
+                // Springboard and the services it starts take a moment more.
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                return Some(d);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+    None
 }
 
 /// The bundle ID in a name `bt apps backup` gave: "Name 1.0 (com.x.y)".

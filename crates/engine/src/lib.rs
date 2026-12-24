@@ -26,6 +26,7 @@ pub mod jailbreak;
 pub mod keychain;
 pub mod library;
 pub mod media;
+pub mod mediacopy;
 pub mod navidrome;
 pub mod phone;
 pub mod photodb;

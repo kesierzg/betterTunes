@@ -10,8 +10,15 @@ use std::process::ExitCode;
 #[derive(Args)]
 pub struct BackupArgs {
     /// What to back up (several allowed; asked when left out):
+    ///   everything  the whole device in this one folder, to put back
+    ///             with `bt restore FOLDER everything` after a new
+    ///             jailbreak, or onto another device: full, apps, media,
+    ///             jailbreak and passwords
     ///   full      everything iTunes backs up, in iTunes' format
     ///             (settings, app data, messages, photos...)
+    ///   media     the media folder as it is: music and its database,
+    ///             videos, books, synced photos (goes back only onto the
+    ///             same iOS version)
     ///   apps      apps (.ipa) and their data      app-data  only the data
     ///   photos    the Camera Roll                 memos     voice memos
     ///   music     songs on the device the library doesn't have
@@ -63,7 +70,7 @@ impl BackupArgs {
     }
 }
 
-pub const PARTS: [(&str, &str); 17] = [
+pub const PARTS: [(&str, &str); 18] = [
     (
         "full",
         "Full backup (iTunes format: settings, app data, messages...)",
@@ -73,18 +80,22 @@ pub const PARTS: [(&str, &str); 17] = [
     ("memos", "Voice memos"),
     ("music", "Music the library doesn't have"),
     (
+        "media",
+        "Media folder as it is: music, videos, books, synced photos (same iOS version only)",
+    ),
+    (
         "jailbreak",
-        "Jailbreak: sources, packages, tweak preferences (afc2)",
+        "Jailbreak: sources, packages, tweak preferences (afc2 or SSH)",
     ),
     ("app-data", "Only apps' data"),
     (
         "settings",
-        "iOS settings: language, keyboards, sounds, wallpapers... (afc2)",
+        "iOS settings: language, keyboards, sounds, wallpapers... (afc2 or SSH)",
     ),
     ("layout", "Home screen layout"),
-    ("messages", "Messages and attachments (afc2)"),
-    ("calls", "Call history (afc2)"),
-    ("notes", "Notes (afc2)"),
+    ("messages", "Messages and attachments (afc2 or SSH)"),
+    ("calls", "Call history (afc2 or SSH)"),
+    ("notes", "Notes (afc2 or SSH)"),
     (
         "passwords",
         "Passwords: Wi-Fi, Mail, apps' logins (SSH; saved unencrypted)",
@@ -171,9 +182,15 @@ pub fn back_up(
         let _ = out.flush();
         let result = match part.as_str() {
             "full" => {
-                let into = args.into.as_ref().map(|d| d.join("full"));
+                // With everything, it's kept in the folder with the rest.
+                let into = match &args.into {
+                    Some(d) => Some(d.join("full")),
+                    None if everything(args) => Some(base.join("full")),
+                    None => None,
+                };
                 crate::fullbackup::run_backup(device, into, args.fresh, out)
             }
+            "media" => crate::mediacopy::backup(device, base, out),
             "apps" | "app-data" | "dumps" if no_apps => {
                 let _ = writeln!(out, "No apps chosen.");
                 Ok(())
@@ -251,6 +268,17 @@ pub fn back_up(
     Ok(failed)
 }
 
+/// What "everything" backs up: what `bt restore FOLDER everything` puts
+/// back.
+const EVERYTHING: &[&str] = &["full", "apps", "media", "jailbreak", "passwords"];
+
+fn everything(args: &BackupArgs) -> bool {
+    args.parts
+        .iter()
+        .flat_map(|p| p.split(','))
+        .any(|p| matches!(p.trim().to_ascii_lowercase().as_str(), "everything" | "all"))
+}
+
 /// Asks which of the device's apps to take (all ticked); returns their
 /// bundle IDs.
 fn pick_apps(device: &bettertunes_device::Device) -> Result<Vec<String>, String> {
@@ -279,7 +307,7 @@ fn label(part: &str) -> &str {
 
 /// The parts named (checked, in a fixed order), or asked for.
 fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
-    const ORDER: [&str; 20] = [
+    const ORDER: [&str; 21] = [
         "full",
         "apps",
         "app-data",
@@ -287,6 +315,7 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
         "photos",
         "memos",
         "music",
+        "media",
         "jailbreak",
         "sources",
         "packages",
@@ -320,8 +349,17 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
                     "call-history" | "phone" => "calls".to_owned(),
                     "keychain" | "wifi-passwords" => "passwords".to_owned(),
                     "dump" | "ipas" | "clutch" => "dumps".to_owned(),
+                    "full-backup" | "itunes" => "full".to_owned(),
                     other => other.to_owned(),
                 };
+                if p == "everything" || p == "all" {
+                    for e in EVERYTHING {
+                        if !named.iter().any(|n| n == e) {
+                            named.push((*e).to_owned());
+                        }
+                    }
+                    continue;
+                }
                 if !ORDER.contains(&p.as_str()) {
                     return Err(format!("unknown part {p:?} (one of: {})", ORDER.join(", ")));
                 }
@@ -348,8 +386,8 @@ fn chosen_parts(args: &BackupArgs) -> Result<Vec<String>, String> {
     }
     let labels: Vec<String> = PARTS.iter().map(|(_, l)| l.to_string()).collect();
     let defaults = [
-        false, true, true, true, true, false, false, false, true, true, true, true, true, true,
-        true, false, false,
+        false, true, true, true, true, false, false, false, false, true, true, true, true, true,
+        true, true, false, false,
     ];
     let picked = crate::host::get()
         .choose_many("What to back up (space toggles, enter confirms)", &labels, &defaults)
