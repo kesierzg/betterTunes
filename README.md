@@ -60,9 +60,9 @@ screen; – not possible there; empty: not tested, or no record of it.
 
 | | 1.1.2 | 3.1.3 | 4.2.1 | 6.1.3 | 8.4.1 | 9.3.6 | 10.3.3 |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
-| Songs and playlists | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 | ✅ |
+| Songs and playlists | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Removing unticked songs | ✅ | ✅ | ✅ | | ✅ | ✅ | ✅ |
-| Videos | ✅ | 🟡 | ✅ | | ✅ | 🟡 | ✅ |
+| Videos | ✅ | 🟡 | ✅ | | ✅ | ✅ | ✅ |
 | Podcasts, audiobooks | | | ✅ | | | 🟡 | |
 | Ringtones | – | | ✅ | | | 🟡 | |
 | Play counts back | ✅ | ✅ | ✅ | ✅ | | | |
