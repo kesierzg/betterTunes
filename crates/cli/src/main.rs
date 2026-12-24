@@ -4,7 +4,7 @@ use bettertunes_core::{clones, Library, Track};
 use bettertunes_device::{find_devices, ipod, lockdown::Lockdown, model_name, Device};
 use bettertunes_engine::library::{open_library, remap};
 use bettertunes_engine::{
-    apps, backupall, books, device, files, host, jailbreak, media, navidrome, pim, pull, ssh, sync,
+    apps, backupall, books, device, files, host, jailbreak, media, navidrome, pim, pull, ssh, store, sync,
     transfer, watch,
 };
 use bettertunes_engine::note;
@@ -119,6 +119,10 @@ enum Command {
     /// Apps: list, install and remove them, back up apps (IPA) and their
     /// data, put data back.
     Apps(apps::AppsArgs),
+    /// The App Store account's apps, as iTunes used to show them: sign in,
+    /// list what's bought, search, and download IPAs, also older versions
+    /// for old devices. Uses ipatool.
+    Store(store::StoreArgs),
     /// Jailbreak: list, back up and restore package manager sources,
     /// installed packages (as .deb files) and tweak preferences (afc2).
     Jailbreak(jailbreak::JailbreakArgs),
@@ -322,6 +326,7 @@ fn run(cli: Cli, mut out: Box<dyn Write>) -> ExitCode {
         Command::Calendars(args) => pim::calendars_cmd(args, out),
         Command::Bookmarks(args) => pim::bookmarks_cmd(args, out),
         Command::Apps(args) => apps::run(args, out),
+        Command::Store(args) => store::run(args, out),
         Command::Jailbreak(args) => jailbreak::run(args, out),
         Command::Files(args) => files::run(args, out),
         Command::Watch {
@@ -761,6 +766,7 @@ fn report(
         | Command::Calendars(_)
         | Command::Bookmarks(_)
         | Command::Apps(_)
+        | Command::Store(_)
         | Command::Jailbreak(_)
         | Command::Files(_)
         | Command::Watch { .. }

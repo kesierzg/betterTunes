@@ -211,6 +211,12 @@ bt apps layout save FILE | load FILE | copy --from UDID   # home screen pages, d
 bt apps decrypt A.ipa B.ipa [--out DIR]   # App Store apps, for a device with another Apple ID
 bt apps dump DIR [NAME ...] [--only original|decrypted|clutch] [--data] [--delete] [--again]
                                    # IPAs made on the device: original + decrypted (SSH)
+bt store login | logout | account       # an Apple ID, through ipatool
+bt store purchases [FILTER]             # every app it owns, delisted ones too
+bt store search TERM [--country us]
+bt store versions APP
+bt store get APP ... [--version ID] [--device UDID] [--install]
+bt store downloads
 bt apps archived DIR|A.ipa ...     # which ones the iPhoneOS Obscura collection lacks
 
 # Backups
@@ -585,6 +591,17 @@ from `BT_SSH_PASSWORD`). On such devices, when the installation service
 doesn't start, `bt apps install` and `restore-data` use SSH too: IPA
 Installer Console (`installipa`) installs, and data goes into the app's
 folder.
+
+`bt store` brings back the App Store part of iTunes: it lists the apps an
+Apple ID owns, searches the store, and downloads apps as IPAs. With
+`--device` it gets the newest version that device runs: the store doesn't
+say what a version needs, so it downloads a few to find out. An app only
+opens on a device where the Apple ID that got it is signed in. Free apps can
+be added to the account; paid ones have to be bought in the App Store first.
+It needs [ipatool](https://github.com/majd/ipatool) (`brew install
+ipatool`), which keeps the login, password included, in the keychain until
+`bt store logout`. `bt tui` has the same under App Store. Signing in to
+Apple's servers and installing from there are not tested yet.
 
 `bt apps layout` saves, loads or copies the home screen layout through
 SpringBoard's service, as iTunes arranges it, leaving out apps the device

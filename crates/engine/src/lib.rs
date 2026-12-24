@@ -34,6 +34,7 @@ pub mod pull;
 pub mod push;
 pub mod settings;
 pub mod ssh;
+pub mod store;
 pub mod sync;
 pub mod tones;
 pub mod transfer;

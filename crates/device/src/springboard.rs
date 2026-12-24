@@ -40,6 +40,24 @@ pub fn icon_state(device: &Device) -> Result<Vec<Value>> {
     }
 }
 
+/// The icons of apps, as PNG files, by bundle ID; those it has none for
+/// are left out.
+pub fn icons(device: &Device, apps: &[String]) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut s = device.start_service(SERVICE)?;
+    let mut found = Vec::new();
+    for id in apps {
+        let mut req = Dictionary::new();
+        req.insert("command".into(), "getIconPNGData".into());
+        req.insert("bundleId".into(), id.as_str().into());
+        send(&mut s, &req)?;
+        let reply = receive(&mut s)?;
+        if let Some(png) = reply.as_dictionary().and_then(|d| d.get("pngData")?.as_data()) {
+            found.push((id.clone(), png.to_vec()));
+        }
+    }
+    Ok(found)
+}
+
 /// Arranges the home screen as `pages` (the dock first). SpringBoard
 /// leaves out apps it doesn't have and puts its apps the layout doesn't
 /// mention at the end.

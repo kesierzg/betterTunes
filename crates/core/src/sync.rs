@@ -105,6 +105,17 @@ impl PlaylistRef {
             _ => self.name == p.name,
         }
     }
+
+    /// The playlist in `lib`. IDs change when the library does (from iTunes
+    /// to a Navidrome server, say), so when none has the ID, it's the one
+    /// with exactly this name, if there's just one.
+    pub fn find<'a>(&self, lib: &'a Library) -> Option<&'a Playlist> {
+        let lists = || lib.playlists.iter().filter(|p| !p.is_master);
+        lists().find(|p| self.matches(p)).or_else(|| {
+            let mut named = lists().filter(|p| p.name == self.name);
+            named.next().filter(|_| named.next().is_none())
+        })
+    }
 }
 
 /// An album, by name and album artist (or artist when there's none).
@@ -157,12 +168,22 @@ impl Selection {
         let mut found = Vec::new();
         let mut missing = Vec::new();
         for r in &self.playlists {
-            match lib.playlists.iter().find(|p| !p.is_master && r.matches(p)) {
+            match r.find(lib) {
                 Some(p) => found.push(p),
                 None => missing.push(r),
             }
         }
         (found, missing)
+    }
+
+    /// Points the playlists chosen in another library at this one's (see
+    /// [`PlaylistRef::find`]).
+    pub fn relink(&mut self, lib: &Library) {
+        for r in &mut self.playlists {
+            if let Some(p) = r.find(lib) {
+                *r = PlaylistRef::new(p);
+            }
+        }
     }
 }
 
@@ -805,6 +826,24 @@ mod tests {
         let made = Some(Action::Convert { to: Encoding::Mp3(192) });
         assert_eq!([1, 2, 3, 4].map(|id| action(&mp3, id)), [made; 4]);
         assert_eq!(action(&mp3, 7), Some(Action::Copy));
+    }
+
+    #[test]
+    fn finds_playlists_after_the_library_changed() {
+        let mut lib = library();
+        let old = PlaylistRef { persistent_id: Some("00000000000000FF".into()), name: "mix".into() };
+        assert_eq!(old.find(&lib).unwrap().persistent_id, Some(0xAB));
+        let mut sel = Selection { playlists: vec![old.clone()], ..Selection::default() };
+        sel.relink(&lib);
+        assert_eq!(sel.playlists[0].persistent_id.as_deref(), Some("00000000000000AB"));
+        // A renamed playlist is still found by its ID.
+        lib.playlists[1].name = "renamed".into();
+        assert!(sel.playlists[0].find(&lib).is_some());
+        assert!(old.find(&lib).is_none());
+        // Two of the name: which one was meant isn't known.
+        lib.playlists[1].name = "mix".into();
+        lib.playlists.push(Playlist { persistent_id: Some(0xCD), ..lib.playlists[1].clone() });
+        assert!(old.find(&lib).is_none());
     }
 
     #[test]

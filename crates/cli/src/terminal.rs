@@ -91,6 +91,19 @@ impl Host for Terminal {
             .map_err(io_err)
     }
 
+    fn text(&self, prompt: &str) -> io::Result<Option<String>> {
+        if !self.interactive() {
+            return Ok(None);
+        }
+        self.clear_bar();
+        dialoguer::Input::<String>::new()
+            .with_prompt(prompt)
+            .allow_empty(true)
+            .interact_text()
+            .map(Some)
+            .map_err(io_err)
+    }
+
     fn password(&self, prompt: &str) -> io::Result<Option<String>> {
         if !self.interactive() {
             return Ok(None);

@@ -12,6 +12,7 @@
 //! left out.
 
 use crate::library::remap;
+use crate::store;
 use bettertunes_core::profile::{self, Profile, Storage};
 use bettertunes_core::sync::{self, AlbumRef, Conversion, PlaylistRef, Selection};
 use bettertunes_core::{artwork, transcode, Library, MediaKind, Track, VideoKind};
@@ -45,6 +46,7 @@ pub const METHODS: &[(&str, bool)] = &[
     ("device.storage", true),
     ("device.info", true),
     ("apps.list", true),
+    ("apps.icons", true),
     ("files.list", true),
     ("library.info", false),
     ("library.reload", false),
@@ -56,6 +58,13 @@ pub const METHODS: &[(&str, bool)] = &[
     ("profile.set", false),
     ("plan.get", false),
     ("backups.list", false),
+    ("store.account", false),
+    ("store.purchases", false),
+    ("store.search", false),
+    ("store.lookup", false),
+    ("store.versions", false),
+    ("store.version", false),
+    ("store.downloads", false),
 ];
 
 /// Held while a profile is read, changed and written.
@@ -105,6 +114,63 @@ impl Api {
             "apps.list" => {
                 p.only(&["device", "system"])?;
                 apps(&device(p.str("device")?)?, p.bool("system")?.unwrap_or(false))
+            }
+            "apps.icons" => {
+                p.only(&["device", "apps"])?;
+                let apps = p.strings("apps")?.unwrap_or_default();
+                let icons = bettertunes_device::springboard::icons(&device(p.str("device")?)?, &apps)
+                    .map_err(fail)?;
+                let icons: serde_json::Map<String, Value> =
+                    icons.into_iter().map(|(id, png)| (id, json!(base64(&png)))).collect();
+                Ok(json!({ "icons": icons }))
+            }
+            "store.account" => {
+                p.only(&[])?;
+                let a = store::account()?;
+                Ok(match a {
+                    Some(a) => json!({ "signed_in": true, "name": a.name, "apple_id": a.apple_id }),
+                    None => json!({ "signed_in": false }),
+                })
+            }
+            "store.purchases" => {
+                p.only(&[])?;
+                Ok(store_apps(&store::purchases()?))
+            }
+            "store.search" => {
+                p.only(&["term", "country", "limit"])?;
+                let limit = p.number("limit")?.unwrap_or(25).min(200) as u32;
+                Ok(store_apps(&store::search(p.str("term")?, p.opt_str("country")?, limit)?))
+            }
+            "store.lookup" => {
+                p.only(&["apps", "country"])?;
+                let ids = p.read("apps", "a list of app numbers", |v| {
+                    v.as_array()?.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>()
+                })?;
+                Ok(store_apps(&store::lookup(&ids.unwrap_or_default(), p.opt_str("country")?)?))
+            }
+            "store.versions" => {
+                p.only(&["app"])?;
+                Ok(json!({ "versions": store::versions(p.str("app")?)? }))
+            }
+            "store.version" => {
+                p.only(&["app", "version"])?;
+                let (version, date) = store::version(p.str("app")?, p.str("version")?)?;
+                Ok(json!({ "version": version, "released": date }))
+            }
+            "store.downloads" => {
+                p.only(&[])?;
+                let apps: Vec<Value> = store::downloads()?.iter().map(|a| object([
+                    ("path", Some(json!(a.path))),
+                    ("store_id", a.id.map(|i| json!(i))),
+                    ("id", Some(json!(a.bundle_id))),
+                    ("name", Some(json!(a.name))),
+                    ("version", Some(json!(a.version))),
+                    ("min_ios", a.min_ios.as_ref().map(|v| json!(v))),
+                    ("size", Some(json!(a.size))),
+                    ("processors", Some(json!(a.processors))),
+                    ("icon", a.icon().map(|i| json!(base64(&i)))),
+                ])).collect();
+                Ok(json!({ "folder": store::folder()?, "apps": apps }))
             }
             "files.list" => {
                 p.only(&["device", "path", "root", "app"])?;
@@ -172,18 +238,18 @@ impl Api {
             }
             "profile.list" => {
                 let all = Profile::all().map_err(fail)?;
-                Ok(json!({ "profiles": all.iter().map(profile_json).collect::<Vec<_>>() }))
+                Ok(json!({ "profiles": all.iter().map(|p| self.profile_json(p)).collect::<Vec<_>>() }))
             }
             "profile.get" => {
                 p.only(&["device"])?;
-                Ok(profile_json(&find_profile(p.str("device")?)?))
+                Ok(self.profile_json(&find_profile(p.str("device")?)?))
             }
             "profile.set" => {
                 let _one = PROFILES.lock().unwrap_or_else(|e| e.into_inner());
                 let mut profile = find_profile(p.str("device")?)?;
                 change_profile(&mut profile, params, &["device"])?;
                 profile.save().map_err(fail)?;
-                Ok(profile_json(&profile))
+                Ok(self.profile_json(&profile))
             }
             "plan.get" => self.plan(params),
             "backups.list" => backups(),
@@ -205,6 +271,16 @@ impl Api {
         Ok(opened)
     }
 
+    /// A profile, with its playlists' IDs as they are in the library that's
+    /// open, if it is by now.
+    fn profile_json(&self, p: &Profile) -> Value {
+        let mut p = p.clone();
+        if let Some(l) = self.library.try_lock().ok().and_then(|l| l.clone()) {
+            p.selection.relink(&l.lib);
+        }
+        profile_json(&p)
+    }
+
     fn library_info(&self) -> Reply {
         let lib = self.library()?;
         let server = crate::navidrome::is_server_library(&lib.lib);
@@ -221,7 +297,6 @@ impl Api {
 
     /// The cover of a track: embedded, else iTunes' own, else the server's.
     fn artwork(&self, id: &str, size: u32) -> Reply {
-        use base64::Engine;
         let lib = self.library()?;
         let id = u64::from_str_radix(id, 16)
             .map_err(|_| ApiError::Params("track: not a track ID".into()))?;
@@ -263,7 +338,7 @@ impl Api {
         let mime = if bytes.starts_with(b"\x89PNG") { "image/png" } else { "image/jpeg" };
         Ok(json!({
             "mime": mime,
-            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "data": base64(&bytes),
         }))
     }
 
@@ -477,6 +552,28 @@ fn device_storage(id: &str) -> Reply {
 
 fn storage_json(s: &Storage) -> Value {
     json!({ "total": s.total, "free": s.free, "music": s.music })
+}
+
+fn base64(data: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+fn store_apps(apps: &[store::App]) -> Value {
+    let text = |v: &Option<String>| v.as_ref().map(|v| json!(v));
+    let apps: Vec<Value> = apps.iter().map(|a| object([
+        ("store_id", Some(json!(a.id))),
+        ("id", Some(json!(a.bundle_id))),
+        ("name", Some(json!(a.name))),
+        ("version", Some(json!(a.version))),
+        ("price", text(&a.price)),
+        ("seller", text(&a.seller)),
+        ("min_ios", text(&a.min_ios)),
+        ("size", a.size.map(|s| json!(s))),
+        ("icon", text(&a.icon)),
+        ("purchased", text(&a.purchased)),
+    ])).collect();
+    json!({ "apps": apps })
 }
 
 fn apps(device: &Device, system: bool) -> Reply {

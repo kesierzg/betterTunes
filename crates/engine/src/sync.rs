@@ -588,7 +588,7 @@ fn pick(lib: &Library, profile: &mut Profile) -> io::Result<bool> {
             p.track_ids.len(),
             size(size_of(&one))
         ));
-        checked.push(profile.selection.playlists.iter().any(|r| r.matches(p)));
+        checked.push(profile.selection.playlists.iter().any(|r| r.find(lib).is_some_and(|f| std::ptr::eq(f, *p))));
     }
     if let Some(room) = profile.room_for_music() {
         crate::note!("Room for music on {}: {}", profile.name, size(room));

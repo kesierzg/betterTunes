@@ -3,6 +3,7 @@
 
 use bettertunes_engine::sync::{self as cli, Seen};
 use bettertunes_core::profile::{self, Profile, Storage};
+use bettertunes_engine::store;
 use bettertunes_core::sync::{self, AlbumRef, Conversion, PlaylistRef, Remap, Skip};
 use bettertunes_core::transcode::{self, Encoder};
 use bettertunes_core::{Library, VideoKind};
@@ -33,14 +34,16 @@ enum Section {
     Videos,
     Memos,
     Apps,
+    Store,
     Info,
 }
 
-const SECTIONS: [(Section, &str); 5] = [
+const SECTIONS: [(Section, &str); 6] = [
     (Section::Music, "Music"),
     (Section::Videos, "Videos"),
     (Section::Memos, "Podcasts & Voice Memos"),
     (Section::Apps, "Apps"),
+    (Section::Store, "App Store"),
     (Section::Info, "Info"),
 ];
 
@@ -125,6 +128,40 @@ enum Msg {
         Result<Vec<bettertunes_device::info::Section>, String>,
     ),
     Finished(String),
+    /// Apps from the store: found by a search, or without one the
+    /// account's own.
+    Store(Option<String>, Result<Vec<store::App>, String>),
+}
+
+/// The App Store section.
+struct StorePane {
+    apps: Loaded<Vec<store::App>>,
+    /// What was searched for; none shows the account's apps.
+    searched: Option<String>,
+    /// The search being typed in.
+    typing: Option<String>,
+    /// Leave the full screen to sign in.
+    sign_in: bool,
+}
+
+/// Shows a download's progress.
+struct StoreWatch(mpsc::Sender<Msg>);
+
+impl store::Watch for StoreWatch {
+    fn progress(&self, label: &str, done: u64, total: u64) {
+        let mb = |b: u64| (b / 1_000_000) as usize;
+        let _ = self.0.send(match total {
+            0 => Msg::Status(format!("{label}: {} MB", mb(done))),
+            _ => Msg::Bar(format!("{label} (MB)"), mb(done.min(total)), mb(total).max(1)),
+        });
+    }
+    fn say(&self, text: &str) {
+        let _ = self.0.send(Msg::Status(text.trim().into()));
+    }
+    // Enter on an app is what says to get it.
+    fn may_add(&self, _: &str) -> bool {
+        true
+    }
 }
 
 struct App<'a> {
@@ -142,6 +179,7 @@ struct App<'a> {
     memo_tab: usize,
     pane: Pane,
     pane_table: TableState,
+    store: StorePane,
     /// The IPA path being typed in, on the Apps section.
     installing: Option<String>,
     /// An app waiting for a second `x` to be removed.
@@ -331,10 +369,13 @@ impl<'a> App<'a> {
         lib: &'a Library,
         remap: &'a Remap,
         cancel: &'a AtomicBool,
-        devices: Vec<Device>,
+        mut devices: Vec<Device>,
         tx: mpsc::Sender<Msg>,
         rx: mpsc::Receiver<Msg>,
     ) -> App<'a> {
+        for d in &mut devices {
+            d.profile.selection.relink(lib);
+        }
         let mut app = App {
             lib,
             library: String::new(),
@@ -347,6 +388,7 @@ impl<'a> App<'a> {
             memo_tab: 0,
             pane: Pane::new(),
             pane_table: TableState::default().with_selected(0),
+            store: StorePane { apps: Loaded::No, searched: None, typing: None, sign_in: false },
             installing: None,
             confirm_uninstall: None,
             tab: 0,
@@ -395,6 +437,17 @@ impl<'a> App<'a> {
                         self.key(key, scope);
                     }
                 }
+            }
+            if std::mem::take(&mut self.store.sign_in) {
+                ratatui::restore();
+                println!("Signing in to the App Store (Enter on an empty line stops).");
+                self.message = match store::login_asking(None) {
+                    Ok(a) => format!("Signed in as {}.", a.name),
+                    Err(e) => format!("Couldn't sign in: {e}"),
+                };
+                *terminal = ratatui::init();
+                self.store.searched = None;
+                self.load(true);
             }
         }
         Ok(())
@@ -449,6 +502,14 @@ impl<'a> App<'a> {
                     Err(e) => Loaded::Failed(e),
                 }
             }
+            Msg::Store(searched, r) => {
+                if searched == self.store.searched {
+                    self.store.apps = match r {
+                        Ok(v) => Loaded::Ready(v),
+                        Err(e) => Loaded::Failed(e),
+                    };
+                }
+            }
             // For a device no longer shown.
             Msg::Memos(..) | Msg::Apps(..) | Msg::Info(..) => {}
             Msg::Finished(text) => {
@@ -488,6 +549,23 @@ impl<'a> App<'a> {
                     path.pop();
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => path.push(c),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(term) = &mut self.store.typing {
+            match key.code {
+                KeyCode::Esc => self.store.typing = None,
+                KeyCode::Enter => {
+                    let term = self.store.typing.take().unwrap_or_default().trim().to_owned();
+                    self.store.searched = (!term.is_empty()).then_some(term);
+                    self.pane_table.select(Some(0));
+                    self.load(true);
+                }
+                KeyCode::Backspace => {
+                    term.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => term.push(c),
                 _ => {}
             }
             return;
@@ -643,6 +721,20 @@ impl<'a> App<'a> {
     /// background, unless it's there already (or `again`).
     fn load(&mut self, again: bool) {
         let index = self.current;
+        if self.section == Section::Store {
+            if again || matches!(self.store.apps, Loaded::No) {
+                self.store.apps = Loaded::Loading;
+                let (searched, tx) = (self.store.searched.clone(), self.tx.clone());
+                std::thread::spawn(move || {
+                    let r = match &searched {
+                        Some(term) => store::search(term, None, 50),
+                        None => store::purchases(),
+                    };
+                    let _ = tx.send(Msg::Store(searched, r));
+                });
+            }
+            return;
+        }
         if !self.devices[index].connected {
             return;
         }
@@ -682,6 +774,12 @@ impl<'a> App<'a> {
 
     /// Rows in the current device section's table.
     fn pane_rows(&self) -> usize {
+        if self.section == Section::Store {
+            return match &self.store.apps {
+                Loaded::Ready(a) => a.len(),
+                _ => 0,
+            };
+        }
         match (self.section, &self.pane.memos, &self.pane.apps) {
             (Section::Memos, Loaded::Ready(m), _) if self.memo_tab == 0 => m.len(),
             (Section::Apps, _, Loaded::Ready(a)) => a.len(),
@@ -711,6 +809,42 @@ impl<'a> App<'a> {
             Loaded::Ready(apps) => apps.get(self.pane_table.selected()?),
             _ => None,
         }
+    }
+
+    /// Downloads the highlighted store app: the newest version the current
+    /// device runs, installed on it too, or just the newest.
+    fn get_store_app(&mut self, install: bool) {
+        let at = self.pane_table.selected().unwrap_or(0);
+        let Loaded::Ready(apps) = &self.store.apps else { return };
+        let Some(app) = apps.get(at).cloned() else { return };
+        if self.busy {
+            self.message = "Wait for the current job to finish.".into();
+            return;
+        }
+        if install && !self.devices[self.current].connected {
+            self.message = format!("{} isn't connected (s only downloads the app).", self.profile().name);
+            return;
+        }
+        self.busy = true;
+        self.message = format!("Getting {}...", app.name);
+        let (id, tx) = (self.profile().id.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let number = app.id.to_string();
+            let watch = StoreWatch(tx.clone());
+            let r = store::folder().and_then(|dir| {
+                if !install {
+                    let ipa = store::download(&number, None, &dir, &watch)?;
+                    return Ok(format!("Saved {} {} in {}.", ipa.name, ipa.version, dir.display()));
+                }
+                let device = bettertunes_engine::push::find(&id).ok_or("the device isn't connected")?;
+                let target = store::Target::of(&device)?;
+                let ipa = store::download_for(&number, &target, &dir, &watch)?;
+                let _ = tx.send(Msg::Status(format!("Installing {} {}...", ipa.name, ipa.version)));
+                bettertunes_engine::apps::install_one(&device, &ipa.path, &mut std::io::sink())?;
+                Ok(format!("Installed {} {}. It opens where this Apple ID is signed in.", ipa.name, ipa.version))
+            });
+            let _ = tx.send(Msg::Finished(r.unwrap_or_else(|e| format!("{}: {e}", app.name))));
+        });
     }
 
     fn pane_key(&mut self, key: KeyEvent) {
@@ -788,6 +922,23 @@ impl<'a> App<'a> {
                     );
                 }
             }
+            KeyCode::Char('/') if self.section == Section::Store => {
+                self.store.typing = Some(String::new());
+            }
+            KeyCode::Char('p') if self.section == Section::Store => {
+                self.store.searched = None;
+                self.pane_table.select(Some(0));
+                self.load(true);
+            }
+            KeyCode::Char('L') if self.section == Section::Store => {
+                if self.busy {
+                    self.message = "Wait for the current job to finish.".into();
+                } else {
+                    self.store.sign_in = true;
+                }
+            }
+            KeyCode::Enter if self.section == Section::Store => self.get_store_app(true),
+            KeyCode::Char('s') if self.section == Section::Store => self.get_store_app(false),
             KeyCode::Char('i') if self.section == Section::Apps => {
                 self.installing = Some("~/".into());
             }
@@ -1609,6 +1760,53 @@ impl<'a> App<'a> {
                     .row_highlight_style(highlight);
                 f.render_stateful_widget(table, area, &mut self.pane_table);
             }
+            Section::Store => {
+                let title = match &self.store.searched {
+                    Some(term) => format!(" App Store: \"{term}\" "),
+                    None => " App Store: your apps ".to_owned(),
+                };
+                let apps = match &self.store.apps {
+                    Loaded::Ready(apps) => apps,
+                    Loaded::Failed(e) if e == store::NOT_SIGNED_IN => {
+                        note(f, title, "Sign in with L to see your apps and get them, or search with /.".into());
+                        return;
+                    }
+                    Loaded::Failed(e) => {
+                        note(f, title, format!("{e} (R tries again)"));
+                        return;
+                    }
+                    Loaded::Loading | Loaded::No => {
+                        note(f, title, "Asking the App Store...".into());
+                        return;
+                    }
+                };
+                let rows: Vec<Row> = apps
+                    .iter()
+                    .map(|a| {
+                        let date = a.purchased.as_deref().and_then(|d| d.get(..10));
+                        Row::new(vec![
+                            Cell::from(a.name.clone()),
+                            Cell::from(a.version.clone()),
+                            Cell::from(Span::styled(a.bundle_id.clone(), dim)),
+                            Cell::from(a.min_ios.clone().unwrap_or_default()),
+                            Cell::from(date.map(str::to_owned).or(a.price.clone()).unwrap_or_default()),
+                        ])
+                    })
+                    .collect();
+                let columns = [
+                    Constraint::Fill(2),
+                    Constraint::Length(10),
+                    Constraint::Fill(2),
+                    Constraint::Length(9),
+                    Constraint::Length(10),
+                ];
+                let last = if self.store.searched.is_some() { "Price" } else { "Bought" };
+                let table = Table::new(rows, columns)
+                    .header(Row::new(["Name", "Version", "Bundle ID", "Needs iOS", last]).style(dim))
+                    .block(block(format!("{title}({}) ", apps.len())))
+                    .row_highlight_style(highlight);
+                f.render_stateful_widget(table, area, &mut self.pane_table);
+            }
             Section::Apps => {
                 let title = " Apps ".to_owned();
                 let (failed, loading) = match &self.pane.apps {
@@ -1781,6 +1979,8 @@ impl<'a> App<'a> {
         ])];
         let status = if let Some(path) = &self.installing {
             format!("Install IPA: {path}_")
+        } else if let Some(term) = &self.store.typing {
+            format!("Search the App Store: {term}_")
         } else if let Some(name) = &self.renaming {
             format!("New name: {name}_")
         } else if let Some(path) = &self.adding_video {
@@ -1808,6 +2008,10 @@ impl<'a> App<'a> {
             " ←/→ voice memos, podcasts  e copy all to ~/Documents/betterTunes  R reload  tab next section  d device  q quit"
         } else if self.section == Section::Apps {
             " b back up app and data  i install IPA  x remove  R reload  tab next section  d device  q quit"
+        } else if self.store.typing.is_some() {
+            " type an app's name   enter search   esc cancel"
+        } else if self.section == Section::Store {
+            " enter get and install (the newest that runs)  s only save the IPA  / search  p your apps  L sign in  tab next section  d device  q quit"
         } else if self.section == Section::Info {
             " ↑/↓ scroll  R reload  tab next section  d device  n rename  q quit"
         } else if self.adding_video.is_some() {
@@ -2144,6 +2348,25 @@ mod tests {
         // Removing asks for a second x.
         press(&mut app, &[KeyCode::Char('x')]);
         assert!(app.message.contains("Press x again"), "{}", app.message);
+        // The store, as if it answered.
+        app.store.apps = Loaded::Failed(store::NOT_SIGNED_IN.into());
+        press(&mut app, &[KeyCode::Tab]);
+        assert_eq!(app.section, Section::Store);
+        assert!(screen(&mut app, 120, 16).contains("Sign in with L"));
+        app.store.apps = Loaded::Ready(vec![store::App {
+            id: 1,
+            name: "Old Game".into(),
+            bundle_id: "com.example.game".into(),
+            purchased: Some("2010-05-01T10:00:00Z".into()),
+            ..store::App::default()
+        }]);
+        let s = screen(&mut app, 120, 16);
+        assert!(s.contains("Old Game") && s.contains("2010-05-01") && s.contains("your apps (1)"), "{s}");
+        // An answer to an earlier question is passed over.
+        app.handle(Msg::Store(Some("old".into()), Ok(Vec::new())));
+        assert_eq!(app.pane_rows(), 1);
+        press(&mut app, &[KeyCode::Char('/'), KeyCode::Char('q'), KeyCode::Esc]);
+        assert!(!app.quit && app.store.typing.is_none());
         press(&mut app, &[KeyCode::Tab]);
         assert_eq!(app.section, Section::Info);
         assert!(app.confirm_uninstall.is_none());

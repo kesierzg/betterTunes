@@ -93,6 +93,8 @@ A `*` marks those that talk to a device: they take from a moment to a minute, ar
 
 **`apps.list`** * `{device, system?}` → `{apps: [{id, name, version, system, file_sharing, size, data_size}]}`
 
+**`apps.icons`** * `{device, apps: [ID...]}` → `{icons: {ID: base64 of a PNG}}`, without those that have none. Ask for some 20 at a time.
+
 **`files.list`** * `{device, path?, root?, app?}` → `{path, entries: [{name, folder, link, size, modified}]}`. The media area by default; `root: true` is the whole filesystem (jailbreak with afc2), `app: "com.example.app"` an app's files.
 
 ### Library
@@ -158,6 +160,24 @@ betterTunes keeps a profile for each device, also while it's away.
 
 ### Others
 
+### The App Store
+
+These need `ipatool` in the `PATH` (or its path in `BT_IPATOOL`) and, but for `store.search`, `store.lookup` and `store.downloads`, someone signed in: run the job `store login`, which asks for the Apple ID and the code as `text` questions and the password as a `password` one. ipatool keeps the login in the keychain. They ask Apple, so some take seconds.
+
+**`store.account`** → `{signed_in, name, apple_id}`
+
+**`store.purchases`** → `{apps}`, what the account owns for iPhone and iPad, the latest first: `{store_id, id, name, version, purchased}`; `id` is the bundle ID
+
+**`store.search`** `{term, country?, limit?}` → `{apps}` with `price`, `seller`, `min_ios`, `size` and `icon` (an address) too
+
+**`store.lookup`** `{apps: [store_id...], country?}` → the same for these apps; those that left the store are missing, though owners can often still download them
+
+**`store.versions`** `{app}` → `{versions}`, IDs, the newest first; `app` is a store number as text, or a bundle ID
+
+**`store.version`** `{app, version}` → `{version, released}`; one request to Apple each, so ask for those on screen
+
+**`store.downloads`** → `{folder, apps: [{path, store_id, id, name, version, min_ios, size, processors, icon}]}`, the IPAs in betterTunes' folder; `icon` is a base64 JPEG
+
 **`backups.list`** → `{backups}` in betterTunes' folder, newest first: `{kind: "full", path, device, name, product, version, made}` or `{kind: "parts", path, device, name, parts: ["apps", "photos"], made}`.
 
 **`commands.list`** → every `bt` command with its options, help and subcommands: `{name, help, args: [{name, option, takes_value, many, required, values, help}], commands: [...]}`. `option` is null for a plain value. With this you can offer the commands you made no screen for, including ones added after your program was written. An option belongs right after the command it's listed under.
@@ -193,6 +213,7 @@ Text is written for people. Show it, don't parse it: words change without the pr
 | `confirm` | true or false | true or false |
 | `choose_one` | a number, into `items` | a number |
 | `choose_many` | the numbers ticked at first | a list of numbers |
+| `text` | (none) | text; may be shown while typed |
 | `password` | (none) | text |
 
 `null` is always allowed and means the person closed the dialog. betterTunes then takes the safe choice, usually to stop.
@@ -224,6 +245,7 @@ If your program ends, its jobs go on to their end by themselves. Nobody can answ
 | Books | `books list`, `books add FILE...`, `books remove NAME...` |
 | Contacts, calendars, bookmarks | `contacts`, `calendars`, `bookmarks`, each with `list`, `export FILE`, `add FILE...` |
 | Apps | `apps.list`, then `apps install IPA...`, `apps uninstall ID...`, `apps backup DIR ID...` |
+| App Store | `store login`, `store logout`, `store get APP... [--version ID] [--device UDID --install]` (with a device, the newest version it runs) |
 | Files | `files.list`, then `files get PATH... --to DIR`, `files put FILE... --to DIR`, `files rm PATH...` |
 | Back up | `backup PART...` (without parts, it asks) |
 | Restore | `restore DIR`, or `device full-restore --source UDID` for a full backup |

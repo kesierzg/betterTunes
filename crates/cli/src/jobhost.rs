@@ -262,6 +262,11 @@ impl Host for JobHost {
         .filter(|&n| n < items.len()))
     }
 
+    fn text(&self, prompt: &str) -> io::Result<Option<String>> {
+        Ok(ask(json!({ "kind": "text", "prompt": prompt }))
+            .and_then(|a| a.as_str().map(str::to_owned)))
+    }
+
     fn password(&self, prompt: &str) -> io::Result<Option<String>> {
         Ok(ask(json!({ "kind": "password", "prompt": prompt }))
             .and_then(|a| a.as_str().map(str::to_owned)))

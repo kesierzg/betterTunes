@@ -66,6 +66,8 @@ def ask(q):
     if q["kind"] == "confirm":
         text = input("[Y/n] " if q["default"] else "[y/N] ").strip().lower()
         return q["default"] if not text else text.startswith("y")
+    if q["kind"] == "text":
+        return input("> ") or None
     if q["kind"] == "password":
         import getpass
         return getpass.getpass()

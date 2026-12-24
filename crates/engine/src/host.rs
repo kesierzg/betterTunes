@@ -42,6 +42,8 @@ pub trait Host: Send + Sync {
     /// Pick one of `items`, starting at `default`.
     fn choose_one(&self, prompt: &str, items: &[String], default: usize)
         -> io::Result<Option<usize>>;
+    /// A line of text, such as an account's name.
+    fn text(&self, prompt: &str) -> io::Result<Option<String>>;
     /// A secret, such as a server password.
     fn password(&self, prompt: &str) -> io::Result<Option<String>>;
     /// Progress of the current operation.
@@ -69,6 +71,9 @@ impl Host for Unattended {
         Ok(None)
     }
     fn choose_one(&self, _: &str, _: &[String], _: usize) -> io::Result<Option<usize>> {
+        Ok(None)
+    }
+    fn text(&self, _: &str) -> io::Result<Option<String>> {
         Ok(None)
     }
     fn password(&self, _: &str) -> io::Result<Option<String>> {

@@ -60,6 +60,9 @@ impl Host for ServeHost {
     fn choose_one(&self, _: &str, _: &[String], _: usize) -> io::Result<Option<usize>> {
         Ok(None)
     }
+    fn text(&self, _: &str) -> io::Result<Option<String>> {
+        Ok(None)
+    }
     fn password(&self, _: &str) -> io::Result<Option<String>> {
         Ok(None)
     }
