@@ -40,6 +40,10 @@ pub struct Atc {
     stream: Box<dyn Stream>,
     /// The session number of our last request.
     session: i64,
+    /// The device said a computer syncs it automatically when it's
+    /// connected ("AutoSync" in SyncAllowed): that computer's iTunes or
+    /// Finder then replaces its music with its own library.
+    pub auto_sync: bool,
 }
 
 /// What identifies the host and its library to the phone.
@@ -87,7 +91,7 @@ impl Atc {
     }
 
     pub fn new(stream: Box<dyn Stream>) -> Atc {
-        Atc { stream, session: 1 }
+        Atc { stream, session: 1, auto_sync: false }
     }
 
     /// Greets the phone and waits until it says syncing is allowed. Fails if
@@ -107,6 +111,7 @@ impl Atc {
                 "Capabilities" => grappa = params.contains_key("GrappaSupportInfo"),
                 "SyncAllowed" => {
                     let flag = |k: &str| params.get(k).and_then(Value::as_boolean);
+                    self.auto_sync = flag("AutoSync") == Some(true);
                     if flag("DataProtected") == Some(true) {
                         return Err(Error::Refused(
                             "unlock the device once, then sync again".into(),
@@ -453,6 +458,7 @@ mod tests {
     fn runs_a_session() {
         let allowed = dict(vec![
             ("ManualSync", true.into()),
+            ("AutoSync", true.into()),
             ("DataProtected", false.into()),
             ("DisabledAssetTypes", Value::Array(vec!["Photo".into()])),
         ]);
@@ -503,6 +509,7 @@ mod tests {
             sent: sent.clone(),
         }));
         assert_eq!(atc.handshake().unwrap(), ["Photo"]);
+        assert!(atc.auto_sync);
         let host = HostInfo {
             library_id: "0123456789ABCDEF",
             host_name: "test",

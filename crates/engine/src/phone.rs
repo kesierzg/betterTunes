@@ -1090,6 +1090,18 @@ pub fn run(
     progress(Event::Step("Starting the sync on the device"));
     let mut session = Atc::connect(device).map_err(fail)?;
     let disabled = session.handshake().map_err(fail)?;
+    if session.auto_sync {
+        // Seen on an iPad on iOS 9: Finder on the computer it's plugged
+        // into synced it by itself minutes after a sync from here, from an
+        // empty library, and every song and video was gone.
+        report.warnings.push(
+            "the device says a computer syncs it automatically when it's connected: when that \
+             computer's Finder or iTunes does, it replaces everything betterTunes put on it with \
+             its own library. Turn off \"Automatically sync when this device is connected\" for it \
+             there"
+                .into(),
+        );
+    }
     let host_name = profile::host_name();
     let host = HostInfo {
         library_id: &library_id,
