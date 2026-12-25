@@ -63,23 +63,23 @@ screen; – not possible there; empty: not tested, or no record of it.
 | Songs and playlists | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Removing unticked songs | ✅ | ✅ | ✅ | | ✅ | ✅ | ✅ |
 | Videos | ✅ | ✅ | ✅ | | ✅ | ✅ | ✅ |
-| Podcasts, audiobooks | | | ✅ | | | 🟡 | |
-| Ringtones | – | | ✅ | | 🟡 | 🟡 | |
+| Podcasts, audiobooks | | | ✅ | | ✅ | 🟡 | |
+| Ringtones | – | | ✅ | | ✅ | 🟡 | |
 | Play counts back | ✅ | ✅ | ✅ | ✅ | | | |
 | Photos off | – | ✅ | ✅ | ✅ | ✅ | ✅ | |
 | Photos on | ✅ | ✅ | | ✅ | ✅ | ✅ | |
 | New photos copied by `bt watch` | – | ✅ | ✅ | | ✅ | ✅ | |
 | Voice memos | – | ✅ | 🟡 | ✅ | ✅ | – | |
-| Books | – | | 🟡 | | 🟡 | 🟡 | |
-| Contacts, calendars, bookmarks | ✅ | ✅ | ✅ | | 🟡 | 🟡 | |
-| Home screen layout | – | ✅ | ✅ | | 🟡 | 🟡 | |
+| Books | – | | 🟡 | | ✅ | 🟡 | |
+| Contacts, calendars, bookmarks | ✅ | ✅ | ✅ | | ✅ | 🟡 | |
+| Home screen layout | – | ✅ | ✅ | | ✅ | 🟡 | |
 | Files | | ✅ | ✅ | | ✅ | ✅ | |
 | Device info, rename, clock | | ✅ | ✅ | | ✅ | ✅ | |
-| Full backup | ✅ | ✅ | ✅ | | ✅ | ✅ | |
-| Full restore | ✅ | ✅ | ✅ | | | ✅ | |
-| Backing up and restoring parts | | ✅ | ✅ | | ✅ | ✅ | |
+| Full backup | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | |
+| Full restore | ✅ | ✅ | ✅ | 🟡 | | ✅ | |
+| Backing up and restoring parts | | ✅ | ✅ | 🟡 | ✅ | ✅ | |
 | Wi-Fi | – | – | – | ✅ | ✅ | | |
-| Apps: install, back up, data | – | ✅ | | | ✅ | ✅ | |
+| Apps: install, back up, data | – | ✅ | | 🟡 | ✅ | ✅ | |
 | Apps saved decrypted (jailbreak) | – | | | ✅ | ✅ | ✅ | |
 | iOS settings, messages, calls, notes, passwords (jailbreak) | | | 🟡 | | 🟡 | 🟡 | |
 
