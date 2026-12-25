@@ -321,7 +321,8 @@ pub fn dump(
     .map_err(fail)?;
     let manifest = dir.join("manifest.tsv");
     let total = tasks.len() + direct.len();
-    let mut failed = Vec::new();
+    // What wasn't saved: the IPA (or data) it was for, and why.
+    let mut failed: Vec<(PathBuf, String)> = Vec::new();
     // A dropped connection (a crash, a reboot, a cable) doesn't end the
     // run: the app it happened on goes to the back of the queue for one
     // more try, and the rest carry on once SSH answers again.
@@ -365,7 +366,7 @@ pub fn dump(
         let mut rest = tasks.split_off(got.len().min(tasks.len()));
         for (t, result) in tasks.iter().zip(got) {
             if let Err(e) = result {
-                failed.push(format!("{} ({}): {e}", t.name, t.kind.tool()));
+                failed.push((t.dest.clone(), format!("{} ({}): {e}", t.name, t.kind.tool())));
             }
         }
         // An original ipainstaller dropped the connection on is copied
@@ -385,7 +386,7 @@ pub fn dump(
         let t = rest.remove(0);
         writeln!(out, "The connection dropped during {} ({}).", t.name, t.kind.tool()).map_err(fail)?;
         if dropped.contains(&t.dest) {
-            failed.push(format!("{} ({}): the connection dropped both times", t.name, t.kind.tool()));
+            failed.push((t.dest.clone(), format!("{} ({}): the connection dropped both times", t.name, t.kind.tool())));
         } else {
             dropped.push(t.dest.clone());
             rest.push(t);
@@ -408,12 +409,13 @@ pub fn dump(
             .map_err(fail)?;
     }
     for (id, name, app_version) in &apps {
-        let Some(app) = detail(id) else { continue };
+        let app = detail(id);
         let file = crate::apps::file_name_of(name, app_version, id);
         let original = dir.join("original").join(format!("{file}.ipa"));
         let mut mine: Vec<&Task> = direct.iter().filter(|t| t.id == *id).collect();
         mine.sort_by_key(|t| t.kind != Kind::Original);
         for t in mine {
+            let Some(app) = app else { break };
             let how = match (t.kind, &helper) {
                 (Kind::Original, _) => "bt",
                 (Kind::Decrypted, Some(h)) => h.name,
@@ -455,21 +457,53 @@ pub fn dump(
                 }
                 Err(e) => {
                     writeln!(out, "  Not saved: {e}").map_err(fail)?;
-                    failed.push(format!("{name} ({}): {e}", t.kind.folder()));
+                    failed.push((t.dest.clone(), format!("{name} ({}): {e}", t.kind.folder())));
                 }
             }
         }
 
+        // Clutch finds no encrypted app to decrypt in one installed
+        // decrypted (from an IPA dumped before, with AppSync), and says it
+        // can't find it: its original is its decrypted IPA too.
+        let decrypted = dir.join("decrypted").join(format!("{file}.ipa"));
+        if failed.iter().any(|(d, _)| *d == decrypted) {
+            match already_decrypted(&original, &decrypted, id) {
+                Ok(None) => {}
+                Ok(Some((bytes, md5))) => {
+                    writeln!(
+                        out,
+                        "{name} {app_version}: nothing in it is encrypted (it was installed decrypted), so \
+                         its original is saved as the decrypted IPA too ({})",
+                        crate::sync::size(bytes)
+                    )
+                    .map_err(fail)?;
+                    let date = crate::device::timestamp();
+                    let rel = decrypted.strip_prefix(dir).unwrap_or(&decrypted).display();
+                    add_line(
+                        &manifest,
+                        &format!(
+                            "{date}\t{}\t{version}\t{id}\t{}\t{app_version}\tcopy\t{rel}\t{bytes}\t{md5}",
+                            device.udid,
+                            name.replace('\t', " ")
+                        ),
+                    )?;
+                    failed.retain(|(d, _)| *d != decrypted);
+                }
+                Err(e) => writeln!(out, "  {name}: its original couldn't be copied as decrypted: {e}").map_err(fail)?,
+            }
+        }
+
+        let Some(app) = app else { continue };
         let current = reconnected.as_ref().unwrap_or(device);
         if options.data {
-            if let Err(e) = copy_data(current, app, &dir.join("data").join(format!("{file}.tar"))) {
+            let tar = dir.join("data").join(format!("{file}.tar"));
+            if let Err(e) = copy_data(current, app, &tar) {
                 writeln!(out, "  {name}: data not saved: {e}").map_err(fail)?;
-                failed.push(format!("{name} (data): {e}"));
+                failed.push((tar, format!("{name} (data): {e}")));
                 continue;
             }
         }
         if options.delete {
-            let decrypted = dir.join("decrypted").join(format!("{file}.ipa"));
             let good = check(&original, id)
                 .map_err(|e| format!("original: {e}"))
                 .and_then(|_| whole(&original, &decrypted, id).map_err(|e| format!("decrypted: {e}")));
@@ -485,7 +519,7 @@ pub fn dump(
     writeln!(out, "Saved {saved} IPAs to {}.", dir.display()).map_err(fail)?;
     if !failed.is_empty() {
         writeln!(out, "Not dumped:").map_err(fail)?;
-        for f in &failed {
+        for (_, f) in &failed {
             writeln!(out, "  {f}").map_err(fail)?;
         }
         return Err(format!("{} of {} IPAs weren't dumped", failed.len(), total));
@@ -758,6 +792,18 @@ pub(crate) fn folder_and_executable(
 pub(crate) fn same(a: &str, b: &str) -> bool {
     use unicode_normalization::UnicodeNormalization;
     a.nfc().eq(b.nfc())
+}
+
+/// Copies the original IPA to `decrypted` when no program in it is
+/// encrypted, and returns the copy's size and MD5; None when something is.
+fn already_decrypted(original: &Path, decrypted: &Path, id: &str) -> Result<Option<(u64, String)>, String> {
+    if !original.is_file() || !check(original, id)?.is_empty() {
+        return Ok(None);
+    }
+    let part = decrypted.with_extension("ipa.part");
+    std::fs::copy(original, &part).map_err(fail)?;
+    std::fs::rename(&part, decrypted).map_err(fail)?;
+    Ok(Some((std::fs::metadata(decrypted).map_err(fail)?.len(), md5_of(decrypted)?)))
 }
 
 /// Files of the original that the decrypted IPA lacks, but for those left
@@ -1178,5 +1224,39 @@ mod ipa_tests {
         // Cut short inside a file. (Cut between files, only ssh's exit status
         // tells, which copy_app checks.)
         assert!(tar_to_ipa(&mut &data[..512 + 100], &ipa).is_err());
+    }
+
+    #[test]
+    fn an_original_with_nothing_encrypted_is_the_decrypted_one() {
+        let info = br#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>a.b</string>
+            <key>CFBundleExecutable</key><string>X</string></dict></plist>"#;
+        let temp = Temp::new().unwrap();
+        let ipa = |name: &str, framework: u32| {
+            let path = temp.0.join(name);
+            let mut new = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for (n, d) in [
+                ("Payload/X.app/Info.plist", info.to_vec()),
+                ("Payload/X.app/X", macho_with(0)),
+                ("Payload/X.app/Frameworks/Y.framework/Y", macho_with(framework)),
+            ] {
+                new.start_file(n, zip_options(0o755)).unwrap();
+                new.write_all(&d).unwrap();
+            }
+            new.finish().unwrap();
+            path
+        };
+        let plain = ipa("plain.ipa", 0);
+        let copy = temp.0.join("copy.ipa");
+        let (bytes, md5) = already_decrypted(&plain, &copy, "a.b").unwrap().unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&plain).unwrap());
+        assert_eq!((bytes, md5), (std::fs::metadata(&plain).unwrap().len(), md5_of(&plain).unwrap()));
+
+        let partly = ipa("partly.ipa", 1);
+        let none = temp.0.join("none.ipa");
+        assert_eq!(already_decrypted(&partly, &none, "a.b").unwrap(), None, "a framework is encrypted");
+        assert_eq!(already_decrypted(&temp.0.join("gone.ipa"), &none, "a.b").unwrap(), None);
+        assert!(!none.exists());
+        assert!(already_decrypted(&plain, &none, "c.d").is_err(), "another app");
     }
 }

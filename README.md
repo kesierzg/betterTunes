@@ -717,7 +717,9 @@ aren't asked for each app). Each app is saved twice:
 - `DIR/decrypted`: opens with any Apple ID (with AppSync). On iOS 8 to 10 bt's
   own helper decrypts the app, its frameworks and its extensions without
   starting any of them; on other versions Clutch does it. Apple Watch parts may
-  stay encrypted.
+  stay encrypted. An app that was installed decrypted (from an IPA dumped
+  before) has nothing to decrypt, so its original is saved here too; Clutch
+  says it can't find such an app.
 
 On iPhone OS 3 and 4 bt needs neither tool, which is as well: their builds are
 armv7, and the iPhone 3G and iPod touch 2G are armv6. Originals are always

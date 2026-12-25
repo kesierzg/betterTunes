@@ -80,8 +80,9 @@ enum AppsCommand {
     /// jailbroken device (SSH): ipainstaller packs each as installed (the
     /// original, encrypted, with its purchase details) into DIR/original
     /// (big apps are packed here instead), and it's decrypted into
-    /// DIR/decrypted by bt's own helper on iOS 8 to 10, else by Clutch. IPAs already in DIR are
-    /// skipped; each one saved is listed in DIR/manifest.tsv.
+    /// DIR/decrypted by bt's own helper on iOS 8 to 10, else by Clutch (an
+    /// app installed decrypted is saved there as it is). IPAs already in DIR
+    /// are skipped; each one saved is listed in DIR/manifest.tsv.
     Dump {
         dir: PathBuf,
         /// Apps by bundle ID or name; without any, every app.
