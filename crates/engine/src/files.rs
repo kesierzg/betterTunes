@@ -214,10 +214,10 @@ fn command(
             }
             writeln!(
                 out,
-                "Copied {} files ({}) to {}.",
+                "Copied {} files ({}) to {}",
                 copied.0,
                 human(copied.1),
-                dest.display()
+                std::fs::canonicalize(&dest).unwrap_or(dest).display()
             )
             .map_err(w)?;
         }
