@@ -62,7 +62,7 @@ screen; – not possible there; empty: not tested, or no record of it.
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | Songs and playlists | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Removing unticked songs | ✅ | ✅ | ✅ | | ✅ | ✅ | ✅ |
-| Videos | ✅ | 🟡 | ✅ | | ✅ | ✅ | ✅ |
+| Videos | ✅ | ✅ | ✅ | | ✅ | ✅ | ✅ |
 | Podcasts, audiobooks | | | ✅ | | | 🟡 | |
 | Ringtones | – | | ✅ | | 🟡 | 🟡 | |
 | Play counts back | ✅ | ✅ | ✅ | ✅ | | | |
