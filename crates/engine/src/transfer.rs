@@ -320,7 +320,13 @@ fn restore(
     let first = device;
     let mut again: Option<Device> = None;
     let mut restarted_unseen = false;
-    for part in parts {
+    // Settings-like parts each replace files over SSH; only the last of
+    // them resprings.
+    let springs = |p: &str| matches!(p, "messages" | "calls" | "notes" | "settings");
+    let last_spring = parts.iter().rposition(|p| springs(p));
+    let mut unsprung = false;
+    for (n, part) in parts.iter().enumerate() {
+        let respring = Some(n) == last_spring;
         let device = again.as_ref().unwrap_or(device);
         writeln!(out, "== {} ==", label(part)).map_err(fail)?;
         let _ = out.flush();
@@ -383,19 +389,27 @@ fn restore(
             "calendars" => crate::pim::add_events(device, &[dir.join("calendars.ics")], None, true, out),
             "bookmarks" => crate::pim::add_bookmarks(device, &[dir.join("bookmarks.html")], None, true, out),
             "messages" | "calls" | "notes" => {
-                crate::settings::load(device, &dir.join(part), std::slice::from_ref(part), true, out)
+                crate::settings::load_then(device, &dir.join(part), std::slice::from_ref(part), true, respring, out)
             }
             "passwords" => crate::keychain::load(device, dir, out),
-            "settings" => crate::settings::load(device, &dir.join("settings"), &[], true, out),
+            "settings" => crate::settings::load_then(device, &dir.join("settings"), &[], true, respring, out),
             "layout" => crate::apps::load_layout(device, &dir.join("layout.plist"), true, out),
             _ => unreachable!("checked in choose"),
         };
-        if let Err(e) = result {
-            writeln!(out, "{}: failed: {e}", label(part)).map_err(fail)?;
-            failed.push(part.as_str());
+        match result {
+            Ok(()) if springs(part) => unsprung = !respring,
+            Ok(()) => {}
+            Err(e) => {
+                writeln!(out, "{}: failed: {e}", label(part)).map_err(fail)?;
+                failed.push(part.as_str());
+            }
         }
     }
     let device = again.as_ref().unwrap_or(device);
+    if unsprung {
+        // The part that was to respring failed.
+        let _ = crate::ssh::run(device, "killall -9 backboardd SpringBoard 2>/dev/null; exit 0\n", None);
+    }
     if parts.iter().any(|p| p == "media") && !failed.contains(&"media") {
         if how.no_restart {
             writeln!(out, "Restart the device so that it loads the music database.").map_err(fail)?;

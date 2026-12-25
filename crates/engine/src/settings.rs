@@ -347,6 +347,19 @@ fn is_wallpaper(name: &str) -> bool {
 }
 
 pub fn load(device: &Device, dir: &Path, only: &[String], yes: bool, out: &mut impl Write) -> Result<(), String> {
+    load_then(device, dir, only, yes, true, out)
+}
+
+/// `load`, respringing afterwards only with `respring` (`bt restore` puts
+/// in several such parts, and resprings after the last).
+pub fn load_then(
+    device: &Device,
+    dir: &Path,
+    only: &[String],
+    yes: bool,
+    respring: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
     let manifest: Dictionary = plist::from_file(dir.join(MANIFEST))
         .map_err(|e| format!("{}: not a settings folder from `settings save` ({e})", dir.display()))?;
     let saved = manifest
@@ -483,7 +496,10 @@ pub fn load(device: &Device, dir: &Path, only: &[String], yes: bool, out: &mut i
             script.push_str(&format!("chown mobile:mobile {}\n", crate::ssh::quote(p)));
         }
     }
-    script.push_str("killall -9 backboardd SpringBoard 2>/dev/null\nexit 0\n");
+    if respring {
+        script.push_str("killall -9 backboardd SpringBoard 2>/dev/null\n");
+    }
+    script.push_str("exit 0\n");
     writeln!(out, "Putting {} files in over SSH...", files.len()).map_err(fail)?;
     if crate::ssh::run(device, &script, Some(archive))? != 0 {
         return Err("the files couldn't be unpacked on the device".into());
@@ -491,7 +507,8 @@ pub fn load(device: &Device, dir: &Path, only: &[String], yes: bool, out: &mut i
     for n in notes {
         writeln!(out, "  {n}").map_err(fail)?;
     }
-    writeln!(out, "Done; the device resprings. To undo: bt jailbreak settings load \"{}\"", before.display())
+    let when = if respring { "the device resprings" } else { "it takes effect at the respring after the last part" };
+    writeln!(out, "Done; {when}. To undo: bt jailbreak settings load \"{}\"", before.display())
         .map_err(fail)?;
     Ok(())
 }
