@@ -42,6 +42,21 @@ pub fn run_backup(
     full: bool,
     out: &mut impl Write,
 ) -> Result<(), String> {
+    let result = backup_here(device, base, full, out);
+    // Apple's tool backs up iOS 4 and later; also when betterTunes' own
+    // backup failed, which is when it matters most.
+    if firmware(device).is_ok_and(|f| major(&f) >= 4) {
+        crate::applebackup::after_full_backup(device, out);
+    }
+    result
+}
+
+fn backup_here(
+    device: &Device,
+    base: Option<PathBuf>,
+    full: bool,
+    out: &mut impl Write,
+) -> Result<(), String> {
     let base = match base {
         Some(b) => b,
         None => default_dir().map_err(|e| e.to_string())?,

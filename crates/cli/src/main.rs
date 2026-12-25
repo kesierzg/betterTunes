@@ -813,6 +813,14 @@ enum SettingsCommand {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Whether each full backup is also made by Apple's own tool, the one
+    /// Finder and iTunes run, into Finder's backups (on by default, where
+    /// the computer has it: macOS). A safety net in case betterTunes' own
+    /// backup has a fault.
+    AppleBackup {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
 }
 
 fn settings(change: Option<SettingsCommand>, out: &mut impl Write) -> io::Result<ExitCode> {
@@ -823,6 +831,7 @@ fn settings(change: Option<SettingsCommand>, out: &mut impl Write) -> io::Result
         match change {
             SettingsCommand::FastTransfers { state } => s.fast_transfers = kept(state),
             SettingsCommand::ServerConversion { state } => s.server_conversion = kept(state),
+            SettingsCommand::AppleBackup { state } => s.apple_backup = kept(state),
         }
         s.save().map_err(io::Error::other)?;
     }
@@ -836,6 +845,17 @@ fn settings(change: Option<SettingsCommand>, out: &mut impl Write) -> io::Result
             "off (bt settings fast-transfers on)"
         }
     )?;
+    if cfg!(target_os = "macos") {
+        writeln!(
+            out,
+            "Apple's own backup with each full backup: {}",
+            if s.apple_backup.unwrap_or(true) {
+                "on"
+            } else {
+                "off (bt settings apple-backup on)"
+            }
+        )?;
+    }
     if s.navidrome.is_some() {
         writeln!(
             out,

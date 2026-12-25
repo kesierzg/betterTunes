@@ -832,6 +832,7 @@ fn settings() -> Reply {
     Ok(json!({
         "fast_transfers": s.fast_transfers.unwrap_or(true),
         "server_conversion": s.server_conversion.unwrap_or(true),
+        "apple_backup": s.apple_backup.unwrap_or(true),
         "remap": s.remap.iter().map(|m| json!({ "from": m.from, "to": m.to })).collect::<Vec<_>>(),
         "photo_folders": s.photo_folders,
         "watch_at_login": crate::watch::at_login(),

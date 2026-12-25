@@ -581,6 +581,17 @@ the end, then put passwords back with `bt restore DIR passwords`.
 
 ### Backups
 
+On a Mac, each full backup is made twice: by betterTunes, and right
+after by Apple's own tool, the one Finder and iTunes run, into Finder's
+backups (`~/Library/Application Support/MobileSync/Backup`). If
+betterTunes' backup ever had a fault, Finder can still restore Apple's.
+Apple's tool updates the one backup Finder keeps of the device, so the
+one there before is kept beside it first (the last two; on APFS that
+takes no extra room). macOS lets only apps with Full Disk Access write
+there: give it to Terminal, or to the betterTunes app, in System
+Settings > Privacy & Security. `bt settings apple-backup off` turns this
+off.
+
 `bt backup` saves the parts you pick into one folder, by default under
 betterTunes' data folder in `backups/<udid>/<time>`:
 

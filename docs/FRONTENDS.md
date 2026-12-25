@@ -189,7 +189,7 @@ These need `ipatool` in the `PATH` (or its path in `BT_IPATOOL`) and, but for `s
 
 ### Others
 
-**`settings.get`** → `{fast_transfers, server_conversion, remap: [{from, to}], photo_folders: {device: folder}, watch_at_login}`: what the jobs `settings`, `library PATH --remap FROM=TO`, `photos auto` and `watch --install` or `--uninstall` change.
+**`settings.get`** → `{fast_transfers, server_conversion, apple_backup, remap: [{from, to}], photo_folders: {device: folder}, watch_at_login}`: what the jobs `settings`, `library PATH --remap FROM=TO`, `photos auto` and `watch --install` or `--uninstall` change.
 
 **`backups.list`** → `{backups}` in betterTunes' folder, newest first: `{kind: "full", path, device, name, product, version, made}` or `{kind: "parts", path, device, name, parts: ["apps", "photos"], made}`.
 

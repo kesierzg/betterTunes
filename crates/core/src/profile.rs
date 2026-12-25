@@ -148,6 +148,11 @@ pub struct Settings {
     /// server-conversion`); on unless turned off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_conversion: Option<bool>,
+    /// Whether each full backup is also made by Apple's own tool, as
+    /// Finder makes it, where the computer has it (`bt settings
+    /// apple-backup`); on unless turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple_backup: Option<bool>,
     /// Folders of IPAs `bt ipas` lists besides its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ipa_folders: Vec<PathBuf>,
