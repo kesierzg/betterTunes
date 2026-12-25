@@ -548,27 +548,36 @@ pub fn devices(problems: &mut Vec<String>) -> Vec<Value> {
         let paired = session.is_ok();
         let mut lockdown = session.or_else(|_| bettertunes_device::lockdown::Lockdown::connect(&d)).ok();
         let mut value = |key: &str| {
-            lockdown
-                .as_mut()?
-                .get_value(key)
-                .ok()
-                .flatten()
-                .and_then(|v| v.as_string().map(str::to_owned))
+            let v = lockdown.as_mut()?.get_value(key).ok().flatten()?;
+            v.as_string()
+                .map(str::to_owned)
+                .or_else(|| v.as_unsigned_integer().map(|n| n.to_string()))
         };
         let product = value("ProductType");
         let model = product
             .as_deref()
             .map(|p| model_name(p).unwrap_or(p).to_owned())
             .or_else(|| value("DeviceClass"));
+        let name = value("DeviceName");
+        let version = value("ProductVersion");
+        let identifiers = paired.then(|| {
+            crate::identifiers::connected(&d.udid, || crate::identifiers::Identifiers {
+                serial: value("SerialNumber"),
+                imei: value("InternationalMobileEquipmentIdentity"),
+                meid: value("MobileEquipmentIdentifier"),
+                ecid: value("UniqueChipID").and_then(|v| v.parse().ok()),
+            })
+        });
         list.push(object([
             ("id", Some(json!(d.udid))),
             ("kind", Some(json!("ios"))),
-            ("name", value("DeviceName").map(|v| json!(v))),
+            ("name", name.map(|v| json!(v))),
             ("model", model.map(|v| json!(v))),
             ("product", product.map(|v| json!(v))),
-            ("version", value("ProductVersion").map(|v| json!(v))),
+            ("version", version.map(|v| json!(v))),
             ("connection", Some(json!(if d.is_wifi() { "wifi" } else { "usb" }))),
             ("paired", Some(json!(paired))),
+            ("identifiers", Some(identifiers.unwrap_or_else(|| crate::identifiers::known(&d.udid)))),
         ]));
     }
     for pod in ipod::find() {
@@ -586,6 +595,7 @@ pub fn devices(problems: &mut Vec<String>) -> Vec<Value> {
             ("connection", Some(json!("disk"))),
             ("mounted_at", Some(json!(pod.mount_point))),
             ("paired", Some(json!(true))),
+            ("identifiers", Some(crate::identifiers::known(&pod.id()))),
         ]));
     }
     list
@@ -701,6 +711,7 @@ fn profile_json(p: &Profile) -> Value {
         ("device", Some(json!(p.id))),
         ("name", Some(json!(p.name))),
         ("model", Some(json!(p.model))),
+        ("identifiers", Some(crate::identifiers::known(&p.id))),
         ("storage", p.storage.as_ref().map(storage_json)),
         ("remove_others", Some(json!(p.remove_others))),
         ("replaces_music", Some(json!(p.replaces_music()))),

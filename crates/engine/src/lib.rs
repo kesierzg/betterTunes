@@ -20,6 +20,7 @@ pub mod dump;
 pub mod files;
 pub mod fullbackup;
 pub mod host;
+pub mod identifiers;
 pub mod iphone3;
 pub mod itlp;
 pub mod jailbreak;

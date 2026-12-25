@@ -78,12 +78,14 @@ A `*` marks those that talk to a device: they take from a moment to a minute, ar
 
 ```json
 {"id":"<UDID>","kind":"ios","name":"My iPhone","model":"iPhone 5","product":"iPhone5,2",
- "version":"8.4.1","connection":"usb","paired":true}
+ "version":"8.4.1","connection":"usb","paired":true,
+ "identifiers":[{"label":"Serial number","value":"..."},{"label":"IMEI","value":"..."},
+                {"label":"ECID","value":"0x..."},{"label":"UDID","value":"..."}]}
 {"id":"0x000A27...","kind":"ipod","name":"IPOD","model":"iPod (MA147)","connection":"disk",
  "mounted_at":"/Volumes/IPOD","paired":true}
 ```
 
-`connection` is `usb`, `wifi` or `disk`. An unpaired device may tell no more than its name; run the job `["pair", id]`. `ipod` is a classic iPod: music and videos only. While a job runs, this gives the list from before it, since looking could disturb the device.
+`identifiers` tell devices of the same name apart: those that are known, in the order to show them. betterTunes remembers them, so profiles have them too while the device is away. `connection` is `usb`, `wifi` or `disk`. An unpaired device may tell no more than its name; run the job `["pair", id]`. `ipod` is a classic iPod: music and videos only. While a job runs, this gives the list from before it, since looking could disturb the device.
 
 **`devices.watch`** → `{}`. From then on the event `devices.changed`, with the same content as `devices.list`, comes when a device appears, goes or changes, the first one straight away. Use this rather than asking again and again. With `{"photos": true}`, betterTunes also copies the new photos of each device that's connected to the folder the job `photos auto FOLDER` set for it, as a job you see like any other; `bt watch` leaves that to you while you're open.
 
@@ -131,7 +133,7 @@ betterTunes keeps a profile for each device, also while it's away.
 **`profile.list`** → `{profiles}`. **`profile.get`** `{device}` → one, made on the spot for a connected device that has none (that isn't saved until you set something).
 
 ```json
-{"device":"...","name":"My iPhone","model":"iPhone 5",
+{"device":"...","name":"My iPhone","model":"iPhone 5","identifiers":[...],
  "storage":{"total":16000000000,"free":8000000000,"music":1000000000},
  "conversion":"lossless","remove_others":false,"replaces_music":false,
  "selection":{"everything":false,
