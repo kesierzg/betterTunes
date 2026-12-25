@@ -38,6 +38,9 @@ const ITUNES: &str = "/Applications/iTunes.app";
 pub struct Pulled {
     pub changes: Changes,
     pub plays_recorded: usize,
+    /// Songs played that this library doesn't have: their plays are kept
+    /// for a pull with their own library.
+    pub elsewhere: usize,
 }
 
 /// Reads the device's changes. Play statistics go into the pending list
@@ -105,14 +108,17 @@ pub fn finish(
     mut device_playlists: Vec<DevicePlaylist>,
     plays_recorded: usize,
 ) -> Result<Pulled, String> {
+    pending.adopt(lib);
     pending.prune(lib);
     pending.save(device_id).map_err(|e| e.to_string())?;
+    let elsewhere = pending.elsewhere.len();
     device_playlists.extend(pending.playlists.iter().map(|p| p.device_playlist()));
     let mut changes = pull::playlist_changes(lib, &device_playlists);
     changes.stats = pending.stats;
     Ok(Pulled {
         changes,
         plays_recorded,
+        elsewhere,
     })
 }
 
@@ -351,6 +357,13 @@ pub fn run(
         }
     };
     let c = &pulled.changes;
+    if pulled.elsewhere > 0 {
+        writeln!(
+            out,
+            "{} songs played on {} aren't in this library; their plays are kept for a pull with the library they came from.",
+            pulled.elsewhere, profile.name
+        )?;
+    }
     if pulled.plays_recorded > 0 {
         writeln!(
             out,

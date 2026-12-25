@@ -258,6 +258,24 @@ pub struct Pending {
     pub playlists: Vec<PendingPlaylist>,
     /// iPhones: each song's counters when last read, by persistent ID in hex.
     pub seen: std::collections::BTreeMap<String, Seen>,
+    /// Plays of songs the library they were read with doesn't have (the
+    /// device was synced from another library, or a test library in
+    /// between), by persistent ID in hex: kept until a pull with their own
+    /// library, since the device has already counted them as read.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub elsewhere: std::collections::BTreeMap<String, Elsewhere>,
+}
+
+/// Plays waiting for the library their song is in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Elsewhere {
+    pub plays: u32,
+    pub skips: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_played: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -309,7 +327,11 @@ impl Pending {
 
     pub fn save(&self, device: &str) -> Result<()> {
         let path = Pending::path(device)?;
-        if self.stats.is_empty() && self.playlists.is_empty() && self.seen.is_empty() {
+        if self.stats.is_empty()
+            && self.playlists.is_empty()
+            && self.seen.is_empty()
+            && self.elsewhere.is_empty()
+        {
             let _ = std::fs::remove_file(path);
             return Ok(());
         }
@@ -327,7 +349,14 @@ impl Pending {
             if p.plays == 0 && p.skips == 0 && p.rating.is_none() {
                 continue;
             }
-            let Some(t) = lib.track(id) else { continue };
+            let Some(t) = lib.track(id) else {
+                let e = self.elsewhere.entry(format!("{id:016X}")).or_default();
+                e.plays += p.plays;
+                e.skips += p.skips;
+                e.last_played = e.last_played.max(p.last_played);
+                e.rating = p.rating.or(e.rating);
+                continue;
+            };
             let i = match self.stats.iter().position(|s| s.id() == Some(id)) {
                 Some(i) => i,
                 None => {
@@ -387,6 +416,30 @@ impl Pending {
         self.seen
             .retain(|k, _| u64::from_str_radix(k, 16).is_ok_and(|id| stats.contains_key(&id)));
         self.record(lib, &plays);
+    }
+
+    /// Takes the plays kept for songs of another library that `lib` has.
+    pub fn adopt(&mut self, lib: &Library) {
+        let found: HashMap<u64, Plays> = self
+            .elsewhere
+            .iter()
+            .filter_map(|(k, e)| {
+                let id = u64::from_str_radix(k, 16).ok()?;
+                lib.track(id)?;
+                Some((
+                    id,
+                    Plays {
+                        plays: e.plays,
+                        skips: e.skips,
+                        last_played: e.last_played,
+                        rating: e.rating,
+                    },
+                ))
+            })
+            .collect();
+        self.elsewhere
+            .retain(|k, _| u64::from_str_radix(k, 16).map_or(true, |id| !found.contains_key(&id)));
+        self.record(lib, &found);
     }
 
     /// After a sync session: the phone has zeroed its recent counters.
@@ -690,6 +743,38 @@ mod tests {
         t.last_played = Some(3_900_000_000);
         pending.prune(&lib);
         assert!(pending.stats.is_empty());
+    }
+
+    #[test]
+    fn keeps_plays_of_another_librarys_songs() {
+        let lib = lib();
+        let mut pending = Pending::default();
+        let other = Library::default();
+        let plays = HashMap::from([(
+            2,
+            Plays {
+                plays: 2,
+                last_played: Some(3_900_000_000),
+                ..Plays::default()
+            },
+        )]);
+        pending.record(&other, &plays);
+        pending.prune(&other);
+        assert!(pending.stats.is_empty());
+        assert_eq!(pending.elsewhere.len(), 1);
+        let saved: Pending = plist::from_bytes(&{
+            let mut b = Vec::new();
+            plist::to_writer_xml(&mut b, &pending).unwrap();
+            b
+        })
+        .unwrap();
+        assert_eq!(saved, pending);
+        pending.adopt(&other);
+        assert_eq!(pending.elsewhere.len(), 1);
+        pending.adopt(&lib);
+        assert!(pending.elsewhere.is_empty());
+        assert_eq!(pending.stats[0].play_count, 3 + 2);
+        assert_eq!(pending.stats[0].last_played, Some(3_900_000_000));
     }
 
     #[test]
