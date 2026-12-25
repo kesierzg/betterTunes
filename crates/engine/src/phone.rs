@@ -785,10 +785,20 @@ pub fn preview(
         }
         lines.splice(at + 1..at + 1, names);
     }
-    let played = phone.stats.values().filter(|s| s.plays_recent > 0).count();
+    // Only plays beyond the counters last read: iOS 5 and 6 don't reset
+    // them at a sync, so the rest were counted already.
+    let pending = Pending::load(&profile.id).unwrap_or_default();
+    let played = phone
+        .stats
+        .iter()
+        .filter(|(id, s)| {
+            let seen = pending.seen.get(&format!("{id:016X}")).map_or(0, |b| b.plays);
+            s.plays_recent > seen || (s.plays_recent > 0 && s.plays_recent < seen)
+        })
+        .count();
     if played > 0 {
         lines.push(format!(
-            "{played} songs were played since the last sync; a sync saves their play counts for `bt pull`."
+            "{played} songs were played since their play counts were last read; a sync saves them for `bt pull`."
         ));
     }
     Ok(lines)
