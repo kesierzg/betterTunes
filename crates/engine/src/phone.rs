@@ -528,16 +528,23 @@ pub fn read_library(db: &Path) -> rusqlite::Result<PhoneLibrary> {
             stats.insert(id, s);
         }
     }
-    // Cover IDs hosts assigned (source type 300); absent on older schemas.
-    let max_artwork_id = conn
-        .query_row(
-            "SELECT MAX(CAST(artwork_token AS INTEGER)) FROM artwork_token WHERE artwork_source_type = 300",
-            [],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .ok()
-        .flatten()
-        .unwrap_or(0);
+    // Cover IDs in use: those hosts assigned (iOS 7 on keeps them as
+    // tokens of source type 300), and on iOS 5 and 6 the caches the device
+    // keeps and the songs point to. A new cover given one of these would
+    // be taken for the one already there.
+    let max_artwork_id = [
+        "SELECT MAX(CAST(artwork_token AS INTEGER)) FROM artwork_token WHERE artwork_source_type = 300",
+        "SELECT MAX(CAST(cache_id AS INTEGER)) FROM artwork_info",
+        "SELECT MAX(artwork_cache_id) FROM item_extra",
+    ]
+    .iter()
+    .filter_map(|sql| {
+        conn.query_row(sql, [], |r| r.get::<_, Option<i64>>(0))
+            .ok()
+            .flatten()
+    })
+    .max()
+    .unwrap_or(0);
     let incomplete = if has(&conn, "item_extra", Some("location")) {
         ids(
             &format!(
@@ -1570,7 +1577,9 @@ mod tests {
              CREATE TABLE container_item (container_pid INTEGER, item_pid INTEGER, position INTEGER);
              INSERT INTO container_item VALUES (50, 2, 0), (50, 1, 1), (50, 3, 2);
              CREATE TABLE artwork_token (artwork_token TEXT, artwork_source_type INTEGER);
-             INSERT INTO artwork_token VALUES ('106', 300), ('3096', 300), ('https://x/9999.jpg', 500);",
+             INSERT INTO artwork_token VALUES ('106', 300), ('3096', 300), ('https://x/9999.jpg', 500);
+             CREATE TABLE artwork_info (cache_id TEXT, format_id INTEGER, length INTEGER);
+             INSERT INTO artwork_info VALUES ('4100', 8913032, 3081), ('99', 8913032, 10);",
         )
         .unwrap();
         path
@@ -1661,7 +1670,9 @@ mod tests {
         assert!(phone.paths.contains("iTunes_Control/Music/F00/ABCD.m4a"));
         // The main list and built-in playlists aren't synced playlists.
         assert_eq!(phone.playlists.len(), 1);
-        assert_eq!(phone.max_artwork_id, 3096);
+        // iOS 6 keeps no tokens, only the caches; a new cover must not
+        // take the number of one there.
+        assert_eq!(phone.max_artwork_id, 4100);
 
         let track = |id: u64| Track {
             persistent_id: id,
