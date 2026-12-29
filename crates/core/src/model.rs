@@ -30,6 +30,9 @@ pub struct Track {
     pub sample_rate: Option<u32>,
     /// Local file; `None` for streaming/cloud-only tracks.
     pub location: Option<PathBuf>,
+    /// The cover as an image file of its own, for songs whose cover isn't
+    /// in their file: a device's artwork cache, read from a backup.
+    pub artwork: Option<PathBuf>,
     pub play_count: u32,
     pub skip_count: u32,
     /// The user's rating, 1-100 (20 per star).

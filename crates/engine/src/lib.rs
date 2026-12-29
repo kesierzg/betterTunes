@@ -15,6 +15,7 @@ pub mod classic;
 pub mod decrypt;
 pub mod device;
 pub mod deviceinfo;
+pub mod devicelibrary;
 pub mod devicemusic;
 pub mod dump;
 pub mod files;

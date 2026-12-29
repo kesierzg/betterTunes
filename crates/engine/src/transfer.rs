@@ -299,8 +299,17 @@ fn restore(
         crate::fullbackup::describe(&base.join(src), out);
     }
     if parts.iter().any(|p| p == "media") {
-        writeln!(out, "  (the media folder replaces the device's music, videos, books and synced photos)")
+        if crate::mediacopy::same_device(device, dir) {
+            writeln!(out, "  (the media folder replaces the device's music, videos, books and synced photos)")
+                .map_err(fail)?;
+        } else {
+            writeln!(
+                out,
+                "  (the media folder is of another device: its books and photos go back as they are, and its \
+                 music, videos and podcasts are synced from it, for this device to sign)"
+            )
             .map_err(fail)?;
+        }
     }
     if parts.iter().any(|p| p == "jailbreak") && !ssh {
         writeln!(

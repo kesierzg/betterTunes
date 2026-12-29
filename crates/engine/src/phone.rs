@@ -847,6 +847,21 @@ pub fn run(
     remap: &Remap,
     progress: &(dyn Fn(Event) + Sync),
 ) -> Result<Report, String> {
+    run_replacing(device, version, lib, profile, remap, None, progress)
+}
+
+/// A sync that also sends again the items the device has as a copy of
+/// those in the database `copied` (a media folder copied onto another
+/// device: their signatures aren't the device's, so it won't play them).
+pub fn run_replacing(
+    device: &Device,
+    version: &str,
+    lib: &Library,
+    profile: &Profile,
+    remap: &Remap,
+    copied: Option<&Path>,
+    progress: &(dyn Fn(Event) + Sync),
+) -> Result<Report, String> {
     let fail = |e: bettertunes_device::Error| e.to_string();
     let major: u32 = version
         .split('.')
@@ -866,7 +881,13 @@ pub fn run(
     // changes: what was on it can be seen afterwards whatever happens.
     let phone = with_database(&mut afc, |db| {
         keep_database(db, &device.udid);
-        read_library(db).map_err(|e| format!("reading the device's music database: {e}"))
+        let mut phone =
+            read_library(db).map_err(|e| format!("reading the device's music database: {e}"))?;
+        if let Some(copied) = copied {
+            let again = crate::devicelibrary::copied_items(db, copied)?;
+            phone.incomplete.extend(again.into_iter().filter(|id| phone.tracks.contains(id)));
+        }
+        Ok(phone)
     })?;
 
     progress(Event::Step("Checking song files"));
@@ -1013,6 +1034,7 @@ pub fn run(
             continue;
         }
         let cover = artwork::extract(&original)
+            .or_else(|| t.artwork.as_ref().and_then(|p| std::fs::read(p).ok()))
             .or_else(|| {
                 itunes_art
                     .as_deref()

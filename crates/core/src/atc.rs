@@ -210,6 +210,9 @@ pub fn insert_track(t: &Track, audio: &Audio, artwork: Option<Artwork>, now: Sys
     stats.insert("play_count_recent".into(), 0u64.into());
     stats.insert("skip_count_recent".into(), 0u64.into());
     stats.insert("has_been_played".into(), (t.play_count > 0).into());
+    if let Some(rating) = t.rating.filter(|r| *r > 0) {
+        stats.insert("user_rating".into(), u64::from(rating.min(100)).into());
+    }
 
     let mut av = Dictionary::new();
     av.insert("audio_format".into(), u64::from(audio.format).into());
@@ -596,6 +599,11 @@ mod tests {
             get(&op, &["item_stats", "has_been_played"]).as_boolean(),
             Some(true)
         );
+        let stats = get(&op, &["item_stats"]).as_dictionary().unwrap();
+        assert!(!stats.contains_key("user_rating"), "no rating, none sent");
+        let rated = Track { rating: Some(80), ..t.clone() };
+        let op = insert_track(&rated, &audio, None, SystemTime::UNIX_EPOCH);
+        assert_eq!(get(&op, &["item_stats", "user_rating"]).as_unsigned_integer(), Some(80));
         let item = get(&op, &["item"]).as_dictionary().unwrap();
         assert!(!item.contains_key("album_artist") && !item.contains_key("disc_number"));
         // Tracks of one album share its ID; another artist's album differs.

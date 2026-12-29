@@ -86,7 +86,7 @@ pub const PARTS: [(&str, &str); 18] = [
     ("music", "Music the library doesn't have"),
     (
         "media",
-        "Media folder as it is: music, videos, books, synced photos (same iOS version only)",
+        "Media folder: music, videos, books, synced photos (same iOS version only)",
     ),
     (
         "jailbreak",

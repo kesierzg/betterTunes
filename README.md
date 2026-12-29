@@ -569,9 +569,15 @@ folder, the jailbreak and passwords, put back in this order:
    settings are used, and what it doesn't have in the areas it restores is
    removed. It's the device's own restore, the one iTunes uses for a
    backup from another model. The device restarts.
-4. **media**: the media folder as it was (music and its database,
-   videos, books, synced photos), only onto the same iOS build. Other
-   versions get their music by syncing it from a library.
+4. **media**: the media folder (music and its database, videos, books,
+   synced photos), only onto the same iOS build. Onto the device it came
+   from it goes back as it was. Another device won't play songs whose
+   database entries the first device signed (each one is shown, then
+   skipped), so there the books and photos go back as they were, and the
+   music, videos and podcasts are synced from the copy (iOS 5 and later),
+   with their play counts, ratings, covers and playlists, for the new
+   device to sign. Songs an earlier raw copy put there are sent again.
+   Other versions get their music by syncing it from a library.
 5. **passwords**, after the restart, since the full backup replaced the
    keychain.
 

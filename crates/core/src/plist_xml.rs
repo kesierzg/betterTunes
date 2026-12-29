@@ -100,6 +100,7 @@ fn parse_track(d: &Dictionary) -> Track {
             .filter(|&r| r > 0),
         last_played: uint(d, "Play Date").and_then(|n| u32::try_from(n).ok()),
         location: string(d, "Location").and_then(|u| file_url_to_path(&u)),
+        artwork: None,
         video_kind: [
             ("TV Show", VideoKind::TvShow),
             ("Movie", VideoKind::Movie),
