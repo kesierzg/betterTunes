@@ -429,7 +429,8 @@ pub fn operation_file(revision: u64, operations: Vec<Value>, now: SystemTime) ->
 /// The name without a leading article, as iTunes sorts it.
 fn sort_name(s: &str) -> &str {
     for article in ["The ", "A ", "An "] {
-        if s.len() > article.len() && s[..article.len()].eq_ignore_ascii_case(article) {
+        // `get`: the first bytes may end inside a letter ("Aâ…").
+        if s.len() > article.len() && s.get(..article.len()).is_some_and(|p| p.eq_ignore_ascii_case(article)) {
             return &s[article.len()..];
         }
     }
@@ -470,6 +471,15 @@ fn name_id(parts: &[&str]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sort_names_leave_letters_whole() {
+        assert_eq!(sort_name("The Who"), "Who");
+        assert_eq!(sort_name("an Album"), "Album");
+        assert_eq!(sort_name("Aâ ha"), "Aâ ha");
+        assert_eq!(sort_name("Zażółć"), "Zażółć");
+        assert_eq!(sort_name("The"), "The");
+    }
+
 
     fn track() -> Track {
         Track {
